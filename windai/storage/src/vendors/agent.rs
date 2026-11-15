@@ -1,7 +1,7 @@
 use crate::db::DbDriver;
 use crate::error::Result;
 use crate::utils::{ensure_affected, now_ts};
-use crate::{AgentInstance, ChildStateRow, SpawnCall, Storage};
+use crate::{AgentInstance, ChildStateRow, LlmOutcomeRow, SpawnCall, Storage};
 use sqlx::QueryBuilder;
 use wind_wire::{AgentMode, AgentRole};
 
@@ -11,7 +11,7 @@ impl Storage {
             .executor
             .fetch_optional(
                 sqlx::query_as::<_, AgentInstance>(
-                    "SELECT id, parent_id, topic_id, role, mode, phase, phase_payload, created_at
+                    "SELECT id, parent_id, topic_id, role, mode, phase, created_at
                     FROM agent_instances
                     WHERE id = ?",
                 )
@@ -21,57 +21,103 @@ impl Storage {
         Ok(instance)
     }
 
-    /// 创建 agent 实例
-    pub async fn create_agent_instance(
+    /// 创建 agent 节点
+    pub async fn create_node(
         &self,
         topic_id: i64,
         parent_id: Option<i64>,
         role: AgentRole,
-        mode: Option<AgentMode>,
+        detached: bool,
         phase: &str,
-        phase_payload: Option<String>,
     ) -> Result<i64> {
         let id = self
             .executor
             .fetch_one_scalar(
                 sqlx::query_scalar::<_, i64>(
                     "INSERT INTO agent_instances
-                        (parent_id, topic_id, role, mode, phase, phase_payload, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                        (parent_id, topic_id, role, mode, phase, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     RETURNING id",
                 )
                 .bind(parent_id)
                 .bind(topic_id)
                 .bind(role.as_ref())
-                .bind(mode.map(|mode| mode.as_ref().to_string()))
+                .bind(if detached { "background" } else { "sync" })
                 .bind(phase)
-                .bind(phase_payload)
                 .bind(now_ts()),
             )
             .await?;
         Ok(id)
     }
 
-    pub async fn update_instance_phase(
-        &self,
-        instance_id: i64,
-        phase: &str,
-        phase_payload: Option<String>,
-    ) -> Result<()> {
+    pub async fn update_instance_phase(&self, instance_id: i64, phase: &str) -> Result<()> {
         let result = self
             .executor
             .execute(
                 sqlx::query(
                     "UPDATE agent_instances
-                    SET phase = ?, phase_payload = ?
+                    SET phase = ?
                     WHERE id = ?",
                 )
                 .bind(phase)
-                .bind(phase_payload)
                 .bind(instance_id),
             )
             .await?;
         ensure_affected(result)
+    }
+
+    /// 写一次 LLM 运行的结果
+    pub async fn record_llm_outcome(
+        &self,
+        instance_id: i64,
+        message_id: Option<i64>,
+        error: Option<&str>,
+    ) -> Result<()> {
+        self.executor
+            .execute(
+                sqlx::query(
+                    "INSERT INTO llm_outcomes (instance_id, message_id, error, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(instance_id) DO UPDATE SET
+                        message_id = excluded.message_id,
+                        error = excluded.error,
+                        updated_at = excluded.updated_at",
+                )
+                .bind(instance_id)
+                .bind(message_id)
+                .bind(error)
+                .bind(now_ts()),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_llm_outcome(&self, instance_id: i64) -> Result<Option<LlmOutcomeRow>> {
+        self.executor
+            .fetch_optional(
+                sqlx::query_as::<_, LlmOutcomeRow>(
+                    "SELECT instance_id, message_id, error
+                    FROM llm_outcomes
+                    WHERE instance_id = ?",
+                )
+                .bind(instance_id),
+            )
+            .await
+    }
+
+    pub async fn list_llm_outcomes(&self, topic_id: i64) -> Result<Vec<LlmOutcomeRow>> {
+        self.executor
+            .fetch_all(
+                sqlx::query_as::<_, LlmOutcomeRow>(
+                    "SELECT o.instance_id, o.message_id, o.error
+                    FROM llm_outcomes o
+                    JOIN agent_instances i ON i.id = o.instance_id
+                    WHERE i.topic_id = ?
+                    ORDER BY o.instance_id",
+                )
+                .bind(topic_id),
+            )
+            .await
     }
 
     /// 写一行派生调用的配对
@@ -83,12 +129,7 @@ impl Storage {
     /// 父实例唤醒时按 (parent_id, call_id) 取 child_id，用它回补 tool_result；
     /// 后台子实例终止时按 child_id 取 parent_id，用它把结果写入父实例的待消费队列，
     /// 同事务写 result_delivered_at。该列为空即未交付，重复的终止事件不会再投递。
-    pub async fn create_spawn_call_map(
-        &self,
-        parent_instance_id: i64,
-        call_id: &str,
-        child_instance_id: i64,
-    ) -> Result<()> {
+    pub async fn create_edge(&self, parent_id: i64, edge_ref: &str, child_id: i64) -> Result<()> {
         self.executor
             .execute(
                 sqlx::query(
@@ -96,9 +137,9 @@ impl Storage {
                         (parent_id, call_id, child_id, created_at)
                     VALUES (?, ?, ?, ?)",
                 )
-                .bind(parent_instance_id)
-                .bind(call_id)
-                .bind(child_instance_id)
+                .bind(parent_id)
+                .bind(edge_ref)
+                .bind(child_id)
                 .bind(now_ts()),
             )
             .await?;
@@ -119,16 +160,12 @@ impl Storage {
                     i.id AS child_id,
                     i.mode,
                     i.phase,
-                    i.phase_payload,
                     b.content AS reply_part
             FROM spawn_calls s
             JOIN agent_instances i ON i.id = s.child_id
+            LEFT JOIN llm_outcomes o ON o.instance_id = i.id
             LEFT JOIN block b
-                ON b.message_id = CASE
-                    WHEN json_valid(i.phase_payload)
-                    THEN json_extract(i.phase_payload, '$.message_id')
-                    ELSE NULL
-                END
+                ON b.message_id = o.message_id
                 AND b.kind = 'text'
             WHERE s.parent_id = ",
         );
@@ -151,7 +188,7 @@ impl Storage {
         self.executor
             .fetch_all(
                 sqlx::query_as::<_, AgentInstance>(
-                    "SELECT id, parent_id, topic_id, role, mode, phase, phase_payload, created_at
+                    "SELECT id, parent_id, topic_id, role, mode, phase, created_at
              FROM agent_instances WHERE topic_id = ? ORDER BY id",
                 )
                 .bind(topic_id),

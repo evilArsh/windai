@@ -33,9 +33,8 @@ use tokio::runtime::Builder;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle as TaskHandle;
 use tokio::time::{MissedTickBehavior, interval};
-use wind_core::agent::Phase;
+use wind_core::agent::events::AgentDetail;
 use wind_core::feed::{FeedError, Subscription};
-use wind_core::llm::domain::LlmDomain;
 use wind_runtime::{Runtime, RuntimeError, RuntimeOptions};
 use wind_storage::error::StorageError;
 use wind_storage::{Model, Provider, Topic};
@@ -376,12 +375,15 @@ fn completion_prefix(text: &str) -> Option<&str> {
     Some(rest)
 }
 
-pub(crate) fn phase_detail(phase: &Phase<LlmDomain>) -> (Option<i64>, Option<String>) {
-    match phase {
-        Phase::Suspended(suspended) => (Some(suspended.external_wait_id), None),
-        Phase::Failed(error) => (None, error.error.lines().next().map(str::to_owned)),
-        Phase::Cancelled(_) => (None, Some("cancelled".to_owned())),
-        _ => (None, None),
+pub(crate) fn phase_detail(
+    phase: &str,
+    detail: Option<&AgentDetail>,
+) -> (Option<i64>, Option<String>) {
+    match detail {
+        Some(AgentDetail::Suspended { external_wait_id }) => (Some(*external_wait_id), None),
+        Some(AgentDetail::Failed { error }) => (None, error.lines().next().map(str::to_owned)),
+        None if phase == "cancelled" => (None, Some("cancelled".to_owned())),
+        None => (None, None),
     }
 }
 
@@ -2165,8 +2167,30 @@ mod tests {
     use ratatui::layout::Position;
     use ratatui::style::Modifier;
     use tempfile::TempDir;
+    use wind_wire::AdapterType;
     use wind_wire::event::{Envelope, EventKey, Origin, Shape, Source, Target};
-    use wind_wire::{AdapterType, AgentMode};
+
+    #[test]
+    fn phase_detail_reads_typed_detail() {
+        assert_eq!(
+            phase_detail(
+                "suspended",
+                Some(&AgentDetail::Suspended {
+                    external_wait_id: 7
+                })
+            ),
+            (Some(7), None)
+        );
+        assert_eq!(
+            phase_detail(
+                "failed",
+                Some(&AgentDetail::Failed {
+                    error: "boom\nrest".into()
+                })
+            ),
+            (None, Some("boom".into()))
+        );
+    }
 
     async fn test_app() -> (TempDir, App) {
         let dir = TempDir::new().expect("create a temp dir");
@@ -3236,14 +3260,7 @@ mod tests {
             .await
             .expect("create the finished topic");
         storage
-            .create_agent_instance(
-                finished,
-                None,
-                AgentRole::Main,
-                Some(AgentMode::Sync),
-                "done",
-                None,
-            )
+            .create_node(finished, None, AgentRole::Main, false, "done")
             .await
             .expect("create the instance");
         let unstarted = storage

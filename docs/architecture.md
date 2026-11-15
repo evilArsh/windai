@@ -11,7 +11,7 @@ windai 是一个单进程的 agent harness 库。宿主应用通过 `wind-runtim
 ## 范围
 
 - 单进程，不做多实例，不做跨进程广播。
-- `wind-runtime` 按话题延迟建立一个 `Agent<LlmDomain>` 事件循环。同一话题内的树状态变更由该循环串行归约；
+- `wind-runtime` 按话题延迟建立一个 `Agent` 事件循环。同一话题内的树状态变更由该循环串行归约；
   不同话题的 `Agent` 互不阻塞。
 - 数据库为 SQLite，连接池最多五个连接，写事务一律 `BEGIN IMMEDIATE`，因此写事务串行；
   读事务走 WAL（write-ahead log）快照，不阻塞写。
@@ -96,7 +96,7 @@ Runtime（宿主持有）
 │  └─ 内建 fs / skills / workspace：进程内 duplex 连接
 ├─ ScriptRuntime（共享）
 │  └─ 解释器线程 × Config::threads：每次调用新建 QuickJS Runtime
-├─ Agent<LlmDomain>（每话题一个任务）
+├─ Agent（每话题一个任务）
 │  ├─ Tree：相位归约
 │  └─ Jobs（每次运行一个任务）
 ├─ LlmRunner（共享）
@@ -119,7 +119,7 @@ Runtime（宿主持有）
 | `ResourceService` | 每个进程一个 | 发布操作在 `gate` 上串行 | 话题引用、已发布的内建资源 |
 | `Storage` | 句柄可克隆 | 连接池并发 | SQLite 数据库 |
 
-`Agent` 的 `Runner` 是一个 `Arc<dyn Runner<D>>`。本仓库提供的实现是 `LlmRunner`，它把
+`Agent` 的 `Runner` 是一个 `Arc<dyn Runner>`。实现是 `LlmRunner`，它把
 `wind-ai` 的响应转成块、写入领域表，并通过 `Dispatcher` 发出事件。`Agent` 不直接调用模型。
 
 `ScriptRuntime` 实现 `wind_event::ModCaller`，把 `Dispatcher` 的订阅调用转成
@@ -208,9 +208,8 @@ LlmRunner / Installer / Agent / MCP / ScriptRuntime
 | `wind_script::ScriptHost` | `wind_core::script` 内的 `Host` | 脚本访问宿主能力的出口 |
 | `wind_wire::ModService` | `wind_core::resources::ResourceService` | 提供提示词片段与 mod 版本 |
 | `wind_wire::McpService` | `wind_core::resources::ResourceService` | 列出并调用 MCP 工具 |
-| `wind_core::agent::Runner<D>` | `wind_core::llm::LlmRunner` | 执行一次节点运行 |
-| `wind_core::agent::Deliver<D>` | `wind_core::llm::LlmRunner` | 把后台子实例的终态写成父实例输入 |
-| `wind_core::agent::tree::Domain` | `wind_core::llm::domain::LlmDomain` | 声明运行的输入、挂起、恢复、输出与错误类型 |
+| `wind_core::agent::Runner` | `wind_core::llm::LlmRunner` | 执行一次节点运行，写 `llm_outcomes` 后返回结果 |
+| `wind_core::agent::Deliver` | `wind_core::llm::LlmRunner` | 把后台子实例的终态写成父实例输入 |
 
 `Dispatcher` 同时是 `Observer` 与事件生产入口。`ResourceService` 同时实现 `ModService` 与
 `McpService`，把 mod 资源、内建 MCP 与外部 MCP 汇总成 LLM 可见的工具目录。

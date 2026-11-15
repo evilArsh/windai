@@ -1,9 +1,7 @@
 use crate::app::{BlockView, MessageView, NodeView, Session, phase_detail, phase_is_terminal};
 use crate::text::{decode, interrupted_reason};
 use serde_json::Value;
-use wind_core::agent::Phase;
 use wind_core::agent::events::{AgentSealed, AgentSpawn, AgentStatus};
-use wind_core::llm::domain::LlmDomain;
 use wind_core::llm::events::{BlockCommitted, BlockDelta, MessageInterrupted, MessageSeal};
 use wind_wire::event::{FeedEvent, Scope};
 use wind_wire::{AgentRole, Body, Role, Usage};
@@ -297,15 +295,7 @@ fn apply_spawn(session: &mut Session, event: &AgentSpawn) -> bool {
 }
 
 fn apply_status(session: &mut Session, event: &AgentStatus) -> bool {
-    let payload = event.phase_payload.as_ref().map(ToString::to_string);
-    let Ok(phase) = Phase::<LlmDomain>::from_columns(&event.phase, payload.as_deref()) else {
-        session.log.push_local(&format!(
-            "cannot decode agent {} phase {}",
-            event.instance_id, event.phase
-        ));
-        return false;
-    };
-    let (suspended_wait, reason) = phase_detail(&phase);
+    let (suspended_wait, reason) = phase_detail(&event.phase, event.detail.as_ref());
     let is_main = session.main == Some(event.instance_id);
     let was_terminal = session
         .nodes
@@ -341,7 +331,7 @@ fn apply_status(session: &mut Session, event: &AgentStatus) -> bool {
     }
     if is_main
         && !was_terminal
-        && phase.is_terminal()
+        && phase_is_terminal(&event.phase)
         && let Some(message) = session.messages.iter_mut().rev().find(|message| {
             !message.from_history && message.sealed.is_none() && message.interrupted.is_none()
         })

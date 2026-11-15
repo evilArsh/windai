@@ -19,8 +19,12 @@ pub struct LlmRunner {
     pub(crate) mcp_service: Arc<dyn McpService>,
 }
 
-impl Runner<LlmDomain> for LlmRunner { /* ... */ }
+impl Runner for LlmRunner { /* ... */ }
 ```
+
+`LlmRunner` 在返回 `Outcome::Completed` 或 `Outcome::Failed` 之前写 `llm_outcomes`：
+完成时写 `message_id`，失败时写 `message_id` 与 `error`。`Suspend` 与 `Spawn` 不写结果行，
+挂起等待由 `external_waits` 保存。
 
 `max_rounds` 默认 `DEFAULT_MAX_ROUNDS = 40`。每次运行的预算由 `round_cx` 给出：
 
@@ -37,7 +41,7 @@ DispatchCx::root(
 
 ## 输入
 
-`Runner::run` 收到 `Input<LlmDomain>`，先与取消令牌竞速；取消时返回
+`Runner::run` 收到 `Input`，先与取消令牌竞速；取消时返回
 `Outcome::Failed(LlmFailure { error: "run cancelled" })`。其余输入映射为：
 
 | `Input` | 行为 |
@@ -106,10 +110,10 @@ INSERT block × N（每块一个 tool_result）
 
 | 子实例相位 | `tool_result.content` |
 | --- | --- |
-| `Done(reply)` | 子实例当前消息的全部 `text` 块按 `seq` 拼接成的字符串 |
-| `Suspended(wait)` | `{ "instance_id", "phase": "suspended", "phase_payload": wait }` |
+| `Done` | `llm_outcomes.message_id` 指向的消息的全部 `text` 块按 `seq` 拼接成的字符串 |
+| `Suspended` | `{ "instance_id", "phase": "suspended" }`；等待 id 由 `external_waits` 保存 |
 | `Running` / `WaitingChildren` | `{ "instance_id", "phase": "running" }` |
-| `Failed` / `Cancelled` / `Aborted` | `{ "error": "child task did not complete" }` |
+| `Failed` / `Cancelled` / `Aborted` | `{ "error": "child task did not complete" }`；错误文本保留在 `llm_outcomes.error` |
 | 无子实例 | `{ "error": "spawn call <id> has no child" }` |
 | 相位无法解析 | `{ "error": "child <id> has an unreadable phase: ..." }` |
 
@@ -407,8 +411,8 @@ INSERT block × N
 `create_spawn_requests` 对每个 `SpawnAgentAction` 在一个事务里：
 
 ```text
-INSERT agent_instances(parent_id = 当前实例, role = child, mode, phase = running)
-INSERT spawn_calls(parent_id, call_id, child_id)
+create_node(parent_id = 当前实例, role = child, detached = mode == background, phase = running)
+create_edge(parent_id, edge_ref = call_id, child_id)
 INSERT turn
 INSERT message(role = user, model_id = topic.model_id)
 INSERT block × N（任务文本）

@@ -7,9 +7,10 @@ use super::jobs::{JobRequest, Jobs};
 use super::tree::event::{Effect, Event};
 use super::tree::phase::CancelOrigin;
 use super::tree::view::TreeEvent;
-use super::tree::{Domain, NodeId, Phase, Tree};
+use super::tree::{NodeId, Phase, Tree};
 use crate::agent::Runner;
 use crate::error::{CoreError, Result};
+use crate::llm::domain::{LlmSpec, WaitAnswer};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,28 +26,28 @@ const OBSERVE_BUDGET: Duration = Duration::from_millis(50);
 
 /// 树节点快照
 #[derive(Debug, Clone)]
-pub struct NodeSnapshot<D: Domain> {
+pub struct NodeSnapshot {
     pub id: NodeId,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
-    pub phase: Phase<D>,
+    pub phase: Phase,
     pub detached: bool,
-    pub pending: Vec<D::Spec>,
+    pub pending: Vec<LlmSpec>,
 }
 
 /// Agent 对外 hub 句柄
 #[derive(Clone)]
-pub struct AgentHandle<D: Domain> {
-    tx: mpsc::Sender<Command<D>>,
+pub struct AgentHandle {
+    tx: mpsc::Sender<Command>,
     cancel: CancellationToken,
 }
 
-impl<D: Domain> AgentHandle<D> {
+impl AgentHandle {
     pub async fn spawn(
         &self,
         id: NodeId,
         parent: Option<NodeId>,
-        spec: D::Spec,
+        spec: LlmSpec,
         detached: bool,
     ) -> Result<()> {
         self.send(Event::Spawn {
@@ -58,17 +59,12 @@ impl<D: Domain> AgentHandle<D> {
         .await
     }
 
-    pub async fn enqueue(&self, node: NodeId, spec: D::Spec) -> Result<()> {
+    pub async fn enqueue(&self, node: NodeId, spec: LlmSpec) -> Result<()> {
         self.send(Event::Enqueue { node, spec }).await
     }
 
-    pub async fn resume(&self, node: NodeId, expect: D::Suspend, input: D::Resume) -> Result<()> {
-        self.send(Event::Resume {
-            node,
-            expect,
-            input,
-        })
-        .await
+    pub async fn resume(&self, node: NodeId, input: WaitAnswer) -> Result<()> {
+        self.send(Event::Resume { node, input }).await
     }
 
     pub async fn cancel(&self, root: NodeId, origin: CancelOrigin) -> Result<()> {
@@ -87,7 +83,7 @@ impl<D: Domain> AgentHandle<D> {
         self.cancel.cancelled().await;
     }
 
-    async fn send(&self, event: Event<D>) -> Result<()> {
+    async fn send(&self, event: Event) -> Result<()> {
         let (applied, receipt) = oneshot::channel();
         self.tx
             .send(Command {
@@ -100,35 +96,35 @@ impl<D: Domain> AgentHandle<D> {
     }
 }
 
-pub(super) struct Command<D: Domain> {
-    pub event: Event<D>,
+pub(super) struct Command {
+    pub event: Event,
     pub applied: Option<oneshot::Sender<()>>,
 }
 
-pub struct AgentOptions<D: Domain> {
+pub struct AgentOptions {
     pub topic_id: i64,
     pub storage: Storage,
     pub dispatcher: Arc<Dispatcher>,
-    pub runner: Arc<dyn Runner<D>>,
-    pub delivery: Option<Arc<dyn Deliver<D>>>,
-    pub restored: Vec<NodeSnapshot<D>>,
+    pub runner: Arc<dyn Runner>,
+    pub delivery: Option<Arc<dyn Deliver>>,
+    pub restored: Vec<NodeSnapshot>,
     pub cancel: CancellationToken,
 }
 
-pub struct Agent<D: Domain> {
+pub struct Agent {
     topic_id: i64,
     storage: Storage,
     dispatcher: Arc<Dispatcher>,
-    delivery: Option<Arc<dyn Deliver<D>>>,
-    tree: Tree<D>,
-    jobs: Jobs<D>,
-    deferred: VecDeque<Event<D>>,
-    event_rx: mpsc::Receiver<Command<D>>,
+    delivery: Option<Arc<dyn Deliver>>,
+    tree: Tree,
+    jobs: Jobs,
+    deferred: VecDeque<Event>,
+    event_rx: mpsc::Receiver<Command>,
     cancel: CancellationToken,
 }
 
-impl<D: Domain> Agent<D> {
-    pub fn new(options: AgentOptions<D>) -> (Self, AgentHandle<D>) {
+impl Agent {
+    pub fn new(options: AgentOptions) -> (Self, AgentHandle) {
         let (tx, event_rx) = mpsc::channel(EVENT_CAPACITY);
         let handle = AgentHandle {
             tx: tx.clone(),
@@ -160,7 +156,7 @@ impl<D: Domain> Agent<D> {
         (agent, handle)
     }
 
-    pub fn start(options: AgentOptions<D>) -> AgentHandle<D> {
+    pub fn start(options: AgentOptions) -> AgentHandle {
         let (agent, handle) = Self::new(options);
         tokio::spawn(agent.run());
         handle
@@ -189,7 +185,7 @@ impl<D: Domain> Agent<D> {
         self.jobs.shutdown();
     }
 
-    async fn apply(&mut self, event: Event<D>) {
+    async fn apply(&mut self, event: Event) {
         self.deferred.push_back(event);
         while let Some(event) = self.deferred.pop_front() {
             for effect in self.tree.reduce(event) {
@@ -198,7 +194,7 @@ impl<D: Domain> Agent<D> {
         }
     }
 
-    async fn execute(&mut self, effect: Effect<D>) {
+    async fn execute(&mut self, effect: Effect) {
         match effect {
             Effect::Publish(event) => self.notify(&event),
             Effect::Persist { node } => self.persist(node).await,
@@ -233,22 +229,12 @@ impl<D: Domain> Agent<D> {
     }
 
     async fn persist(&self, node: NodeId) {
-        let Some(phase) = self.tree.phase(node).cloned() else {
+        let Some(phase) = self.tree.phase(node).copied() else {
             log::warn!("[agent] persist for unknown node ignored: {node}");
             return;
         };
-        let (phase, phase_payload) = match phase.columns() {
-            Ok(columns) => columns,
-            Err(error) => {
-                log::error!("[agent] cannot encode the phase of {node}: {error}");
-                return;
-            }
-        };
-        if let Err(error) = self
-            .storage
-            .update_instance_phase(node, &phase, phase_payload)
-            .await
-        {
+        let phase = phase.as_str();
+        if let Err(error) = self.storage.update_instance_phase(node, phase).await {
             log::error!("[agent] persist failed for node {node}: {error}");
             self.dispatcher.notify(
                 &CORE_AGENT_PERSIST_FAILED,
@@ -256,14 +242,14 @@ impl<D: Domain> Agent<D> {
                 AgentPersistFailed {
                     topic_id: self.topic_id,
                     instance_id: node,
-                    phase,
+                    phase: phase.to_owned(),
                     error: error.to_string(),
                 },
             );
         }
     }
 
-    fn notify(&self, event: &TreeEvent<D>) {
+    fn notify(&self, event: &TreeEvent) {
         match event {
             TreeEvent::NodeCreated { node, parent } => self.dispatcher.notify(
                 &CORE_AGENT_SPAWN,
@@ -274,21 +260,14 @@ impl<D: Domain> Agent<D> {
                     detached: self.tree.is_detached(*node),
                 },
             ),
-            TreeEvent::PhaseChanged { node, to } => {
-                let (phase, phase_payload) = match to.parts() {
-                    Ok(parts) => parts,
-                    Err(error) => {
-                        log::error!("[agent] cannot encode the phase of {node}: {error}");
-                        return;
-                    }
-                };
+            TreeEvent::PhaseChanged { node, to, detail } => {
                 self.dispatcher.notify(
                     &CORE_AGENT_STATUS,
                     &observe_cx(self.topic_id, *node),
                     AgentStatus {
                         instance_id: *node,
-                        phase,
-                        phase_payload,
+                        phase: to.as_str().to_owned(),
+                        detail: detail.clone(),
                     },
                 );
             }

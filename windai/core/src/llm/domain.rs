@@ -1,18 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-use crate::agent::tree::Domain;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct LlmDomain;
-
-impl Domain for LlmDomain {
-    type Spec = LlmSpec;
-    type Suspend = Suspended;
-    type Resume = WaitAnswer;
-    type Output = LlmOutcome;
-    type Error = LlmFailure;
-}
-
 /// 一次 agent 运行的输入任务单
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LlmSpec {

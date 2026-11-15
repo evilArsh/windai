@@ -6,7 +6,7 @@ mod common;
 use common::{Bus, Fixture};
 use wind_core::agent::Deliver;
 use wind_core::llm::LlmRunner;
-use wind_wire::{AgentMode, AgentRole};
+use wind_wire::AgentRole;
 
 #[tokio::test]
 async fn duplicate_delivery_keeps_one_pending_result() {
@@ -18,29 +18,15 @@ async fn duplicate_delivery_keeps_one_pending_result() {
         .await
         .unwrap();
     let root = storage
-        .create_agent_instance(
-            topic,
-            None,
-            AgentRole::Main,
-            Some(AgentMode::Sync),
-            "suspended",
-            Some(r#"{"external_wait_id":1}"#.into()),
-        )
+        .create_node(topic, None, AgentRole::Main, false, "suspended")
         .await
         .unwrap();
     let child = storage
-        .create_agent_instance(
-            topic,
-            Some(root),
-            AgentRole::Child,
-            Some(AgentMode::Background),
-            "aborted",
-            None,
-        )
+        .create_node(topic, Some(root), AgentRole::Child, true, "aborted")
         .await
         .unwrap();
     storage
-        .create_spawn_call_map(root, "duplicate-call", child)
+        .create_edge(root, "duplicate-call", child)
         .await
         .unwrap();
     let runner = LlmRunner::new(

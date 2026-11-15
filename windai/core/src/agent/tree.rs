@@ -1,12 +1,11 @@
 pub mod cancel;
-pub mod domain;
 pub mod event;
 pub mod phase;
 pub mod reduce;
 pub mod view;
-pub use domain::Domain;
 pub use phase::Phase;
 
+use crate::llm::domain::LlmSpec;
 use std::collections::{BTreeMap, VecDeque};
 use std::mem;
 
@@ -15,31 +14,31 @@ pub type NodeId = i64;
 pub type JobId = u64;
 
 #[derive(Debug, Clone)]
-pub struct Node<D: Domain> {
+pub struct Node {
     pub id: NodeId,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
-    pub phase: Phase<D>,
+    pub phase: Phase,
     pub job: Option<JobId>,
     pub detached: bool,
-    pub pending: VecDeque<D::Spec>,
+    pub pending: VecDeque<LlmSpec>,
     pub delivered: bool,
 }
 
 #[derive(Debug)]
-pub struct Tree<D: Domain> {
-    nodes: BTreeMap<NodeId, Node<D>>,
+pub struct Tree {
+    nodes: BTreeMap<NodeId, Node>,
     root: Option<NodeId>,
     job_seq: JobId,
 }
 
-impl<D: Domain> Default for Tree<D> {
+impl Default for Tree {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<D: Domain> Tree<D> {
+impl Tree {
     pub fn new() -> Self {
         Self {
             nodes: BTreeMap::new(),
@@ -48,11 +47,11 @@ impl<D: Domain> Tree<D> {
         }
     }
 
-    pub fn node(&self, id: NodeId) -> Option<&Node<D>> {
+    pub fn node(&self, id: NodeId) -> Option<&Node> {
         self.nodes.get(&id)
     }
 
-    pub fn phase(&self, id: NodeId) -> Option<&Phase<D>> {
+    pub fn phase(&self, id: NodeId) -> Option<&Phase> {
         self.nodes.get(&id).map(|node| &node.phase)
     }
 
@@ -65,7 +64,7 @@ impl<D: Domain> Tree<D> {
     }
 
     /// 树所有节点
-    pub fn nodes(&self) -> impl Iterator<Item = &Node<D>> {
+    pub fn nodes(&self) -> impl Iterator<Item = &Node> {
         self.nodes.values()
     }
 
@@ -140,7 +139,7 @@ impl<D: Domain> Tree<D> {
         &mut self,
         id: NodeId,
         parent: Option<NodeId>,
-        phase: Phase<D>,
+        phase: Phase,
         detached: bool,
     ) -> bool {
         if self.nodes.contains_key(&id) {
@@ -186,9 +185,9 @@ impl<D: Domain> Tree<D> {
         id: NodeId,
         parent: Option<NodeId>,
         children: Vec<NodeId>,
-        phase: Phase<D>,
+        phase: Phase,
         detached: bool,
-        pending: Vec<D::Spec>,
+        pending: Vec<LlmSpec>,
     ) {
         let delivered = !(detached && phase.is_terminal());
         self.nodes.insert(
@@ -209,7 +208,7 @@ impl<D: Domain> Tree<D> {
         }
     }
 
-    pub(crate) fn set_phase(&mut self, id: NodeId, phase: Phase<D>) {
+    pub(crate) fn set_phase(&mut self, id: NodeId, phase: Phase) {
         if let Some(node) = self.nodes.get_mut(&id) {
             node.phase = phase;
         }
@@ -226,13 +225,13 @@ impl<D: Domain> Tree<D> {
         self.job_seq
     }
 
-    pub(crate) fn push_pending(&mut self, id: NodeId, spec: D::Spec) {
+    pub(crate) fn push_pending(&mut self, id: NodeId, spec: LlmSpec) {
         if let Some(node) = self.nodes.get_mut(&id) {
             node.pending.push_back(spec);
         }
     }
 
-    pub(crate) fn take_pending(&mut self, id: NodeId) -> Vec<D::Spec> {
+    pub(crate) fn take_pending(&mut self, id: NodeId) -> Vec<LlmSpec> {
         self.nodes
             .get_mut(&id)
             .map_or_else(Vec::new, |node| mem::take(&mut node.pending).into())

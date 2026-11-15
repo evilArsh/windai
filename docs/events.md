@@ -665,13 +665,15 @@ wind_event::directory()
 | `core/agent.terminate` | intercept | 是 | `AgentTerminate { instance_id, reason }` | 无 |
 | `core/agent.cancel` | intercept | 是 | `AgentCancel { instance_id, origin }` | 无 |
 | `core/agent.spawn` | observe | 是 | `AgentSpawn { instance_id, parent_id?, detached }` | `Agent::notify` 的 `NodeCreated` |
-| `core/agent.status` | observe | 是 | `AgentStatus { instance_id, phase, phase_payload? }` | `Agent::notify` 的 `PhaseChanged` |
+| `core/agent.status` | observe | 是 | `AgentStatus { instance_id, phase, detail? }` | `Agent::notify` 的 `PhaseChanged` |
 | `core/agent.sealed` | observe | 是 | `AgentSealed { instance_id }` | `Agent::notify` 的 `Sealed` |
 | `core/agent.persist_failed` | observe | 否 | `AgentPersistFailed { topic_id, instance_id, phase, error }` | `Agent::persist` 失败 |
 | `core/agent.tree` | observe | 是 | `AgentTree { nodes }` | 无 |
 
 `core/agent.create`、`terminate`、`cancel` 是给宿主 API 预留的拦截点，当前没有产生者；
 `core/agent.tree` 也没有产生者。`core/agent.persist_failed` 不写数据库，只推给当前订阅者。
+`AgentStatus.detail` 只在实时事件中出现：`Suspended { external_wait_id }` 或
+`Failed { error }`；持久状态由 `llm_outcomes` 与 `external_waits` 恢复。
 三条观察事件都由 `Agent::notify` 以 `Origin::Internal`、`Source::core("agent")` 发出，
 作用域是 `Scope::Topic { topic_id, instance_id }`，预算 50ms。
 

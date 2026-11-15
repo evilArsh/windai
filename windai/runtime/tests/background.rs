@@ -1,16 +1,15 @@
 #[path = "common/lib.rs"]
 mod common;
 use common::{Fixture, event_until, eventually};
-use wind_core::agent::{CancelOrigin, Phase};
-use wind_core::llm::domain::LlmOutcome;
+use wind_core::agent::Phase;
 use wind_wire::{AgentMode, Block, Body, Role};
 
 async fn seed(parent_cancelled: bool, mode: AgentMode, running: bool) -> (Fixture, i64, i64, i64) {
     let f = Fixture::new().await;
     let phase = if parent_cancelled {
-        Phase::Cancelled(CancelOrigin::External)
+        Phase::Cancelled
     } else {
-        Phase::Done(LlmOutcome { message_id: 0 })
+        Phase::Done
     };
     let root = f.instance(None, AgentMode::Sync, phase).await;
     let child = f.instance(Some(root), mode, Phase::Running).await;
@@ -43,18 +42,17 @@ async fn seed(parent_cancelled: bool, mode: AgentMode, running: bool) -> (Fixtur
             },
         ];
         f.storage.create_blocks(message, &blocks).await.unwrap();
-        let (name, payload) = Phase::<wind_core::llm::domain::LlmDomain>::Done(LlmOutcome {
-            message_id: message,
-        })
-        .columns()
-        .unwrap();
         f.storage
-            .update_instance_phase(child, &name, payload)
+            .record_llm_outcome(child, Some(message), None)
+            .await
+            .unwrap();
+        f.storage
+            .update_instance_phase(child, Phase::Done.as_str())
             .await
             .unwrap();
     }
     f.storage
-        .create_spawn_call_map(root, "spawn-call", child)
+        .create_edge(root, "spawn-call", child)
         .await
         .unwrap();
     (f, root, child, trigger)

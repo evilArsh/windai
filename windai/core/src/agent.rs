@@ -3,9 +3,10 @@ pub mod handler;
 mod jobs;
 pub(crate) mod tree;
 use crate::error::Result;
+use crate::llm::domain::{LlmFailure, LlmOutcome, LlmSpec, Suspended, WaitAnswer};
 pub use tree::phase::{CancelOrigin, Phase};
 
-use self::tree::{Domain, JobId, NodeId};
+use self::tree::{JobId, NodeId};
 use tokio_util::sync::CancellationToken;
 
 /// 系统 tool_call 预留关键字
@@ -15,34 +16,34 @@ use tokio_util::sync::CancellationToken;
 /// 系统拥有默认的实现以保证基础功能运转
 pub const SPAWN_AGENT_NAME: &str = "wind_spawn_agent";
 
-pub struct Delivery<D: Domain> {
+pub struct Delivery {
     pub node: NodeId,
-    pub spec: D::Spec,
+    pub spec: LlmSpec,
 }
 
 /// 输入的任务
 #[derive(Debug)]
-pub enum Input<D: Domain> {
-    Fresh(D::Spec),
+pub enum Input {
+    Fresh(LlmSpec),
     Children,
-    External(D::Resume),
+    External(WaitAnswer),
     /// 节点空闲时一次取走的全部待消费输入
-    Idle(Vec<D::Spec>),
+    Idle(Vec<LlmSpec>),
 }
 
 #[derive(Debug)]
-pub struct SpawnRequest<D: Domain> {
+pub struct SpawnRequest {
     pub id: NodeId,
-    pub spec: D::Spec,
+    pub spec: LlmSpec,
     pub detached: bool,
 }
 
 #[derive(Debug)]
-pub enum Outcome<D: Domain> {
-    Completed(D::Output),
-    Failed(D::Error),
-    Suspend(D::Suspend),
-    Spawn { spawn: Vec<SpawnRequest<D>> },
+pub enum Outcome {
+    Completed(LlmOutcome),
+    Failed(LlmFailure),
+    Suspend(Suspended),
+    Spawn { spawn: Vec<SpawnRequest> },
 }
 
 pub struct Ctx {
@@ -59,11 +60,11 @@ impl Ctx {
 }
 
 #[async_trait::async_trait]
-pub trait Runner<D: Domain>: Send + Sync + 'static {
-    async fn run(&self, ctx: Ctx, input: Input<D>) -> Outcome<D>;
+pub trait Runner: Send + Sync + 'static {
+    async fn run(&self, ctx: Ctx, input: Input) -> Outcome;
 }
 
 #[async_trait::async_trait]
-pub trait Deliver<D: Domain>: Send + Sync {
-    async fn deliver(&self, child: NodeId, parent: NodeId) -> Result<Option<Delivery<D>>>;
+pub trait Deliver: Send + Sync {
+    async fn deliver(&self, child: NodeId, parent: NodeId) -> Result<Option<Delivery>>;
 }

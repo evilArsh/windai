@@ -396,10 +396,18 @@ pub struct ChildStateRow {
     pub mode: Option<String>,
     /// 阶段名
     pub phase: String,
-    /// 阶段载荷的 JSON
-    pub phase_payload: Option<String>,
     /// 子实例回复的一个文本块
     pub reply_part: Option<String>,
+}
+
+/// 一次 LLM 运行的结果
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct LlmOutcomeRow {
+    pub instance_id: i64,
+    /// 产出结果的消息
+    pub message_id: Option<i64>,
+    /// 失败说明
+    pub error: Option<String>,
 }
 
 /// 一次外部等待
@@ -479,7 +487,6 @@ pub struct AgentInstance {
     pub role: AgentRole,
     pub mode: Option<AgentMode>,
     pub phase: String,
-    pub phase_payload: Option<String>,
     pub created_at: Option<i64>,
 }
 
@@ -498,7 +505,6 @@ impl<'r> FromRow<'r, DbRow> for AgentInstance {
                 .map(|text| parse_enum("mode", text))
                 .transpose()?,
             phase,
-            phase_payload: row.try_get("phase_payload")?,
             created_at: row.try_get("created_at")?,
         })
     }

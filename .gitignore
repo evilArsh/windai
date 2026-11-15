@@ -9,7 +9,7 @@
 .archify
 .pi
 .agents
-windai-bak
+windai-bak*
 !AGENTS.md
 !CLAUDE.md
 !README.md

@@ -2,7 +2,7 @@ use super::{Runtime, RuntimeError, SubmitAck};
 use std::path::Path;
 use std::time::Duration;
 use wind_core::agent::{CancelOrigin, Phase};
-use wind_core::llm::domain::{LlmDomain, LlmSpec, WaitAnswer};
+use wind_core::llm::domain::{LlmSpec, WaitAnswer};
 use wind_core::llm::events::{CORE_INPUT_ACCEPTED, InputAccepted};
 use wind_core::resources::ApplyReport;
 use wind_event::{DispatchCx, Origin, Scope, Source};
@@ -110,22 +110,15 @@ impl Runtime {
             .ok_or_else(|| {
                 RuntimeError::Denied(format!("instance {} does not exist", wait.instance_id))
             })?;
-        let phase =
-            Phase::<LlmDomain>::from_columns(&instance.phase, instance.phase_payload.as_deref());
-        let expect = match phase {
-            Ok(Phase::Suspended(expect)) if expect.external_wait_id == answer.external_wait_id => {
-                expect
-            }
-            _ => {
-                return Err(RuntimeError::Denied(format!(
-                    "instance {} is not waiting for {}",
-                    instance.id, answer.external_wait_id
-                )));
-            }
-        };
+        if Phase::parse(&instance.phase) != Some(Phase::Suspended) {
+            return Err(RuntimeError::Denied(format!(
+                "instance {} is not waiting for {}",
+                instance.id, answer.external_wait_id
+            )));
+        }
         let session = self.inner.agents.session(instance.topic_id).await?;
         let _gate = session.gate.lock().await;
-        session.handle.resume(instance.id, expect, answer).await?;
+        session.handle.resume(instance.id, answer).await?;
         Ok(())
     }
 }

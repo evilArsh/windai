@@ -2,9 +2,8 @@
 mod common;
 use common::{Fixture, event_until, eventually};
 use std::collections::BTreeSet;
-use wind_core::agent::CancelOrigin;
 use wind_core::agent::Phase;
-use wind_core::llm::domain::{LlmDomain, Suspended, WaitAnswer};
+use wind_core::llm::domain::WaitAnswer;
 use wind_runtime::RuntimeError;
 use wind_wire::{AgentMode, Content, Role};
 
@@ -97,7 +96,7 @@ async fn recovery_consumes_running_pending_but_preserves_cancelled_pending() {
     for cancelled in [false, true] {
         let f = Fixture::new().await;
         let phase = if cancelled {
-            Phase::Cancelled(CancelOrigin::External)
+            Phase::Cancelled
         } else {
             Phase::Running
         };
@@ -144,11 +143,10 @@ async fn recovery_consumes_running_pending_but_preserves_cancelled_pending() {
 #[tokio::test]
 async fn cancelling_a_suspended_subtree_clears_all_pending() {
     let f = Fixture::new().await;
-    let phase = Phase::Suspended(Suspended {
-        external_wait_id: 7,
-    });
-    let root = f.instance(None, AgentMode::Sync, phase.clone()).await;
-    let child = f.instance(Some(root), AgentMode::Sync, phase).await;
+    let root = f.instance(None, AgentMode::Sync, Phase::Suspended).await;
+    let child = f
+        .instance(Some(root), AgentMode::Sync, Phase::Suspended)
+        .await;
     f.pending(root, "root").await;
     f.pending(child, "child").await;
     let runtime = f.open().await;
@@ -168,17 +166,9 @@ async fn cancelling_a_suspended_subtree_clears_all_pending() {
 }
 
 #[tokio::test]
-async fn resume_rejects_missing_mismatched_and_answered_waits() {
+async fn resume_rejects_missing_and_answered_waits() {
     let f = Fixture::new().await;
-    let root = f
-        .instance(
-            None,
-            AgentMode::Sync,
-            Phase::Suspended(Suspended {
-                external_wait_id: 999,
-            }),
-        )
-        .await;
+    let root = f.instance(None, AgentMode::Sync, Phase::Suspended).await;
     let turn = f.storage.create_turn(f.topic, root, None).await.unwrap();
     let message = f
         .storage
@@ -191,28 +181,21 @@ async fn resume_rejects_missing_mismatched_and_answered_waits() {
         .await
         .unwrap();
     let runtime = f.open().await;
-    for id in [-1, wait] {
-        assert!(matches!(
-            runtime
-                .resume(WaitAnswer {
-                    external_wait_id: id,
-                    decisions: vec![]
-                })
-                .await,
-            Err(RuntimeError::Denied(_))
-        ));
-    }
+    assert!(matches!(
+        runtime
+            .resume(WaitAnswer {
+                external_wait_id: -1,
+                decisions: vec![]
+            })
+            .await,
+        Err(RuntimeError::Denied(_))
+    ));
     f.storage
         .answer_external_wait(wait, serde_json::json!([]))
         .await
         .unwrap();
-    let (phase, payload) = Phase::<LlmDomain>::Suspended(Suspended {
-        external_wait_id: wait,
-    })
-    .columns()
-    .unwrap();
     f.storage
-        .update_instance_phase(root, &phase, payload)
+        .update_instance_phase(root, Phase::Suspended.as_str())
         .await
         .unwrap();
     assert!(matches!(
@@ -349,13 +332,8 @@ async fn matching_wait_resumes_after_restart_and_records_the_answer() {
         .create_external_wait(root, message, serde_json::json!([]))
         .await
         .unwrap();
-    let (phase, payload) = Phase::<LlmDomain>::Suspended(Suspended {
-        external_wait_id: wait,
-    })
-    .columns()
-    .unwrap();
     f.storage
-        .update_instance_phase(root, &phase, payload)
+        .update_instance_phase(root, Phase::Suspended.as_str())
         .await
         .unwrap();
     let runtime = f.open().await;
@@ -398,7 +376,7 @@ async fn malformed_phase_does_not_reopen_its_pending_inputs() {
         .instance(Some(root), AgentMode::Sync, Phase::Running)
         .await;
     f.storage
-        .update_instance_phase(root, "suspended", Some("not-json".into()))
+        .update_instance_phase(root, "unknown")
         .await
         .unwrap();
     f.pending(root, "must remain pending").await;

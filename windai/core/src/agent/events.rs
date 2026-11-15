@@ -66,16 +66,30 @@ pub struct AgentPersistFailed {
     pub error: String,
 }
 
-/// 实例的 Phase 变化，只带 Phase 判别式与载荷
+/// 相位的细节
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentDetail {
+    Suspended {
+        /// 外部等待标识
+        external_wait_id: i64,
+    },
+    Failed {
+        /// 失败说明
+        error: String,
+    },
+}
+
+/// 实例的 Phase 变化
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentStatus {
     /// 实例标识
     pub instance_id: i64,
     /// Phase 判别式
     pub phase: String,
-    /// Phase 的载荷
+    /// 相位的细节
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub phase_payload: Option<serde_json::Value>,
+    pub detail: Option<AgentDetail>,
 }
 
 /// 树的结构快照
@@ -97,9 +111,6 @@ pub struct AgentNodeView {
     pub detached: bool,
     /// Phase 判别式
     pub phase: String,
-    /// Phase 的载荷
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub phase_payload: Option<serde_json::Value>,
 }
 
 /// 待放行的一次调用

@@ -1,43 +1,22 @@
 # Agent 树
 
-`wind_core::agent` 是一棵与业务无关的 agent 实例树。树的每个节点代表一个运行实例，
+`wind_core::agent` 是一棵只承载 LLM 实例的 agent 树。树的每个节点代表一个 LLM 运行实例，
 节点的相位（节点当前状态）、待消费输入与派生关系由一组事件归约得到；归约指用事件更新
 树状态并产生副作用，由 `Agent` 执行：持久化相位、发布事件、启动或停止一次运行。
 
-本文描述树的状态机、事件与副作用、取消与恢复。具体业务类型 `LlmDomain` 的回合流程见
-「LLM 回合」；树节点的数据库行见「存储」。
-
-## Domain
-
-树不决定一次运行做什么，也不决定运行结果长什么样。`Domain` 只声明五组关联类型：
-
-```rust
-pub trait Domain: 'static + Clone {
-    type Spec: Serialize + DeserializeOwned + Clone + Debug + Send + Sync;
-    type Suspend: Serialize + DeserializeOwned + Clone + PartialEq + Debug + Send + Sync;
-    type Resume: Debug + Send + Sync;
-    type Output: Serialize + DeserializeOwned + Clone + Debug + Send + Sync;
-    type Error: Serialize + DeserializeOwned + Clone + Debug + Send + Sync;
-}
-```
-
-| 关联类型 | 含义 |
-| --- | --- |
-| `Spec` | 启动或排队一次运行所需的输入 |
-| `Suspend` | 运行挂起时向外保存的载荷 |
-| `Resume` | 恢复挂起运行所需的输入 |
-| `Output` | 正常完成的结果 |
-| `Error` | 失败的结果 |
-
-本仓库唯一的实现是 `LlmDomain`：
+树不解释回合内容。运行输入、挂起、恢复、输出与错误由 `wind_core::llm::domain` 的具体
+类型表达：
 
 | 类型 | 取值 |
 | --- | --- |
-| `Spec` | `LlmSpec { instance_id, message_id?, pending_id?, turn_id? }` |
-| `Suspend` | `Suspended { external_wait_id }` |
-| `Resume` | `WaitAnswer { external_wait_id, decisions }` |
-| `Output` | `LlmOutcome { message_id }` |
-| `Error` | `LlmFailure { message_id?, error }` |
+| `LlmSpec` | `{ instance_id, message_id?, pending_id?, turn_id? }` |
+| `WaitAnswer` | `{ external_wait_id, decisions }` |
+| `LlmOutcome` | `{ message_id }` |
+| `LlmFailure` | `{ message_id?, error }` |
+| `Suspended` | `{ external_wait_id }` |
+
+域结果不进入相位：完成与失败的落点是 `llm_outcomes`，挂起等待的落点是 `external_waits`。
+相位只持久化状态字符串。具体回合流程见「LLM 回合」；树节点的数据库行见「存储」。
 
 ## 节点与树
 
@@ -45,19 +24,19 @@ pub trait Domain: 'static + Clone {
 pub type NodeId = i64;
 pub type JobId = u64;
 
-pub struct Node<D: Domain> {
+pub struct Node {
     pub id: NodeId,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
-    pub phase: Phase<D>,
+    pub phase: Phase,
     pub job: Option<JobId>,
     pub detached: bool,
-    pub pending: VecDeque<D::Spec>,
+    pub pending: VecDeque<LlmSpec>,
     pub delivered: bool,
 }
 
-pub struct Tree<D: Domain> {
-    nodes: BTreeMap<NodeId, Node<D>>,
+pub struct Tree {
+    nodes: BTreeMap<NodeId, Node>,
     root: Option<NodeId>,
     job_seq: JobId,
 }
@@ -85,13 +64,13 @@ pub struct Tree<D: Domain> {
 ## 相位
 
 ```rust
-pub enum Phase<D: Domain> {
+pub enum Phase {
     Running,
-    Suspended(D::Suspend),
+    Suspended,
     WaitingChildren,
-    Done(D::Output),
-    Failed(D::Error),
-    Cancelled(CancelOrigin),
+    Done,
+    Failed,
+    Cancelled,
     Aborted,
 }
 
@@ -106,30 +85,28 @@ pub enum CancelOrigin {
 | `Running` | 有一次运行在飞 | 否 |
 | `Suspended` | 运行已挂起，等待外部输入 | 否 |
 | `WaitingChildren` | 有未终态的非 detached 子节点 | 否 |
-| `Done` | 正常完成 | 是 |
-| `Failed` | 运行返回错误 | 是 |
-| `Cancelled` | 被取消；`External` 为直接取消，`Ancestor(root)` 为随祖先取消 | 是 |
+| `Done` | 正常完成，结果在 `llm_outcomes` | 是 |
+| `Failed` | 运行返回错误，错误在 `llm_outcomes` | 是 |
+| `Cancelled` | 被取消 | 是 |
 | `Aborted` | 运行以不可解释的方式中止，如 panic 或恢复时发现没有任务 | 是 |
 
-`has_live_job` 只对 `Running` 为真。相位序列化为 `phase` 判别式与 `phase_payload` 载荷两列：
-
-- `serde` tag 为 `phase`，content 为 `phase_payload`，全部 `snake_case`。
-- `Phase::columns` 返回 `(String, Option<String>)`，载荷是 JSON 文本。
-- `Phase::from_columns` 用同一形状反序列化。
+`has_live_job` 只对 `Running` 为真。相位以 `phase.as_str()` 写入
+`agent_instances.phase`，读取时用 `Phase::parse`；相位不携带任何载荷。取消请求的来源由
+`CancelOrigin` 表达（`External` 或 `Ancestor(root)`），不写入相位。
 
 ## 事件与副作用
 
 ```rust
-pub enum Event<D: Domain> {
-    Spawn { id, parent, spec, detached },
-    Enqueue { node, spec },
+pub enum Event {
+    Spawn { id, parent, spec: LlmSpec, detached },
+    Enqueue { node, spec: LlmSpec },
     Deliver { node },
-    Resume { node, expect: D::Suspend, input: D::Resume },
+    Resume { node, input: WaitAnswer },
     CancelRequest { root, origin },
-    Suspended { node, job, payload: D::Suspend },
-    Spawned { node, job, spawn: Vec<SpawnRequest<D>> },
-    Completed { node, job, output: D::Output },
-    Failed { node, job, error: D::Error },
+    Suspended { node, job, external_wait_id: i64 },
+    Spawned { node, job, spawn: Vec<SpawnRequest> },
+    Completed { node, job },
+    Failed { node, job, error: String },
     Aborted { node, job },
     Recovered { node },
 }
@@ -140,17 +117,17 @@ pub enum Event<D: Domain> {
 `Recovered` 只在启动恢复时逐个节点发送。
 
 ```rust
-pub enum Effect<D: Domain> {
-    Launch { node, job, input: Input<D> },
+pub enum Effect {
+    Launch { node, job, input: Input },
     Stop { node, job },
     Persist { node },
-    Publish(TreeEvent<D>),
+    Publish(TreeEvent),
     Deliver { node },
 }
 
-pub enum TreeEvent<D: Domain> {
+pub enum TreeEvent {
     NodeCreated { node, parent },
-    PhaseChanged { node, to: Phase<D> },
+    PhaseChanged { node, to: Phase, detail: Option<AgentDetail> },
     Sealed { root },
 }
 ```
@@ -179,10 +156,10 @@ pub enum TreeEvent<D: Domain> {
 | `Spawn` | id 未重复、父节点存在 | 插入 `Running` 节点；分配 job；`Persist`、`NodeCreated`、`Launch(Fresh)` |
 | `Enqueue` | 节点存在 | 入 `pending`；节点终态时立即 `drain_pending` |
 | `Deliver` | 节点存在 | 置 `delivered = true`；无副作用 |
-| `Completed` / `Failed` | job 是当前 job 且相位为 `Running` | `finish_terminal` |
+| `Completed` / `Failed` | job 是当前 job 且相位为 `Running` | `finish_terminal`；失败时 `PhaseChanged` 携带 `AgentDetail::Failed` |
 | `Spawned` | 同上 | 清空 job；逐个归约 `Spawn`；无屏障子节点则启动 `Children` 运行，否则转 `WaitingChildren` |
-| `Suspended` | 同上 | 清空 job；转 `Suspended(payload)`；`Persist`、`PhaseChanged` |
-| `Resume` | 相位是 `Suspended` 且载荷等于 `expect` | 新 job；转 `Running`；`Persist`、`PhaseChanged`、`Launch(External)` |
+| `Suspended` | 同上 | 清空 job；转 `Suspended`；`Persist`、`PhaseChanged` 携带 `AgentDetail::Suspended` |
+| `Resume` | 相位是 `Suspended` | 新 job；转 `Running`；`Persist`、`PhaseChanged`、`Launch(External)` |
 | `CancelRequest` | 根节点存在且非终态 | 后序取消整棵子树，见「取消」 |
 | `Aborted` | job 是当前 job | `finish_terminal(Aborted)` |
 | `Recovered` | — | 见「恢复」 |
@@ -190,11 +167,11 @@ pub enum TreeEvent<D: Domain> {
 `Input` 有四种形态，由 `Agent` 原样交给 `Runner`：
 
 ```rust
-pub enum Input<D: Domain> {
-    Fresh(D::Spec),
+pub enum Input {
+    Fresh(LlmSpec),
     Children,
-    External(D::Resume),
-    Idle(Vec<D::Spec>),
+    External(WaitAnswer),
+    Idle(Vec<LlmSpec>),
 }
 ```
 
@@ -248,14 +225,14 @@ Launch(Idle(specs))
     已终态 → 跳过
     记下当前 job
     job = None
-    phase = Cancelled(origin 或 Ancestor(root))
+    phase = Cancelled
     deliveries += owe_delivery(node)
     Persist、PhaseChanged、Stop(job)
 统一追加 deliveries
 最后 reenter_parent_if_ready(root)
 ```
 
-根节点使用请求给出的 `origin`；子孙使用 `CancelOrigin::Ancestor(root)`。子节点先于父节点
+请求仍携带 `CancelOrigin`，但相位只记录 `Cancelled`；来源不进入持久状态。子节点先于父节点
 处理，所以父节点唤醒时看到的子节点都已是终态。
 
 `owe_delivery` 只对 `detached` 节点置 `delivered = false` 并返回 `Effect::Deliver`。取消
@@ -314,13 +291,13 @@ pub struct Ctx {
 ## Agent 循环
 
 ```rust
-pub struct AgentOptions<D: Domain> {
+pub struct AgentOptions {
     pub topic_id: i64,
     pub storage: Storage,
     pub dispatcher: Arc<Dispatcher>,
-    pub runner: Arc<dyn Runner<D>>,
-    pub delivery: Option<Arc<dyn Deliver<D>>>,
-    pub restored: Vec<NodeSnapshot<D>>,
+    pub runner: Arc<dyn Runner>,
+    pub delivery: Option<Arc<dyn Deliver>>,
+    pub restored: Vec<NodeSnapshot>,
     pub cancel: CancellationToken,
 }
 ```
@@ -352,7 +329,7 @@ run():
 | --- | --- |
 | `spawn(id, parent, spec, detached)` | `Spawn` |
 | `enqueue(node, spec)` | `Enqueue` |
-| `resume(node, expect, input)` | `Resume` |
+| `resume(node, input)` | `Resume` |
 | `cancel(root, origin)` | `CancelRequest` |
 | `shutdown()` | 取消整个 `Agent` 的令牌 |
 | `is_stopped()` / `wait_stopped()` | 读/等待同一个令牌 |
@@ -367,7 +344,7 @@ Agent 完成该命令的归约及副作用处理。通道或确认端关闭时�
 `Agent` 只持久化相位：
 
 ```sql
-UPDATE agent_instances SET phase = ?, phase_payload = ? WHERE id = ?
+UPDATE agent_instances SET phase = ? WHERE id = ?
 ```
 
 受影响行数为 0 时记录日志，并发出 `core/agent.persist_failed`。该事件使用
@@ -379,13 +356,13 @@ UPDATE agent_instances SET phase = ?, phase_payload = ? WHERE id = ?
 | 树事件 | 事件 | 载荷 |
 | --- | --- | --- |
 | `NodeCreated { node, parent }` | `core/agent.spawn` | `AgentSpawn { instance_id, parent_id, detached }` |
-| `PhaseChanged { node, to }` | `core/agent.status` | `AgentStatus { instance_id, phase, phase_payload }` |
+| `PhaseChanged { node, to, detail }` | `core/agent.status` | `AgentStatus { instance_id, phase, detail? }` |
 | `Sealed { root }` | `core/agent.sealed` | `AgentSealed { instance_id }` |
 
-三者都使用 `log = true`，进入 `event_log` 与前端流。载荷中的 `phase` 是判别式字符串，
-`phase_payload` 是同一份相位载荷的 JSON 值。
+三者都使用 `log = true`，进入 `event_log` 与前端流。`phase` 是状态字符串；`detail` 只在
+实时事件中携带 `Suspended { external_wait_id }` 或 `Failed { error }`，不写数据库。
 
-## `LlmDomain` 的接线
+## LLM 接线
 
 | 树动作 | `LlmRunner` 的行为 |
 | --- | --- |
@@ -394,8 +371,8 @@ UPDATE agent_instances SET phase = ?, phase_payload = ? WHERE id = ?
 | `Launch(External(answer))` | 先校验并答复 `external_waits`，执行批准的工具，再组装上下文进入模型回合 |
 | `Launch(Idle(specs))` | 把多条待消费输入合成一条用户消息，进入模型回合 |
 | 返回 `Outcome::Spawn { spawn }` | 树为每个子实例插入 `Spawn`，父节点转 `WaitingChildren` 或立即运行 |
-| 返回 `Outcome::Suspend { payload }` | 树转 `Suspended` 并持久化；等待 `Resume` |
-| 返回 `Outcome::Completed` / `Failed` | 树转 `Done` / `Failed`；终态节点若仍有排队输入，立即 drain |
+| 返回 `Outcome::Suspend { external_wait_id }` | 树转 `Suspended` 并持久化；等待 `Resume` |
+| 返回 `Outcome::Completed` / `Failed` | `LlmRunner` 先写 `llm_outcomes`，树再转 `Done` / `Failed`；终态节点若仍有排队输入，立即 drain |
 
 ## 当前边界
 

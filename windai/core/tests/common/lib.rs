@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use wind_core::agent::handler::{Agent, AgentHandle, AgentOptions};
 use wind_core::feed::{self, FeedError, FeedHandle, FeedOptions, ShutdownReport};
 use wind_core::llm::LlmRunner;
-use wind_core::llm::domain::{LlmDomain, LlmSpec};
+use wind_core::llm::domain::LlmSpec;
 use wind_core::resources::ResourceService;
 use wind_core::script::ScriptRuntime;
 use wind_event::{
@@ -168,7 +168,7 @@ pub async fn seed_topic(fixture: &Fixture, label: &str, model: i64) -> Root {
         .await
         .expect("建话题");
     let instance = storage
-        .create_agent_instance(topic, None, AgentRole::Main, None, "running", None)
+        .create_node(topic, None, AgentRole::Main, false, "running")
         .await
         .expect("建主实例");
     Root {
@@ -192,19 +192,14 @@ pub async fn seed_pending(storage: &Storage, instance: i64, prompt: &str) -> i64
 }
 
 /// 挂上 LlmRunner 并投放主节点
-pub async fn start_agent(
-    bus: &Bus,
-    storage: &Storage,
-    root: &Root,
-    pending: i64,
-) -> AgentHandle<LlmDomain> {
+pub async fn start_agent(bus: &Bus, storage: &Storage, root: &Root, pending: i64) -> AgentHandle {
     let runner = Arc::new(LlmRunner::new(
         storage.clone(),
         Arc::clone(&bus.dispatcher),
         bus.services.clone(),
         bus.services.clone(),
     ));
-    let handle = Agent::<LlmDomain>::start(AgentOptions {
+    let handle = Agent::start(AgentOptions {
         topic_id: root.topic,
         storage: storage.clone(),
         dispatcher: Arc::clone(&bus.dispatcher),

@@ -1,8 +1,7 @@
 use crate::app::{BlockView, MessageView, ModView, NodeView, phase_detail};
 use crate::config::Selection;
-use std::collections::HashSet;
-use wind_core::agent::Phase;
-use wind_core::llm::domain::LlmDomain;
+use std::collections::{HashMap, HashSet};
+use wind_core::agent::events::AgentDetail;
 use wind_storage::error::StorageError;
 use wind_storage::{AgentInstance, ContextRow, Model, Provider, Storage, Topic};
 use wind_wire::{AgentRole, Usage};
@@ -82,7 +81,34 @@ pub async fn load_session(storage: &Storage, topic_id: i64) -> Result<LoadedSess
         .iter()
         .find(|instance| instance.role == AgentRole::Main)
         .map(|instance| instance.id);
-    let nodes = instances.into_iter().map(node_view).collect();
+    let outcomes: HashMap<i64, _> = storage
+        .list_llm_outcomes(topic_id)
+        .await?
+        .into_iter()
+        .map(|outcome| (outcome.instance_id, outcome))
+        .collect();
+    let waits: HashMap<i64, i64> = storage
+        .list_unanswered_waits(topic_id)
+        .await?
+        .into_iter()
+        .map(|wait| (wait.instance_id, wait.id))
+        .collect();
+    let nodes = instances
+        .into_iter()
+        .map(|instance| {
+            let detail = match instance.phase.as_str() {
+                "suspended" => waits.get(&instance.id).map(|id| AgentDetail::Suspended {
+                    external_wait_id: *id,
+                }),
+                "failed" => outcomes
+                    .get(&instance.id)
+                    .and_then(|outcome| outcome.error.clone())
+                    .map(|error| AgentDetail::Failed { error }),
+                _ => None,
+            };
+            node_view(instance, detail.as_ref())
+        })
+        .collect();
     let mods = load_mods(storage, topic_id).await?;
     let (messages, usage) = match main {
         Some(main_id) => {
@@ -123,14 +149,8 @@ pub(crate) async fn load_mods(
     Ok(mods)
 }
 
-fn node_view(instance: AgentInstance) -> NodeView {
-    let (suspended_wait, reason) = match Phase::<LlmDomain>::from_columns(
-        &instance.phase,
-        instance.phase_payload.as_deref(),
-    ) {
-        Ok(phase) => phase_detail(&phase),
-        Err(_) => (None, None),
-    };
+fn node_view(instance: AgentInstance, detail: Option<&AgentDetail>) -> NodeView {
+    let (suspended_wait, reason) = phase_detail(&instance.phase, detail);
     NodeView {
         id: instance.id,
         parent_id: instance.parent_id,

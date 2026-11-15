@@ -1,4 +1,4 @@
-use super::domain::{LlmDomain, LlmSpec};
+use super::domain::LlmSpec;
 use super::events::{CORE_PROMPT_COLLECT, PromptCollect};
 use super::rule::compile_rules;
 use super::tools::{SpawnAgentAction, ToolCatalog};
@@ -26,7 +26,7 @@ use wind_wire::{AgentMode, AgentRole, Block, Content, FunctionCallOutput, Messag
 struct ChildState {
     child_id: i64,
     mode: Option<AgentMode>,
-    phase: std::result::Result<Phase<LlmDomain>, String>,
+    phase: std::result::Result<Phase, String>,
     reply: String,
 }
 
@@ -310,26 +310,23 @@ pub async fn create_spawn_requests(
     topic: &Topic,
     instance_id: i64,
     actions: Vec<SpawnAgentAction>,
-) -> Result<Vec<(SpawnRequest<LlmDomain>, WrittenBlocks)>> {
+) -> Result<Vec<(SpawnRequest, WrittenBlocks)>> {
     let writtens = storage
         .with_tx(move |tx| async move {
-            let mut built: Vec<(SpawnRequest<LlmDomain>, WrittenBlocks)> =
-                Vec::with_capacity(actions.len());
+            let mut built: Vec<(SpawnRequest, WrittenBlocks)> = Vec::with_capacity(actions.len());
             for action in actions {
                 let mode = action.data.mode;
                 let task = action.data.task;
-                let (phase, phase_payload) = Phase::<LlmDomain>::Running.columns()?;
                 let child_instance_id = tx
-                    .create_agent_instance(
+                    .create_node(
                         topic.id,
                         Some(instance_id),
                         AgentRole::Child,
-                        Some(mode),
-                        &phase,
-                        phase_payload,
+                        mode == AgentMode::Background,
+                        Phase::Running.as_str(),
                     )
                     .await?;
-                tx.create_spawn_call_map(instance_id, &action.call_id, child_instance_id)
+                tx.create_edge(instance_id, &action.call_id, child_instance_id)
                     .await?;
 
                 let mut absorber = BlockAbsorb::new();
@@ -382,14 +379,12 @@ async fn child_states(
             child_id,
             mode,
             phase,
-            phase_payload,
             reply_part,
         } = row;
         let state = states.entry(call_id).or_insert_with(|| ChildState {
             child_id,
             mode: mode.as_deref().and_then(|text| text.parse().ok()),
-            phase: Phase::<LlmDomain>::from_columns(&phase, phase_payload.as_deref())
-                .map_err(|error| error.to_string()),
+            phase: Phase::parse(&phase).ok_or_else(|| format!("unknown phase: {phase}")),
             reply: String::new(),
         });
         if let Some(part) = reply_part {
@@ -437,11 +432,16 @@ fn spawn_output(call_id: String, state: Option<ChildState>) -> FunctionCallOutpu
         }
         Some(state) => match &state.phase {
             Ok(phase) => match phase {
-                Phase::Done(_) => Value::String(state.reply.clone()),
-                Phase::Suspended(wait) => {
-                    json!({ "instance_id": state.child_id, "phase": "suspended", "phase_payload": wait })
+                Phase::Done => {
+                    if state.reply.is_empty() {
+                        log::warn!("[llm] child {} is done without a reply", state.child_id);
+                    }
+                    Value::String(state.reply.clone())
                 }
-                Phase::Failed(_) | Phase::Cancelled(_) | Phase::Aborted => {
+                Phase::Suspended => {
+                    json!({ "instance_id": state.child_id, "phase": "suspended" })
+                }
+                Phase::Failed | Phase::Cancelled | Phase::Aborted => {
                     json!({ "error": "child task did not complete" })
                 }
                 Phase::Running | Phase::WaitingChildren => {
@@ -456,5 +456,87 @@ fn spawn_output(call_id: String, state: Option<ChildState>) -> FunctionCallOutpu
     FunctionCallOutput {
         id: call_id,
         content,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(phase: std::result::Result<Phase, String>, reply: &str) -> ChildState {
+        ChildState {
+            child_id: 7,
+            mode: None,
+            phase,
+            reply: reply.into(),
+        }
+    }
+
+    #[test]
+    fn done_reply_is_the_child_output() {
+        let output = spawn_output("call".into(), Some(state(Ok(Phase::Done), "hello")));
+        assert_eq!(output.content, serde_json::Value::String("hello".into()));
+    }
+
+    #[test]
+    fn done_without_a_reply_is_an_empty_string() {
+        let output = spawn_output("call".into(), Some(state(Ok(Phase::Done), "")));
+        assert_eq!(output.content, serde_json::Value::String(String::new()));
+    }
+
+    #[test]
+    fn suspended_reports_the_instance() {
+        let output = spawn_output("call".into(), Some(state(Ok(Phase::Suspended), "")));
+        assert_eq!(
+            output.content,
+            serde_json::json!({ "instance_id": 7, "phase": "suspended" })
+        );
+    }
+
+    #[test]
+    fn failed_reports_an_error() {
+        let output = spawn_output("call".into(), Some(state(Ok(Phase::Failed), "")));
+        assert_eq!(
+            output.content,
+            serde_json::json!({ "error": "child task did not complete" })
+        );
+    }
+
+    #[test]
+    fn running_reports_the_instance() {
+        let output = spawn_output("call".into(), Some(state(Ok(Phase::Running), "")));
+        assert_eq!(
+            output.content,
+            serde_json::json!({ "instance_id": 7, "phase": "running" })
+        );
+    }
+
+    #[test]
+    fn unknown_phase_reports_the_detail() {
+        let output = spawn_output("call".into(), Some(state(Err("future_phase".into()), "")));
+        assert_eq!(
+            output.content,
+            serde_json::json!({ "error": "child 7 has an unreadable phase: future_phase" })
+        );
+    }
+
+    #[test]
+    fn missing_child_reports_an_error() {
+        let output = spawn_output("call".into(), None);
+        assert_eq!(
+            output.content,
+            serde_json::json!({ "error": "spawn call call has no child" })
+        );
+    }
+
+    #[test]
+    fn background_child_is_running_regardless_of_its_phase() {
+        let mut child = state(Ok(Phase::Failed), "");
+        child.mode = Some(AgentMode::Background);
+        let output = spawn_output("call".into(), Some(child));
+        assert_eq!(
+            output.content,
+            serde_json::json!({ "instance_id": 7, "phase": "running" })
+        );
     }
 }

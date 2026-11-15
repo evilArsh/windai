@@ -159,8 +159,14 @@ CREATE TABLE IF NOT EXISTS agent_instances (
     role            TEXT    NOT NULL,
     mode            TEXT,
     phase           TEXT    NOT NULL,
-    phase_payload   TEXT,
     created_at      BIGINT
+);
+
+CREATE TABLE IF NOT EXISTS llm_outcomes (
+    instance_id  INTEGER PRIMARY KEY,
+    message_id   BIGINT,
+    error        TEXT,
+    updated_at   BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS agent_pending (
@@ -432,29 +438,28 @@ ORDER BY b.id
 
 | 函数 | 语义 |
 | --- | --- |
-| `create_spawn_call_map(parent_id, call_id, child_id)` | 写一行 `spawn_calls` |
-| `list_child_states(parent_id, call_ids)` | 读子实例的 `mode`、`phase`、`phase_payload` 与回复文本 |
+| `create_edge(parent_id, edge_ref, child_id)` | 写一行 `spawn_calls`；`edge_ref` 对树不透明，LLM 中为 `call_id` |
+| `list_child_states(parent_id, call_ids)` | 读子实例的 `mode`、`phase` 与 `llm_outcomes.message_id` 对应的回复文本 |
 | `spawn_call_of_child(child_id)` | 按子实例读配对行；`child_id` 唯一 |
 | `claim_result_delivery(child_id)` | 只在 `result_delivered_at` 为空时写入当前时刻，返回是否由本次调用写入 |
 
-`list_child_states` 通过 `spawn_calls` 连接 `agent_instances`，再用
-`json_extract(i.phase_payload, '$.message_id')` 找到子实例当前消息的 `text` 块：
+`list_child_states` 通过 `spawn_calls` 连接 `agent_instances`，再按
+`llm_outcomes.message_id` 找到子实例当前消息的 `text` 块：
 
 ```sql
-SELECT s.call_id, i.id AS child_id, i.mode, i.phase, i.phase_payload,
+SELECT s.call_id, i.id AS child_id, i.mode, i.phase,
        b.content AS reply_part
 FROM spawn_calls s
 JOIN agent_instances i ON i.id = s.child_id
+LEFT JOIN llm_outcomes o ON o.instance_id = i.id
 LEFT JOIN block b
-    ON b.message_id = CASE
-        WHEN json_valid(i.phase_payload)
-        THEN json_extract(i.phase_payload, '$.message_id')
-        ELSE NULL
-    END
+    ON b.message_id = o.message_id
     AND b.kind = 'text'
 WHERE s.parent_id = ? AND s.call_id IN (...)
 ORDER BY s.call_id, b.seq
 ```
+
+一个子实例有多个 `text` 块时返回多行；调用方按 `call_id` 聚合 `reply_part`。
 
 `spawn_calls.result_delivered_at` 是后台结果的交付标记：交付实现在同一事务里插入
 `background_result` 待消费行并写入该列，重复的终态事件不再交付。父实例唤醒时的
@@ -464,14 +469,17 @@ ORDER BY s.call_id, b.seq
 
 | 函数 | 语义 |
 | --- | --- |
-| `create_agent_instance(topic_id, parent_id, role, mode, phase, phase_payload)` | 插入节点，`created_at` 为当前秒 |
+| `create_node(topic_id, parent_id, role, detached, phase)` | 插入节点，`created_at` 为当前秒；`detached` 写为 `mode` 的 `background` 或 `sync` |
 | `ensure_main(topic_id, mode)` | 插入主实例或返回已有的主实例；冲突时不覆盖已存在的相位 |
 | `get_instance_by_id(instance_id)` | 读取节点 |
 | `list_instances_by_topic(topic_id)` | 按 `id` 升序返回话题的全部节点 |
-| `update_instance_phase(instance_id, phase, phase_payload)` | 更新相位；0 行返回 `NoRowsAffected` |
+| `update_instance_phase(instance_id, phase)` | 更新相位；0 行返回 `NoRowsAffected` |
+| `record_llm_outcome(instance_id, message_id, error)` | 写入或覆盖一次 LLM 结果 |
+| `get_llm_outcome(instance_id)` | 读取单个实例的结果行 |
+| `list_llm_outcomes(topic_id)` | 按实例 id 升序返回话题的全部结果行 |
 
-`role` 取 `main` 或 `child`，`mode` 取 `sync`、`background` 或空。相位列由
-`Phase::columns` 生成：`phase` 是判别式，`phase_payload` 是 JSON 文本。
+`role` 取 `main` 或 `child`，`mode` 取 `sync`、`background` 或空。相位只写
+`phase.as_str()` 生成的字符串，结果指针与错误写 `llm_outcomes`。
 
 ### 外部等待
 
@@ -480,6 +488,7 @@ ORDER BY s.call_id, b.seq
 | `create_external_wait(instance_id, message_id, payload)` | 插入等待，`payload` 序列化为 JSON |
 | `get_external_wait(id)` | 读取等待 |
 | `answer_external_wait(id, decisions)` | 只在 `answered_at` 与 `decision_json` 都为空时写入；返回是否由本次调用写入 |
+| `list_unanswered_waits(topic_id)` | 按 `id` 升序返回话题内 `answered_at` 为空的等待 |
 
 `answer_external_wait` 的更新语句带 `WHERE id = ? AND answered_at IS NULL AND
 decision_json IS NULL RETURNING id`，因此重复答复不会覆盖第一次的结果。

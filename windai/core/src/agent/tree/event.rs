@@ -1,26 +1,26 @@
 use crate::agent::{Input, SpawnRequest};
+use crate::llm::domain::{LlmSpec, WaitAnswer};
 
-use super::{JobId, NodeId, domain::Domain, phase::CancelOrigin, view::TreeEvent};
+use super::{JobId, NodeId, phase::CancelOrigin, view::TreeEvent};
 
 #[derive(Debug)]
-pub enum Event<D: Domain> {
+pub enum Event {
     Spawn {
         id: NodeId,
         parent: Option<NodeId>,
-        spec: D::Spec,
+        spec: LlmSpec,
         detached: bool,
     },
     Enqueue {
         node: NodeId,
-        spec: D::Spec,
+        spec: LlmSpec,
     },
     Deliver {
         node: NodeId,
     },
     Resume {
         node: NodeId,
-        expect: D::Suspend,
-        input: D::Resume,
+        input: WaitAnswer,
     },
     CancelRequest {
         root: NodeId,
@@ -29,22 +29,21 @@ pub enum Event<D: Domain> {
     Suspended {
         node: NodeId,
         job: JobId,
-        payload: D::Suspend,
+        external_wait_id: i64,
     },
     Spawned {
         node: NodeId,
         job: JobId,
-        spawn: Vec<SpawnRequest<D>>,
+        spawn: Vec<SpawnRequest>,
     },
     Completed {
         node: NodeId,
         job: JobId,
-        output: D::Output,
     },
     Failed {
         node: NodeId,
         job: JobId,
-        error: D::Error,
+        error: String,
     },
     Aborted {
         node: NodeId,
@@ -55,7 +54,7 @@ pub enum Event<D: Domain> {
     },
 }
 
-impl<D: Domain> Event<D> {
+impl Event {
     pub fn node(&self) -> Option<NodeId> {
         match self {
             Event::Spawn { parent, .. } => *parent,
@@ -85,11 +84,11 @@ impl<D: Domain> Event<D> {
 }
 
 #[derive(Debug)]
-pub enum Effect<D: Domain> {
+pub enum Effect {
     Launch {
         node: NodeId,
         job: JobId,
-        input: Input<D>,
+        input: Input,
     },
     Stop {
         node: NodeId,
@@ -98,7 +97,7 @@ pub enum Effect<D: Domain> {
     Persist {
         node: NodeId,
     },
-    Publish(TreeEvent<D>),
+    Publish(TreeEvent),
     Deliver {
         node: NodeId,
     },

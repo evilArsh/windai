@@ -5,7 +5,6 @@ use tempfile::TempDir;
 use tokio::time::timeout;
 use wind_core::agent::Phase;
 use wind_core::feed::Subscription;
-use wind_core::llm::domain::LlmDomain;
 use wind_runtime::{Runtime, RuntimeOptions};
 use wind_storage::Storage;
 use wind_wire::event::FeedEvent;
@@ -38,15 +37,9 @@ impl Fixture {
             .await
             .unwrap()
     }
-    pub async fn instance(
-        &self,
-        parent: Option<i64>,
-        mode: AgentMode,
-        phase: Phase<LlmDomain>,
-    ) -> i64 {
-        let (phase, payload) = phase.columns().unwrap();
+    pub async fn instance(&self, parent: Option<i64>, mode: AgentMode, phase: Phase) -> i64 {
         self.storage
-            .create_agent_instance(
+            .create_node(
                 self.topic,
                 parent,
                 if parent.is_some() {
@@ -54,9 +47,8 @@ impl Fixture {
                 } else {
                     AgentRole::Main
                 },
-                Some(mode),
-                &phase,
-                payload,
+                mode == AgentMode::Background,
+                phase.as_str(),
             )
             .await
             .unwrap()

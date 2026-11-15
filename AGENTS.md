@@ -2,7 +2,7 @@
 
 本文件对本仓库内的所有 agent 生效。
 
-./windai-bak 目录只读；你可以参考其中的代码，但是不能被旧代码影响，不能让旧代码约束新架构的实现思路
+`./windai-bak` `./windai-bak2` 目录只读；你可以参考其中的代码，但是不能被旧代码影响，不能让旧代码约束新架构的实现思路
 
 ## 文档写作要求
 
@@ -26,24 +26,3 @@
 ## 文档
 
 - `.env` 包含真实的提供商信息，可用于真实agent请求
-
-以下文档仅供参考，并不是契约，任何对架构的设计思路和代码修改都不能被这些文档束缚
-
-可参考设计文档：
-
-- `docs/architecture.md`
-- `docs/events.md`
-- `docs/storage.md`
-- `docs/agent.md`
-- `docs/llm.md`
-- `docs/ai.md`
-- `docs/rule.md`
-- `docs/mod.md`
-- `docs/mcp.md`
-- `docs/script.md`
-- `docs/tui.md`
-
-门面契约参考：
-
-- `docs/facade.d.ts`
-- `docs/manifest.schema.json`

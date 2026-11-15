@@ -1,4 +1,4 @@
-use self::domain::{LlmDomain, LlmFailure, LlmOutcome, LlmSpec, Suspended, WaitAnswer};
+use self::domain::{LlmFailure, LlmOutcome, LlmSpec, Suspended, WaitAnswer};
 use self::events::{
     CORE_LLM_REQUEST, CORE_LLM_TOOLCALL, CORE_RULE_APPLY, InterruptedReason, LlmRequest, RuleApply,
     ToolCalls,
@@ -6,7 +6,7 @@ use self::events::{
 use self::rule::{apply_rules, context_of};
 use self::stream::{MessageStream, notify_persisted_block};
 use self::tools::{ExecutedPlan, SpawnAgentAction, denied_result};
-use crate::agent::{Ctx, Deliver, Delivery, Input, Outcome, Runner, SpawnRequest};
+use crate::agent::{Ctx, Deliver, Delivery, Input, Outcome, Phase, Runner, SpawnRequest};
 use crate::error::CoreError;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -63,7 +63,7 @@ impl LlmRunner {
         turn_id: Option<i64>,
         reentry: bool,
         cancel: CancellationToken,
-    ) -> Result<Outcome<LlmDomain>, LlmFailure> {
+    ) -> Result<Outcome, LlmFailure> {
         let topic = turn::topic_of(&self.storage, instance_id)
             .await
             .map_err(|error| failure(error, message_id))?;
@@ -124,7 +124,7 @@ impl LlmRunner {
         mut contexts: Vec<Message>,
         prepared: Option<turn::Prepared>,
         cancel: CancellationToken,
-    ) -> Result<Outcome<LlmDomain>, LlmFailure> {
+    ) -> Result<Outcome, LlmFailure> {
         let mut rounds = 0;
         let prepared = match prepared {
             Some(prepared) => prepared,
@@ -294,7 +294,7 @@ impl LlmRunner {
         instance_id: i64,
         answer: WaitAnswer,
         cancel: CancellationToken,
-    ) -> Result<Outcome<LlmDomain>, LlmFailure> {
+    ) -> Result<Outcome, LlmFailure> {
         let (turn, wait, answer) = self
             .storage
             .with_tx(async |tx| {
@@ -408,8 +408,8 @@ impl LlmRunner {
         &self,
         instance_id: i64,
         cancel: CancellationToken,
-        input: Input<LlmDomain>,
-    ) -> Outcome<LlmDomain> {
+        input: Input,
+    ) -> Outcome {
         let (message_id, turn_id, reentry, specs) = match input {
             Input::Fresh(spec) => (spec.message_id, spec.turn_id, false, vec![spec]),
             Input::Children => (
@@ -465,7 +465,7 @@ impl LlmRunner {
         instance_id: i64,
         spawns: Vec<SpawnAgentAction>,
         message_id: Option<i64>,
-    ) -> Result<Vec<SpawnRequest<LlmDomain>>, LlmFailure> {
+    ) -> Result<Vec<SpawnRequest>, LlmFailure> {
         let requests = turn::create_spawn_requests(&self.storage, topic, instance_id, spawns)
             .await
             .map_err(|error| failure(error, message_id))?;
@@ -489,22 +489,48 @@ impl LlmRunner {
 
 /// agent运行时 llm 侧的实现
 #[async_trait::async_trait]
-impl Runner<LlmDomain> for LlmRunner {
-    async fn run(&self, ctx: Ctx, input: Input<LlmDomain>) -> Outcome<LlmDomain> {
-        tokio::select! {
+impl Runner for LlmRunner {
+    async fn run(&self, ctx: Ctx, input: Input) -> Outcome {
+        let node = ctx.node;
+        let outcome = tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => Outcome::Failed(cancel_failure(None)),
-            outcome = self.run_inner(ctx.node, ctx.cancel.clone(), input) => outcome,
+            outcome = self.run_inner(node, ctx.cancel.clone(), input) => outcome,
+        };
+        self.record_outcome(node, outcome).await
+    }
+}
+
+impl LlmRunner {
+    async fn record_outcome(&self, node: i64, outcome: Outcome) -> Outcome {
+        let result = match &outcome {
+            Outcome::Completed(output) => {
+                self.storage
+                    .record_llm_outcome(node, Some(output.message_id), None)
+                    .await
+            }
+            Outcome::Failed(failure) => {
+                self.storage
+                    .record_llm_outcome(node, failure.message_id, Some(&failure.error))
+                    .await
+            }
+            Outcome::Suspend(_) | Outcome::Spawn { .. } => return outcome,
+        };
+        match result {
+            Ok(()) => outcome,
+            Err(error) => {
+                log::error!("[llm] cannot record the outcome of {node}: {error}");
+                Outcome::Failed(LlmFailure {
+                    message_id: None,
+                    error: format!("cannot record the run outcome: {error}"),
+                })
+            }
         }
     }
 }
 #[async_trait::async_trait]
-impl Deliver<LlmDomain> for LlmRunner {
-    async fn deliver(
-        &self,
-        child: i64,
-        parent: i64,
-    ) -> Result<Option<Delivery<LlmDomain>>, CoreError> {
+impl Deliver for LlmRunner {
+    async fn deliver(&self, child: i64, parent: i64) -> Result<Option<Delivery>, CoreError> {
         let Some(call) = self.storage.spawn_call_of_child(child).await? else {
             return Ok(None);
         };
@@ -515,10 +541,7 @@ impl Deliver<LlmDomain> for LlmRunner {
             .storage
             .list_child_states(parent, &[&call.call_id])
             .await?;
-        let phase = rows
-            .first()
-            .map(|row| row.phase.as_str())
-            .unwrap_or_default();
+        let phase = rows.first().and_then(|row| Phase::parse(&row.phase));
         let reply: String = rows
             .iter()
             .filter_map(|row| row.reply_part.as_deref())
@@ -540,11 +563,16 @@ impl Deliver<LlmDomain> for LlmRunner {
     }
 }
 
-fn content_of(child_id: i64, phase: &str, reply: &str) -> Vec<Content> {
-    let text = if phase == "done" && !reply.trim().is_empty() {
-        reply.to_owned()
-    } else {
-        format!("background child {child_id} ended with phase {phase}")
+fn content_of(child_id: i64, phase: Option<Phase>, reply: &str) -> Vec<Content> {
+    let text = match phase {
+        Some(Phase::Done) if !reply.trim().is_empty() => reply.to_owned(),
+        Some(phase) => {
+            format!(
+                "background child {child_id} ended with phase {}",
+                phase.as_str()
+            )
+        }
+        None => format!("background child {child_id} ended with an unknown phase"),
     };
     vec![Content::new_text(text)]
 }

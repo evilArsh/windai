@@ -5,7 +5,7 @@ use wind_tui::app::{MessageView, ModView, Session};
 use wind_tui::fetch::load_session;
 use wind_tui::reduce::apply;
 use wind_wire::event::{Envelope, EventKey, FeedEvent, Origin, Scope, Shape, Source, Target};
-use wind_wire::{AgentMode, AgentRole, Block, Body, Role, Usage};
+use wind_wire::{AgentRole, Block, Body, Role, Usage};
 
 const CURRENT_TOPIC: i64 = 7;
 
@@ -425,25 +425,11 @@ async fn load_session_groups_blocks_and_sums_usage() {
         .await
         .expect("create the topic");
     let main = storage
-        .create_agent_instance(
-            topic_id,
-            None,
-            AgentRole::Main,
-            Some(AgentMode::Sync),
-            "running",
-            None,
-        )
+        .create_node(topic_id, None, AgentRole::Main, false, "running")
         .await
         .expect("create the main instance");
     storage
-        .create_agent_instance(
-            topic_id,
-            Some(main),
-            AgentRole::Child,
-            None,
-            "running",
-            None,
-        )
+        .create_node(topic_id, Some(main), AgentRole::Child, false, "running")
         .await
         .expect("create a child instance");
     let turn = storage
@@ -592,7 +578,7 @@ fn spawn(seq: i64, instance_id: i64, parent_id: Option<i64>) -> FeedEvent {
     )
 }
 
-fn status(seq: i64, instance_id: i64, phase: &str, payload: Option<Value>) -> FeedEvent {
+fn status(seq: i64, instance_id: i64, phase: &str, detail: Option<Value>) -> FeedEvent {
     event(
         seq,
         "core/agent.status",
@@ -600,7 +586,7 @@ fn status(seq: i64, instance_id: i64, phase: &str, payload: Option<Value>) -> Fe
         json!({
             "instance_id": instance_id,
             "phase": phase,
-            "phase_payload": payload
+            "detail": detail
         }),
     )
 }
@@ -626,38 +612,33 @@ async fn load_session_loads_nodes_and_mods() {
         .await
         .expect("create the topic");
     let main = storage
-        .create_agent_instance(
-            topic_id,
-            None,
-            AgentRole::Main,
-            Some(AgentMode::Sync),
-            "running",
-            None,
-        )
+        .create_node(topic_id, None, AgentRole::Main, false, "running")
         .await
         .expect("create the main instance");
     let waiting = storage
-        .create_agent_instance(
-            topic_id,
-            Some(main),
-            AgentRole::Child,
-            None,
-            "suspended",
-            Some(json!({"external_wait_id": 42}).to_string()),
-        )
+        .create_node(topic_id, Some(main), AgentRole::Child, false, "suspended")
         .await
         .expect("create a suspended instance");
+    let wait_turn = storage
+        .create_turn(topic_id, waiting, None)
+        .await
+        .expect("create a wait turn");
+    let wait_message = storage
+        .create_message(wait_turn, Role::Assistant, None)
+        .await
+        .expect("create a wait message");
+    let wait = storage
+        .create_external_wait(waiting, wait_message, json!([]))
+        .await
+        .expect("create a wait");
     let failed = storage
-        .create_agent_instance(
-            topic_id,
-            Some(main),
-            AgentRole::Child,
-            None,
-            "failed",
-            Some(json!({"message_id": null, "error": "boom\nstack"}).to_string()),
-        )
+        .create_node(topic_id, Some(main), AgentRole::Child, false, "failed")
         .await
         .expect("create a failed instance");
+    storage
+        .record_llm_outcome(failed, None, Some("boom\nstack"))
+        .await
+        .expect("record the failure");
     let weather = storage
         .install_mod("weather", &manifest("weather", 1))
         .await
@@ -686,7 +667,7 @@ async fn load_session_loads_nodes_and_mods() {
     assert_eq!(loaded.nodes[0].phase, "running");
     assert_eq!(loaded.nodes[1].parent_id, Some(main));
     assert_eq!(loaded.nodes[1].phase, "suspended");
-    assert_eq!(loaded.nodes[1].suspended_wait, Some(42));
+    assert_eq!(loaded.nodes[1].suspended_wait, Some(wait));
     assert!(loaded.nodes[1].reason.is_none());
     assert_eq!(loaded.nodes[2].phase, "failed");
     assert_eq!(loaded.nodes[2].reason.as_deref(), Some("boom"));
@@ -745,7 +726,7 @@ fn agent_status_updates_the_phase_and_syncs_a_terminal_message() {
             2,
             5,
             "failed",
-            Some(json!({"message_id": null, "error": "boom\nstack"}))
+            Some(json!({"kind": "failed", "error": "boom\nstack"}))
         )
     ));
     let node = &session.nodes[0];
@@ -761,7 +742,12 @@ fn agent_status_inserts_a_missing_node_and_decodes_the_payload() {
     let mut session = session(CURRENT_TOPIC, Some(9));
     assert!(apply(
         &mut session,
-        &status(1, 9, "suspended", Some(json!({"external_wait_id": 77})))
+        &status(
+            1,
+            9,
+            "suspended",
+            Some(json!({"kind": "suspended", "external_wait_id": 77}))
+        )
     ));
     assert_eq!(session.nodes.len(), 1);
     assert_eq!(session.nodes[0].id, 9);
@@ -776,7 +762,7 @@ fn agent_status_keeps_the_phase_on_a_bad_payload() {
     let log_before = session.log.entries().count();
     assert!(!apply(
         &mut session,
-        &status(2, 5, "suspended", Some(json!({"unexpected": 1})))
+        &status(2, 5, "suspended", Some(json!({"kind": "unexpected"})))
     ));
     assert_eq!(session.nodes[0].phase, "running");
     assert_eq!(session.log.entries().count(), log_before + 2);
@@ -849,7 +835,12 @@ fn a_repeated_terminal_status_does_not_interrupt_another_message() {
     assert!(apply(&mut session, &spawn(1, 5, None)));
     assert!(apply(
         &mut session,
-        &status(2, 5, "failed", Some(json!({"error": "first"})))
+        &status(
+            2,
+            5,
+            "failed",
+            Some(json!({"kind": "failed", "error": "first"}))
+        )
     ));
     assert_eq!(session.messages[1].interrupted.as_deref(), Some("failed"));
     assert!(apply(
@@ -858,7 +849,7 @@ fn a_repeated_terminal_status_does_not_interrupt_another_message() {
             3,
             5,
             "failed",
-            Some(json!({"error": "second failure with a new reason"}))
+            Some(json!({"kind": "failed", "error": "second failure with a new reason"}))
         )
     ));
     assert_eq!(session.messages[0].interrupted, None);
@@ -875,7 +866,12 @@ fn terminal_status_skips_history_messages() {
     session.messages.push(history);
     assert!(apply(
         &mut session,
-        &status(1, 5, "failed", Some(json!({"error": "boom"})))
+        &status(
+            1,
+            5,
+            "failed",
+            Some(json!({"kind": "failed", "error": "boom"}))
+        )
     ));
     assert_eq!(session.messages[1].interrupted, None);
     assert_eq!(session.messages[0].interrupted.as_deref(), Some("failed"));

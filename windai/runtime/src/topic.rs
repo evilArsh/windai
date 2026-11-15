@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use wind_core::agent::Phase;
 use wind_core::agent::handler::{Agent, AgentHandle, AgentOptions, NodeSnapshot};
 use wind_core::llm::LlmRunner;
-use wind_core::llm::domain::{LlmDomain, LlmSpec};
+use wind_core::llm::domain::LlmSpec;
 use wind_event::Dispatcher;
 use wind_storage::{AgentInstance, AgentPending, Storage};
 use wind_wire::{AgentMode, AgentRole};
@@ -26,7 +26,7 @@ struct SessionSlot {
 }
 
 pub(super) struct Session {
-    pub handle: AgentHandle<LlmDomain>,
+    pub handle: AgentHandle,
     pub main: Mutex<Option<i64>>,
     pub gate: AsyncMutex<()>,
     task: AsyncMutex<Option<JoinHandle<()>>>,
@@ -81,7 +81,7 @@ impl TopicAgents {
             .find(|instance| instance.role == AgentRole::Main)
             .map(|instance| instance.id);
         let restored = snapshots(instances, pending);
-        let (agent, handle) = Agent::<LlmDomain>::new(AgentOptions {
+        let (agent, handle) = Agent::new(AgentOptions {
             topic_id,
             storage: self.storage.clone(),
             dispatcher: self.dispatcher.clone(),
@@ -122,10 +122,7 @@ impl TopicAgents {
     }
 }
 
-fn snapshots(
-    instances: Vec<AgentInstance>,
-    pending: Vec<AgentPending>,
-) -> Vec<NodeSnapshot<LlmDomain>> {
+fn snapshots(instances: Vec<AgentInstance>, pending: Vec<AgentPending>) -> Vec<NodeSnapshot> {
     let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut inputs: HashMap<i64, Vec<LlmSpec>> = HashMap::new();
     for instance in &instances {
@@ -142,14 +139,17 @@ fn snapshots(
     instances
         .into_iter()
         .map(|instance| {
-            let phase = Phase::from_columns(&instance.phase, instance.phase_payload.as_deref())
-                .unwrap_or_else(|error| {
-                    log::warn!("[runtime] cannot decode phase for {}: {error}", instance.id);
-                    Phase::Aborted
-                });
+            let phase = Phase::parse(&instance.phase).unwrap_or_else(|| {
+                log::warn!(
+                    "[runtime] unknown phase for {}: {}",
+                    instance.id,
+                    instance.phase
+                );
+                Phase::Aborted
+            });
             let pending = if matches!(
                 phase,
-                Phase::Running | Phase::WaitingChildren | Phase::Suspended(_) | Phase::Done(_)
+                Phase::Running | Phase::WaitingChildren | Phase::Suspended | Phase::Done
             ) {
                 inputs.remove(&instance.id).unwrap_or_default()
             } else {
@@ -177,19 +177,9 @@ mod tests {
     use tempfile::TempDir;
     use tokio::time::timeout;
     use wind_core::agent::CancelOrigin;
-    use wind_core::llm::domain::Suspended;
     use wind_wire::{AppDirs, Content, PendingKind};
 
-    async fn unstarted(
-        phase: Phase<LlmDomain>,
-    ) -> (
-        TempDir,
-        Runtime,
-        Agent<LlmDomain>,
-        AgentHandle<LlmDomain>,
-        i64,
-        i64,
-    ) {
+    async fn unstarted(phase: Phase) -> (TempDir, Runtime, Agent, AgentHandle, i64, i64) {
         let dir = TempDir::new().unwrap();
         let runtime = Runtime::open(RuntimeOptions::new(AppDirs::under(dir.path())))
             .await
@@ -199,16 +189,8 @@ mod tests {
             .create_topic(None, "receipt", None, None, None)
             .await
             .unwrap();
-        let (name, payload) = phase.columns().unwrap();
         let root = storage
-            .create_agent_instance(
-                topic,
-                None,
-                AgentRole::Main,
-                Some(AgentMode::Sync),
-                &name,
-                payload,
-            )
+            .create_node(topic, None, AgentRole::Main, false, phase.as_str())
             .await
             .unwrap();
         let (agent, handle) = Agent::new(AgentOptions {
@@ -232,10 +214,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_acknowledges_persisted_phase_before_background_insertion() {
-        let (_dir, runtime, agent, handle, topic, root) = unstarted(Phase::Suspended(Suspended {
-            external_wait_id: 1,
-        }))
-        .await;
+        let (_dir, runtime, agent, handle, topic, root) = unstarted(Phase::Suspended).await;
         let mut cancel = Box::pin(handle.cancel(root, CancelOrigin::External));
         let waiting = poll_fn(|cx| Poll::Ready(cancel.as_mut().poll(cx).is_pending())).await;
         assert!(
@@ -256,14 +235,7 @@ mod tests {
         );
         let child = runtime
             .storage()
-            .create_agent_instance(
-                topic,
-                Some(root),
-                AgentRole::Child,
-                Some(AgentMode::Background),
-                "aborted",
-                None,
-            )
+            .create_node(topic, Some(root), AgentRole::Child, true, "aborted")
             .await
             .unwrap();
         assert!(
@@ -281,8 +253,7 @@ mod tests {
 
     #[tokio::test]
     async fn enqueue_acknowledges_reopening_before_immediate_shutdown_and_recovery() {
-        let (dir, runtime, agent, handle, topic, root) =
-            unstarted(Phase::Cancelled(CancelOrigin::External)).await;
+        let (dir, runtime, agent, handle, topic, root) = unstarted(Phase::Cancelled).await;
         let pending = runtime
             .storage()
             .create_pending(
@@ -306,14 +277,7 @@ mod tests {
             .unwrap();
         let trigger = runtime
             .storage()
-            .create_agent_instance(
-                topic,
-                Some(root),
-                AgentRole::Child,
-                Some(AgentMode::Sync),
-                "running",
-                None,
-            )
+            .create_node(topic, Some(root), AgentRole::Child, false, "running")
             .await
             .unwrap();
         runtime.cancel(trigger).await.unwrap();
@@ -351,26 +315,12 @@ mod tests {
             .await
             .unwrap();
         let root = storage
-            .create_agent_instance(
-                topic,
-                None,
-                AgentRole::Main,
-                Some(AgentMode::Sync),
-                "done",
-                Some(r#"{"message_id":0}"#.into()),
-            )
+            .create_node(topic, None, AgentRole::Main, false, "done")
             .await
             .unwrap();
         let session = runtime.inner.agents.session(topic).await.unwrap();
         let child = storage
-            .create_agent_instance(
-                topic,
-                Some(root),
-                AgentRole::Child,
-                Some(AgentMode::Background),
-                "running",
-                None,
-            )
+            .create_node(topic, Some(root), AgentRole::Child, true, "running")
             .await
             .unwrap();
         let pending = storage

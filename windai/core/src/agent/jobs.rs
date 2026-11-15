@@ -1,6 +1,6 @@
 use super::handler::Command;
 use super::tree::event::Event;
-use super::tree::{Domain, JobId, NodeId};
+use super::tree::{JobId, NodeId};
 use super::{Ctx, Input, Outcome, Runner};
 use crate::error::panic_text;
 use futures::FutureExt;
@@ -10,20 +10,20 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-pub struct JobRequest<D: Domain> {
+pub struct JobRequest {
     pub node: NodeId,
     pub job: JobId,
-    pub input: Input<D>,
+    pub input: Input,
 }
 
-pub struct Jobs<D: Domain> {
-    runner: Arc<dyn Runner<D>>,
-    sink: mpsc::Sender<Command<D>>,
+pub struct Jobs {
+    runner: Arc<dyn Runner>,
+    sink: mpsc::Sender<Command>,
     running: Arc<Mutex<HashMap<(NodeId, JobId), CancellationToken>>>,
 }
 
-impl<D: Domain> Jobs<D> {
-    pub fn new(runner: Arc<dyn Runner<D>>, sink: mpsc::Sender<Command<D>>) -> Self {
+impl Jobs {
+    pub fn new(runner: Arc<dyn Runner>, sink: mpsc::Sender<Command>) -> Self {
         Self {
             runner,
             sink,
@@ -31,7 +31,7 @@ impl<D: Domain> Jobs<D> {
         }
     }
 
-    pub fn launch(&self, request: JobRequest<D>) {
+    pub fn launch(&self, request: JobRequest) {
         let JobRequest { node, job, input } = request;
         let cancel = CancellationToken::new();
         self.running
@@ -105,11 +105,19 @@ impl<D: Domain> Jobs<D> {
     }
 }
 
-fn report<D: Domain>(node: NodeId, job: JobId, outcome: Outcome<D>) -> Event<D> {
+fn report(node: NodeId, job: JobId, outcome: Outcome) -> Event {
     match outcome {
-        Outcome::Completed(output) => Event::Completed { node, job, output },
-        Outcome::Failed(error) => Event::Failed { node, job, error },
-        Outcome::Suspend(payload) => Event::Suspended { node, job, payload },
+        Outcome::Completed(_) => Event::Completed { node, job },
+        Outcome::Failed(failure) => Event::Failed {
+            node,
+            job,
+            error: failure.error,
+        },
+        Outcome::Suspend(suspended) => Event::Suspended {
+            node,
+            job,
+            external_wait_id: suspended.external_wait_id,
+        },
         Outcome::Spawn { spawn } => Event::Spawned { node, job, spawn },
     }
 }

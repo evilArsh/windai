@@ -1,6 +1,6 @@
 use tempfile::TempDir;
 use wind_storage::Storage;
-use wind_wire::{AdapterType, AgentMode, AgentRole, Block, Role};
+use wind_wire::{AdapterType, AgentRole, Block, Role};
 
 async fn database() -> (TempDir, Storage) {
     let dir = TempDir::new().expect("temp dir");
@@ -218,14 +218,7 @@ async fn context_rows_carry_the_message_id() {
         .await
         .expect("create topic");
     let instance = storage
-        .create_agent_instance(
-            topic,
-            None,
-            AgentRole::Main,
-            Some(AgentMode::Sync),
-            "running",
-            None,
-        )
+        .create_node(topic, None, AgentRole::Main, false, "running")
         .await
         .expect("create instance");
     let turn = storage

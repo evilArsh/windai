@@ -1,6 +1,6 @@
 use tempfile::TempDir;
 use wind_storage::Storage;
-use wind_wire::{AgentMode, AgentRole, Content, PendingKind};
+use wind_wire::{AgentMode, AgentRole, Block, Body, Content, PendingKind, Role};
 
 async fn database() -> (TempDir, Storage, i64) {
     let dir = TempDir::new().unwrap();
@@ -14,16 +14,33 @@ async fn database() -> (TempDir, Storage, i64) {
 
 async fn child(storage: &Storage, topic: i64, parent: i64, mode: AgentMode, phase: &str) -> i64 {
     storage
-        .create_agent_instance(
+        .create_node(
             topic,
             Some(parent),
             AgentRole::Child,
-            Some(mode),
+            mode == AgentMode::Background,
             phase,
-            None,
         )
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn create_node_and_edge_round_trip() {
+    let (_dir, s, topic) = database().await;
+    let root = s
+        .create_node(topic, None, AgentRole::Main, false, "running")
+        .await
+        .unwrap();
+    let child = s
+        .create_node(topic, Some(root), AgentRole::Child, true, "running")
+        .await
+        .unwrap();
+    s.create_edge(root, "call", child).await.unwrap();
+    let call = s.spawn_call_of_child(child).await.unwrap().unwrap();
+    assert_eq!(call.parent_id, root);
+    assert_eq!(call.call_id, "call");
+    assert_eq!(call.child_id, child);
 }
 
 #[tokio::test]
@@ -97,7 +114,7 @@ async fn result_delivery_claim_happens_once() {
     let (_dir, s, topic) = database().await;
     let root = s.ensure_main(topic, AgentMode::Sync).await.unwrap();
     let child = child(&s, topic, root, AgentMode::Background, "done").await;
-    s.create_spawn_call_map(root, "call", child).await.unwrap();
+    s.create_edge(root, "call", child).await.unwrap();
     let call = s.spawn_call_of_child(child).await.unwrap().unwrap();
     assert_eq!(call.parent_id, root);
     assert_eq!(call.call_id, "call");
@@ -121,7 +138,7 @@ async fn background_input_is_atomic_idempotent_and_checks_parent_phase() {
     let (_dir, s, topic) = database().await;
     let root = s.ensure_main(topic, AgentMode::Sync).await.unwrap();
     let sub = child(&s, topic, root, AgentMode::Background, "done").await;
-    s.create_spawn_call_map(root, "call", sub).await.unwrap();
+    s.create_edge(root, "call", sub).await.unwrap();
     let tx = s.begin().await.unwrap();
     let db = tx.storage();
     db.claim_result_delivery(sub).await.unwrap();
@@ -147,7 +164,7 @@ async fn background_input_is_atomic_idempotent_and_checks_parent_phase() {
         "cancelled",
         "aborted",
     ] {
-        s.update_instance_phase(root, phase, None).await.unwrap();
+        s.update_instance_phase(root, phase).await.unwrap();
         let inserted = s
             .insert_background_result(root, vec![Content::new_text("reply".into())], sub)
             .await
@@ -171,4 +188,101 @@ async fn background_input_is_atomic_idempotent_and_checks_parent_phase() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn llm_outcome_is_recorded_per_instance() {
+    let (_dir, s, topic) = database().await;
+    let root = s.ensure_main(topic, AgentMode::Sync).await.unwrap();
+    s.record_llm_outcome(root, Some(42), None).await.unwrap();
+    let row = s.get_llm_outcome(root).await.unwrap().unwrap();
+    assert_eq!(row.message_id, Some(42));
+    assert_eq!(row.error, None);
+    s.record_llm_outcome(root, None, Some("boom"))
+        .await
+        .unwrap();
+    let row = s.get_llm_outcome(root).await.unwrap().unwrap();
+    assert_eq!(row.message_id, None);
+    assert_eq!(row.error.as_deref(), Some("boom"));
+}
+
+#[tokio::test]
+async fn child_reply_comes_from_the_recorded_outcome() {
+    let (_dir, s, topic) = database().await;
+    let root = s.ensure_main(topic, AgentMode::Sync).await.unwrap();
+    let sub = child(&s, topic, root, AgentMode::Background, "done").await;
+    let turn = s.create_turn(topic, sub, None).await.unwrap();
+    let message = s.create_message(turn, Role::Assistant, None).await.unwrap();
+    let blocks = [Block {
+        role: Role::Assistant,
+        seq: 0,
+        revision: 0,
+        body: Body::Text {
+            content: "reply".into(),
+        },
+    }];
+    s.create_blocks(message, &blocks).await.unwrap();
+    s.record_llm_outcome(sub, Some(message), None)
+        .await
+        .unwrap();
+    s.create_edge(root, "call", sub).await.unwrap();
+    let rows = s.list_child_states(root, &["call"]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].reply_part.as_deref(), Some("reply"));
+}
+
+#[tokio::test]
+async fn child_without_an_outcome_has_no_reply() {
+    let (_dir, s, topic) = database().await;
+    let root = s.ensure_main(topic, AgentMode::Sync).await.unwrap();
+    let sub = child(&s, topic, root, AgentMode::Background, "done").await;
+    s.create_edge(root, "call", sub).await.unwrap();
+    let rows = s.list_child_states(root, &["call"]).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].reply_part, None);
+}
+
+#[tokio::test]
+async fn child_reply_reads_every_text_block() {
+    let (_dir, s, topic) = database().await;
+    let root = s.ensure_main(topic, AgentMode::Sync).await.unwrap();
+    let sub = child(&s, topic, root, AgentMode::Background, "done").await;
+    let turn = s.create_turn(topic, sub, None).await.unwrap();
+    let message = s.create_message(turn, Role::Assistant, None).await.unwrap();
+    let blocks = [
+        Block {
+            role: Role::Assistant,
+            seq: 0,
+            revision: 0,
+            body: Body::Text {
+                content: "first".into(),
+            },
+        },
+        Block {
+            role: Role::Assistant,
+            seq: 1,
+            revision: 0,
+            body: Body::Reasoning {
+                item_id: None,
+                content: "thought".into(),
+            },
+        },
+        Block {
+            role: Role::Assistant,
+            seq: 2,
+            revision: 0,
+            body: Body::Text {
+                content: "second".into(),
+            },
+        },
+    ];
+    s.create_blocks(message, &blocks).await.unwrap();
+    s.record_llm_outcome(sub, Some(message), None)
+        .await
+        .unwrap();
+    s.create_edge(root, "call", sub).await.unwrap();
+    let rows = s.list_child_states(root, &["call"]).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].reply_part.as_deref(), Some("first"));
+    assert_eq!(rows[1].reply_part.as_deref(), Some("second"));
 }

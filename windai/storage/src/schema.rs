@@ -93,8 +93,13 @@ CREATE TABLE IF NOT EXISTS agent_instances (
     role            TEXT    NOT NULL,
     mode            TEXT,
     phase           TEXT    NOT NULL,
-    phase_payload   TEXT,
     created_at      BIGINT
+);
+CREATE TABLE IF NOT EXISTS llm_outcomes (
+    instance_id INTEGER PRIMARY KEY,
+    message_id  BIGINT,
+    error       TEXT,
+    updated_at  BIGINT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS agent_pending (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -185,6 +190,7 @@ CREATE INDEX IF NOT EXISTS idx_agent_pending_instance ON agent_pending(instance_
 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_pending_source
     ON agent_pending(instance_id, kind, source_id) WHERE source_id IS NOT NULL;
 
+CREATE INDEX IF NOT EXISTS idx_llm_outcomes_message ON llm_outcomes(message_id);
 CREATE INDEX IF NOT EXISTS idx_external_waits_instance ON external_waits(instance_id);
 CREATE INDEX IF NOT EXISTS idx_external_waits_open
     ON external_waits(instance_id) WHERE answered_at IS NULL;
