@@ -10,7 +10,7 @@ pub mod llm;
 
 #[async_trait::async_trait]
 pub trait Task: Send + Sync + 'static {
-    async fn run(&self, ctx: TaskContext);
+    async fn run(self: Box<Self>, ctx: TaskContext);
 }
 
 pub struct TaskContext {

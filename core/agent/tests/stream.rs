@@ -6,11 +6,11 @@ use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use wind_agent::block::{Block, BlockAbsorb};
 use wind_ai::chat::{Chunk, ProviderError, once as chat_once, stream as chat_stream};
 use wind_ai::{
     AdapterType, ChatAdapter, ChatModel, Content, Delta, Message, Role, Tools, Usage, adapter_of,
 };
-use wind_agent::block::{Block, BlockAbsorb};
 
 struct Target {
     base_url: String,
@@ -341,7 +341,7 @@ fn model() -> ChatModel {
         name: "deepseek-chat".to_string(),
         adapter: AdapterType::OpenAICompletion,
         endpoint: None,
-        config: Some(serde_json::json!({ "stream": true })),
+        config: serde_json::json!({ "stream": true }).as_object().cloned(),
     }
 }
 

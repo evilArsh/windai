@@ -7,7 +7,6 @@ use futures::{Stream, StreamExt, stream};
 use serde_json::Value;
 use std::mem;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{MissedTickBehavior, interval};
 use wind_ai::chat::{Chunk, ProviderError, once, stream as chat_stream};
@@ -30,7 +29,7 @@ pub struct LlmTask {
 }
 impl LlmTask {
     pub fn new(
-        contexts: &[Message],
+        body: Value,
         adapter: Box<dyn ChatAdapter>,
         model: ChatModel,
         tools: Option<Vec<Tools>>,
@@ -38,7 +37,7 @@ impl LlmTask {
         api_key: String,
     ) -> Self {
         Self {
-            contexts,
+            body,
             adapter,
             model,
             tools,
@@ -47,12 +46,8 @@ impl LlmTask {
         }
     }
 
-    fn run_inner(&self, ctx: TaskContext) -> impl Stream<Item = Result<LlmEvent>> + Send {
+    fn run_inner(self, ctx: TaskContext) -> impl Stream<Item = Result<LlmEvent>> + Send {
         try_stream! {
-            let body = self
-                .adapter
-                .build_request(&self.model, &self.contexts, self.tools.as_deref())?;
-
             let streaming = self
                 .model
                 .config
@@ -70,7 +65,7 @@ impl LlmTask {
                         &self.base_url,
                         self.model.endpoint.as_deref(),
                         &self.api_key,
-                        body,
+                        self.body,
                     )
                     .await?,
                 )
@@ -80,7 +75,7 @@ impl LlmTask {
                     &self.model,
                     &self.base_url,
                     &self.api_key,
-                    body,
+                    self.body,
                 )
                 .await?;
                 Box::pin(stream::iter([Ok(Chunk::Full(message)), Ok(Chunk::Done)]))
@@ -131,7 +126,7 @@ impl LlmTask {
 
 #[async_trait::async_trait]
 impl Task for LlmTask {
-    async fn run(&self, ctx: TaskContext) {
+    async fn run(self: Box<Self>, ctx: TaskContext) {
         let node = ctx.node;
         let job = ctx.job;
 
