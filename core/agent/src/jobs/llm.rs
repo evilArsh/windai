@@ -21,8 +21,8 @@ enum LlmEvent {
 }
 
 pub struct LlmTask {
-    pub contexts: Arc<Vec<Message>>,
     pub adapter: Box<dyn ChatAdapter>,
+    pub body: Value,
     pub model: ChatModel,
     pub tools: Option<Vec<Tools>>,
     pub base_url: String,
@@ -30,7 +30,7 @@ pub struct LlmTask {
 }
 impl LlmTask {
     pub fn new(
-        contexts: Arc<Vec<Message>>,
+        contexts: &[Message],
         adapter: Box<dyn ChatAdapter>,
         model: ChatModel,
         tools: Option<Vec<Tools>>,

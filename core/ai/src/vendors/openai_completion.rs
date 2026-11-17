@@ -116,19 +116,6 @@ impl ChatAdapter for OpenAICompletion {
             });
         }
 
-        let stream: Option<bool> = model
-            .config
-            .as_ref()
-            .and_then(|config| config.get("stream"))
-            .and_then(|v| v.as_bool());
-
-        let reasoning: Option<String> = model
-            .config
-            .as_ref()
-            .and_then(|config| config.get("reasoning"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
         let req = ChatCompletionRequest {
             model: model.name.clone(),
             messages: input_messages,
@@ -136,11 +123,11 @@ impl ChatAdapter for OpenAICompletion {
             top_p: None,
             max_completion_tokens: None,
             max_tokens: None,
-            stream,
+            stream: None,
             presence_penalty: None,
             frequency_penalty: None,
             parallel_tool_calls: None,
-            reasoning_effort: reasoning,
+            reasoning_effort: None,
             audio: None,
             logit_bias: None,
             logprobs: None,
@@ -158,13 +145,10 @@ impl ChatAdapter for OpenAICompletion {
             service_tier: None,
             stop: None,
             store: None,
-            stream_options: match stream {
-                Some(true) => Some(ChatCompletionStreamOptions {
-                    include_usage: Some(true),
-                    include_obfuscation: None,
-                }),
-                _ => None,
-            },
+            stream_options: Some(ChatCompletionStreamOptions {
+                include_usage: Some(true),
+                include_obfuscation: None,
+            }),
             tool_choice: None,
             tools,
             top_logprobs: None,
@@ -175,15 +159,12 @@ impl ChatAdapter for OpenAICompletion {
             function_call: None,
         };
         let mut body = serde_json::to_value(&req)?;
-        if let Some(config) = model.config.as_ref().and_then(|config| config.as_object())
-            && let Some(body) = body.as_object_mut()
-        {
-            for (key, value) in config {
-                if key == "stream" || key == "reasoning" {
-                    continue;
-                }
-                body.insert(key.clone(), value.clone());
-            }
+        if let (Some(body), Some(config)) = (body.as_object_mut(), model.config.as_ref()) {
+            body.extend(
+                config
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
         }
         Ok(body)
     }
@@ -437,33 +418,43 @@ mod tests {
             name: "deepseek-chat".to_string(),
             adapter: AdapterType::OpenAICompletion,
             endpoint: None,
-            config: Some(serde_json::json!({ "stream": true })),
+            config: serde_json::json!({ "stream": true }).as_object().cloned(),
         }
     }
 
     /// 构造一个带请求配置的模型描述
     fn model_with_config() -> ChatModel {
         ChatModel {
-            config: Some(serde_json::json!({
+            config: serde_json::json!({
                 "stream": true,
                 "reasoning": "high",
                 "n": 3,
                 "temperature": 0.3,
                 "thinking": { "type": "enabled" }
-            })),
+            })
+            .as_object()
+            .cloned(),
             ..model()
         }
     }
 
+    fn body_of(
+        model: &ChatModel,
+        contexts: &[Message],
+        tools: Option<&[Tools]>,
+    ) -> serde_json::Value {
+        OpenAICompletion
+            .build_request(model, contexts, tools)
+            .expect("construct")
+    }
+
     #[test]
     fn the_request_carries_the_model_and_its_config() {
-        let body = OpenAICompletion
-            .build_request(
-                &model(),
-                &[Message::new(Role::User, vec![Content::new_text("hello")])],
-                None,
-            )
-            .expect("construct");
+        let body = body_of(
+            &model(),
+            &[Message::new(Role::User, vec![Content::new_text("hello")])],
+            None,
+        );
         assert_eq!(body["model"], serde_json::json!("deepseek-chat"));
         assert_eq!(body["stream"], serde_json::json!(true));
         assert_eq!(body["messages"][0]["role"], serde_json::json!("user"));
@@ -472,20 +463,18 @@ mod tests {
 
     #[test]
     fn a_tool_call_becomes_a_tool_calls_array() {
-        let body = OpenAICompletion
-            .build_request(
-                &model(),
-                &[Message::new(
-                    Role::Assistant,
-                    vec![Content::ToolCall {
-                        call_id: "call_1".into(),
-                        call_name: "get_weather".into(),
-                        call_arguments: "{\"city\":\"SF\"}".into(),
-                    }],
-                )],
-                None,
-            )
-            .expect("construct");
+        let body = body_of(
+            &model(),
+            &[Message::new(
+                Role::Assistant,
+                vec![Content::ToolCall {
+                    call_id: "call_1".into(),
+                    call_name: "get_weather".into(),
+                    call_arguments: "{\"city\":\"SF\"}".into(),
+                }],
+            )],
+            None,
+        );
         assert_eq!(
             body["messages"][0]["tool_calls"][0]["id"],
             serde_json::json!("call_1")
@@ -503,19 +492,17 @@ mod tests {
 
     #[test]
     fn a_tool_result_becomes_a_tool_role_message() {
-        let body = OpenAICompletion
-            .build_request(
-                &model(),
-                &[Message::new(
-                    Role::Tool,
-                    vec![Content::new_tool_result(
-                        "call_1",
-                        serde_json::json!("22 degrees"),
-                    )],
+        let body = body_of(
+            &model(),
+            &[Message::new(
+                Role::Tool,
+                vec![Content::new_tool_result(
+                    "call_1",
+                    serde_json::json!("22 degrees"),
                 )],
-                None,
-            )
-            .expect("construct");
+            )],
+            None,
+        );
         assert_eq!(body["messages"][0]["role"], serde_json::json!("tool"));
         assert_eq!(
             body["messages"][0]["tool_call_id"],
@@ -531,9 +518,7 @@ mod tests {
             parameters: Some(serde_json::json!({ "type": "object" })),
             strict: Some(true),
         })];
-        let body = OpenAICompletion
-            .build_request(&model(), &[], Some(&tools))
-            .expect("construct");
+        let body = body_of(&model(), &[], Some(&tools));
         assert_eq!(body["tools"][0]["type"], serde_json::json!("function"));
         assert_eq!(
             body["tools"][0]["function"]["name"],
@@ -543,20 +528,16 @@ mod tests {
 
     #[test]
     fn a_declared_model_without_tools_sends_no_array() {
-        let body = OpenAICompletion
-            .build_request(&model(), &[], None)
-            .expect("construct");
+        let body = body_of(&model(), &[], None);
         assert!(
-            body.get("tools").is_some_and(|tools| tools.is_null()),
+            body.get("tools").is_none_or(|tools| tools.is_null()),
             "a tool-less model must not send an empty array: some providers treat it as \"tool calls forbidden\""
         );
     }
 
     #[test]
     fn the_declared_config_is_merged_into_the_request() {
-        let body = OpenAICompletion
-            .build_request(&model_with_config(), &[], None)
-            .expect("construct");
+        let body = body_of(&model_with_config(), &[], None);
         assert_eq!(
             body["temperature"],
             serde_json::json!(0.3),
@@ -572,10 +553,15 @@ mod tests {
             serde_json::json!({ "type": "enabled" }),
             "unknown fields are merged in too: this is the opening for intermediary vendors' extensions"
         );
-        assert_eq!(body["reasoning_effort"], serde_json::json!("high"));
-        assert!(
-            body.get("reasoning").is_none(),
-            "stream and reasoning are handled explicitly and are not merged again"
+        assert_eq!(
+            body["reasoning"],
+            serde_json::json!("high"),
+            "config values are merged as they are: the adapter applies no mapping of its own"
+        );
+        assert_eq!(
+            body["stream"],
+            serde_json::json!(true),
+            "every config key is merged, the streaming flag included"
         );
     }
 
@@ -787,25 +773,23 @@ mod tests {
 
     #[test]
     fn an_assistant_turn_keeps_its_text_beside_the_tool_calls() {
-        let body = OpenAICompletion
-            .build_request(
-                &model(),
-                &[Message::new(
-                    Role::Assistant,
-                    vec![
-                        Content::Text {
-                            content: "先看目录".into(),
-                        },
-                        Content::ToolCall {
-                            call_id: "call_1".into(),
-                            call_name: "m_fs__list_home".into(),
-                            call_arguments: "{}".into(),
-                        },
-                    ],
-                )],
-                None,
-            )
-            .expect("construct");
+        let body = body_of(
+            &model(),
+            &[Message::new(
+                Role::Assistant,
+                vec![
+                    Content::Text {
+                        content: "先看目录".into(),
+                    },
+                    Content::ToolCall {
+                        call_id: "call_1".into(),
+                        call_name: "m_fs__list_home".into(),
+                        call_arguments: "{}".into(),
+                    },
+                ],
+            )],
+            None,
+        );
         assert_eq!(
             body["messages"][0]["content"],
             serde_json::json!("先看目录")
@@ -818,24 +802,22 @@ mod tests {
 
     #[test]
     fn a_text_turn_keeps_its_reasoning_for_the_next_request() {
-        let body = OpenAICompletion
-            .build_request(
-                &model(),
-                &[Message::new(
-                    Role::Assistant,
-                    vec![
-                        Content::Reasoning {
-                            content: "2+2".into(),
-                            signature: None,
-                        },
-                        Content::Text {
-                            content: "4".into(),
-                        },
-                    ],
-                )],
-                None,
-            )
-            .expect("construct");
+        let body = body_of(
+            &model(),
+            &[Message::new(
+                Role::Assistant,
+                vec![
+                    Content::Reasoning {
+                        content: "2+2".into(),
+                        signature: None,
+                    },
+                    Content::Text {
+                        content: "4".into(),
+                    },
+                ],
+            )],
+            None,
+        );
         assert_eq!(body["messages"][0]["content"], serde_json::json!("4"));
         assert_eq!(
             body["messages"][0]["reasoning_content"],

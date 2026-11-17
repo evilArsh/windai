@@ -12,18 +12,23 @@ pub struct ChatCompletionRequest {
     /// 用于生成响应的模型 ID
     pub model: String,
     /// 音频输出参数。当请求音频输出且 modalities 字段设为["audio"]时必需
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub audio: Option<ChatCompletionAudioParam>,
     /// 数值范围在-2.0 到 2.0 之间。正值会根据新词在文本中已有的出现频率进行惩罚，从而降低模型逐字重复相同内容的可能性
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub frequency_penalty: Option<f64>,
     /// Hash<String, f64>
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub logit_bias: Option<Value>,
     /// 是否返回输出 token 的对数概率
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<bool>,
     /// 聊天完成中可以生成的最大 token 数量
     ///
     /// OpenAI 弃用[max_tokens]并改用该字段
     /// # TODO
     /// 适配器调整
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_completion_tokens: Option<i32>,
     /// 聊天完成中可以生成的最大 token 数量
     ///
@@ -31,28 +36,39 @@ pub struct ChatCompletionRequest {
     /// 国内模型使用该字段
     /// # TODO
     /// 适配器调整
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<i32>,
     /// Hash<String, String>
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
     /// 请求输入与生成输出的审核配置
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub moderation: Option<Value>,
     /// "text" or "audio", 语音多模态需要填此参数
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub modalities: Option<Vec<String>>,
     /// 为每条输入消息生成多少个聊天完成选项
     /// 最小值：1
     /// 最大值：128
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub n: Option<i32>,
     /// 是否在工具使用期间启用并行函数调用
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
     /// 静态预测输出内容，例如正在重新生成的文本文件的内容
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prediction: Option<PredictionContent>,
     /// 数值在 -2.0 到 2.0 之间。正值会根据新标记是否已在文本中出现过进行惩罚，从而增加模型讨论新话题的可能性
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub presence_penalty: Option<f64>,
     /// 用于缓存类似请求的响应，以提高缓存命中率
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
     /// 提示缓存的保留策略
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_retention: Option<String>,
     /// 提示缓存选项
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_options: Option<PromptCacheOptions>,
     /// 开启推理模式
     ///
@@ -67,24 +83,32 @@ pub struct ChatCompletionRequest {
     /// ```
     ///
     /// OpenAI 中可选值为[none], [minimal], [low], [medium], [high],[xhigh],[max]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     /// 响应格式，默认为 text
     ///
     /// ```json
     /// {type: "text"|"json_object"}
     /// ```
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub response_format: Option<Value>,
     /// 帮助检测滥用行为的最终用户的稳定标识符
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub safety_identifier: Option<String>,
     /// 用于确定采样的随机种子
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
     /// 处理请求时使用的服务层级
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
     /// String 或 Vec<String>
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stop: Option<Value>,
     /// 是否存储这次补全，以便日后通过 API 检索
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub store: Option<bool>,
     /// 若设置为 true，模型生成的响应数据将通过服务器发送事件（server-sent events）实时流式传输至客户端
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
     /// stream:true 时生效
     ///
@@ -97,9 +121,11 @@ pub struct ChatCompletionRequest {
     ///   include_usage?:boolean
     /// }
     /// ```
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_options: Option<ChatCompletionStreamOptions>,
     /// 采样温度应在 0 到 2 之间选择。较高的数值（如 0.8）会使输出更具随机性，而较低的数值（如 0.2）则会使输出更加聚焦和确定
     /// 通常建议调整温度参数或 top_p 参数，但不要同时调整两者
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
     /// 控制模型调用何种工具（如有）
     ///
@@ -139,17 +165,23 @@ pub struct ChatCompletionRequest {
     /// }
     ///
     /// ```
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<Value>,
     /// 模型可以调用的工具列表
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ChatCompletionTool>>,
     /// 每个位置返回的最可能 token 数量，取值 0 到 20
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub top_logprobs: Option<i32>,
     /// 一种替代温度采样的方法是核采样，在这种方法中，模型仅考虑那些累积概率达到 top_p 的候选 token
     /// 例如，当 top_p 设置为 0.1 时，模型只会考虑那些累计概率质量达到前 10% 的 token
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f64>,
     /// 最终用户的稳定标识符
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
     /// "low" 或 "medium" 或 "high"
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub verbosity: Option<String>,
     /// 此工具可在网络上搜索相关结果以用于生成回应
     ///
@@ -168,10 +200,13 @@ pub struct ChatCompletionRequest {
     ///   },
     /// }
     /// ```
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub web_search_options: Option<Value>,
     /// 已弃用的函数声明，改为使用 [Self::tools]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub functions: Option<Vec<ChatCompletionFunctions>>,
     /// 已弃用，改为使用 [Self::tool_choice]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub function_call: Option<Value>,
 }
 
@@ -179,8 +214,10 @@ pub struct ChatCompletionRequest {
 #[derive(Debug, Serialize, Clone)]
 pub struct ChatCompletionStreamOptions {
     /// 数据流结束前额外传输一个带总用量的数据块
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub include_usage: Option<bool>,
     /// 在流式增量事件上附加随机字符以规整载荷长度
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub include_obfuscation: Option<bool>,
 }
 
@@ -198,6 +235,7 @@ pub struct ChatCompletionContentPartImage {
     /// 图片 url 或者 base64 编码的图片
     pub url: String,
     /// 可选值："auto","low","high"
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
 #[derive(Debug, Serialize, Clone)]
@@ -221,10 +259,13 @@ pub struct ChatCompletionAudioParam {
 #[derive(Debug, Serialize, Clone)]
 pub struct FileContentPart {
     /// base64 编码的文件数据，当作为字符串将文件传递给模型时使用
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file_data: Option<String>,
     /// 已上传文件的 ID，用作输入
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file_id: Option<String>,
     /// 文件名，当以字符串形式将文件传递给模型时使用
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
 }
 #[derive(Debug, Serialize, Clone)]
@@ -235,30 +276,36 @@ pub struct ContentObject {
     /// [Self::type] == "text" 时传入
     ///
     /// 文本内容
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
 
     /// [Self::type] == "image_url" 时传入
     ///
     /// 图片 url 或者 base64 编码的图片
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub image_url: Option<ChatCompletionContentPartImage>,
 
     /// [Self::type] == "input_audio" 时传入
     ///
     /// 音频数据
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub input_audio: Option<ChatCompletionContentPartInputAudio>,
 
     /// [Self::type] == "file" 时传入
     ///
     /// 文件内容
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<FileContentPart>,
 
     /// [Self::type] == "refusal" 时传入
     /// 存在 role: "assistant" 中
     ///
     /// 模型生成的拒绝消息
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
 
     /// 标记可复用提示前缀的结束位置
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_breakpoint: Option<PromptCacheBreakpoint>,
 }
 
@@ -268,6 +315,7 @@ pub struct PromptCacheBreakpoint {
     /// 固定为 "explicit"
     pub mode: String,
     /// 断点的最短存活时间，取 "30m" 或 "12h"
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl: Option<String>,
 }
 
@@ -284,8 +332,10 @@ pub enum Content {
 #[derive(Debug, Serialize, Clone)]
 pub struct PromptCacheOptions {
     /// 缓存断点的最短存活时间，取 "30m"
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl: Option<String>,
     /// 隐式断点模式，取 "implicit" 或 "explicit"
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
 }
 
@@ -295,8 +345,10 @@ pub struct ChatCompletionFunctions {
     /// 要调用的函数名称
     pub name: String,
     /// 函数描述
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// 函数参数的 JSON schema
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Value>,
 }
 
@@ -323,8 +375,10 @@ pub struct CustomToolProperties {
     /// 自定义工具的名称，用于在工具调用中标识它
     pub name: String,
     /// 自定义工具的描述
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// 自定义工具的输入格式，默认为无约束文本
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<Value>,
 }
 
@@ -373,16 +427,19 @@ pub struct PromptTokensDetails {
 #[derive(Debug, Serialize, Clone)]
 pub struct ChatCompletionMessageParam {
     /// 消息具体内容
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<Content>,
     /// 模型生成的推理消息
     /// - 非 OpenAI 标准参数
     /// - DeepSeek tool_calls 思维链
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
 
     /// 消息作者的角色
     pub role: Role,
 
     /// 参与者的可选名称。为模型提供信息，以区分同一角色的不同参与者
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 
     /// role: "assistant"
@@ -392,27 +449,32 @@ pub struct ChatCompletionMessageParam {
     /// {id: String}
     /// ```
     /// 关于模型先前音频响应的数据
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub audio: Option<Value>,
 
     /// role: "assistant"
     ///
     /// 模型生成的工具调用。在函数调用中，需要将该消息放到消息上下文中
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ChatCompletionMessageToolCall>>,
 
     /// role: "tool"
     ///
     /// 用于标识工具调用的 id，此时 content 为本地函数调用的返回值，需要将该消息放到消息上下文中
     /// 模型将调用结果转换为自然语言输出
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
 
     /// role: "assistant"
     ///
     /// 模型生成的拒答内容
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
 
     /// role: "assistant"
     ///
     /// 已弃用的函数调用
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub function_call: Option<Value>,
 }
 
@@ -422,12 +484,15 @@ pub struct ToolCallRequestParams {
     pub name: String,
 
     /// 函数描述。模型根据此描述决定是否调用该函数
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
     /// 描述函数参数的 JSON schema 对象
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Value>,
 
     /// 是否强制执行严格的参数验证
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
 }
 
@@ -569,6 +634,7 @@ pub struct ChatCompletionStreamResponseDelta {
 pub struct ChatCompletionMessageFunctionToolCallFunction {
     /// 模型选择的本地函数名称
     /// - 流式消息中，该字段可能分批次返回
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 
     /// 调用函数时使用的参数，由模型生成的 JSON 格式字符串
@@ -576,6 +642,7 @@ pub struct ChatCompletionMessageFunctionToolCallFunction {
     /// 在调用函数前，请务必在代码中验证这些参数
     /// 需要通过 JSON schema 进行验证
     /// - 流式消息中，该字段可能分批次返回
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub arguments: Option<String>,
 }
 impl Default for ChatCompletionMessageFunctionToolCallFunction {

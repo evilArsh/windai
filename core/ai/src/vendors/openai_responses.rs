@@ -1,8 +1,8 @@
 use super::schema::openai_responses::{
     self, FunctionCall, FunctionCallOutput, FunctionTool, InputContent, InputItem, InputParam,
     MessageContent, OutputItem, Reasoning, Response, ResponseInputFile, ResponseInputImage,
-    ResponseInputText, ResponseOutput, ResponseOutputText, ResponseReasoning, ResponseRequest,
-    ResponseStream, TokenUsage, Tools,
+    ResponseInputText, ResponseOutput, ResponseOutputText, ResponseRequest, ResponseStream,
+    TokenUsage, Tools,
 };
 use crate::adapter::ChatAdapter;
 use crate::error::AdapterError;
@@ -40,7 +40,7 @@ fn message_item(role: Role, content: Vec<InputContent>) -> InputItem {
         role,
         phase: None,
         status: None,
-        r#type: None,
+        r#type: Some(String::from("message")),
     })
 }
 
@@ -202,31 +202,15 @@ impl ChatAdapter for OpenAIResponse {
             })
             .collect::<Vec<InputItem>>();
 
-        let stream: Option<bool> = model
-            .config
-            .as_ref()
-            .and_then(|config| config.get("stream"))
-            .and_then(|v| v.as_bool());
-
-        let reasoning: Option<String> = model
-            .config
-            .as_ref()
-            .and_then(|config| config.get("reasoning"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        let req = serde_json::to_value(&ResponseRequest {
+        let req = ResponseRequest {
             model: Some(model.name.clone()),
             input: InputParam::Items(input_messages),
-            stream,
+            stream: None,
             temperature: None,
             top_p: None,
             max_output_tokens: None,
             parallel_tool_calls: None,
-            reasoning: reasoning.map(|reason| ResponseReasoning {
-                effort: Some(reason),
-                ..Default::default()
-            }),
+            reasoning: None,
             background: None,
             context_management: None,
             conversation: None,
@@ -252,17 +236,14 @@ impl ChatAdapter for OpenAIResponse {
             moderation: None,
             prompt_cache_options: None,
             user: None,
-        })?;
-        let mut body = req;
-        if let Some(config) = model.config.as_ref().and_then(|config| config.as_object())
-            && let Some(body) = body.as_object_mut()
-        {
-            for (key, value) in config {
-                if key == "stream" || key == "reasoning" {
-                    continue;
-                }
-                body.insert(key.clone(), value.clone());
-            }
+        };
+        let mut body = serde_json::to_value(&req)?;
+        if let (Some(body), Some(config)) = (body.as_object_mut(), model.config.as_ref()) {
+            body.extend(
+                config
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
         }
         Ok(body)
     }
@@ -444,6 +425,7 @@ mod tests {
     use crate::message::Delta;
     use crate::message::{Content, Message, Role};
     use crate::model::ChatModel;
+    use crate::tool::Tools;
 
     /// 构造一个走 responses 接口的模型描述
     fn model() -> ChatModel {
@@ -458,26 +440,36 @@ mod tests {
     /// 构造一个走 responses 接口、带请求配置的模型描述
     fn model_with_config() -> ChatModel {
         ChatModel {
-            config: Some(serde_json::json!({
+            config: serde_json::json!({
                 "stream": true,
-                "reasoning": "high",
+                "reasoning": { "effort": "high" },
                 "model": "gpt-5.4-mini",
                 "temperature": 0.3,
                 "thinking": { "type": "enabled" }
-            })),
+            })
+            .as_object()
+            .cloned(),
             ..model()
         }
     }
 
+    fn body_of(
+        model: &ChatModel,
+        contexts: &[Message],
+        tools: Option<&[Tools]>,
+    ) -> serde_json::Value {
+        OpenAIResponse
+            .build_request(model, contexts, tools)
+            .expect("construct")
+    }
+
     #[test]
     fn the_responses_request_carries_an_input_array() {
-        let body = OpenAIResponse
-            .build_request(
-                &model(),
-                &[Message::new(Role::User, vec![Content::new_text("hello")])],
-                None,
-            )
-            .expect("construct");
+        let body = body_of(
+            &model(),
+            &[Message::new(Role::User, vec![Content::new_text("hello")])],
+            None,
+        );
         assert_eq!(body["model"], serde_json::json!("gpt-5.4"));
         assert!(
             body.get("input").is_some(),
@@ -487,9 +479,7 @@ mod tests {
 
     #[test]
     fn the_responses_config_is_merged_into_the_request() {
-        let body = OpenAIResponse
-            .build_request(&model_with_config(), &[], None)
-            .expect("construct");
+        let body = body_of(&model_with_config(), &[], None);
         assert_eq!(
             body["temperature"],
             serde_json::json!(0.3),
@@ -508,7 +498,7 @@ mod tests {
         assert_eq!(
             body["reasoning"]["effort"],
             serde_json::json!("high"),
-            "reasoning is handled explicitly and not merged again: a bare string would not be an object"
+            "config supplies the wire shape of the field it overrides"
         );
         assert!(
             body.get("input").is_some(),
@@ -686,37 +676,7 @@ mod tests {
 
     #[test]
     fn an_assistant_turn_keeps_reasoning_text_and_tool_calls() {
-        let body = OpenAIResponse
-            .build_request(
-                &model(),
-                &[Message::new(
-                    Role::Assistant,
-                    vec![
-                        Content::Reasoning {
-                            content: String::new(),
-                            signature: Some(
-                                serde_json::json!({
-                                    "id": "rs_1",
-                                    "type": "reasoning",
-                                    "summary": [],
-                                    "content": [{"type": "reasoning_text", "text": "需要先拿到清单"}]
-                                })
-                                .to_string(),
-                            ),
-                        },
-                        Content::Text {
-                            content: "先看目录".into(),
-                        },
-                        Content::ToolCall {
-                            call_id: "call_1".into(),
-                            call_name: "m_fs__list_home".into(),
-                            call_arguments: "{}".into(),
-                        },
-                    ],
-                )],
-                None,
-            )
-            .expect("construct");
+        let body = body_of(&model(), &[Message::new( Role::Assistant, vec![ Content::Reasoning { content: String::new(), signature: Some( serde_json::json!({ "id": "rs_1", "type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "需要先拿到清单"}] }) .to_string(), ), }, Content::Text { content: "先看目录".into(), }, Content::ToolCall { call_id: "call_1".into(), call_name: "m_fs__list_home".into(), call_arguments: "{}".into(), }, ], )], None,);
         let input = body["input"].as_array().expect("input is an array");
         assert_eq!(input[0]["type"], serde_json::json!("reasoning"));
         assert_eq!(input[0]["id"], serde_json::json!("rs_1"));
@@ -744,24 +704,22 @@ mod tests {
 
     #[test]
     fn assistant_text_without_a_reasoning_id_reaches_the_input() {
-        let body = OpenAIResponse
-            .build_request(
-                &model(),
-                &[Message::new(
-                    Role::Assistant,
-                    vec![
-                        Content::Reasoning {
-                            content: "没有标识的推理".into(),
-                            signature: None,
-                        },
-                        Content::Text {
-                            content: "回答".into(),
-                        },
-                    ],
-                )],
-                None,
-            )
-            .expect("construct");
+        let body = body_of(
+            &model(),
+            &[Message::new(
+                Role::Assistant,
+                vec![
+                    Content::Reasoning {
+                        content: "没有标识的推理".into(),
+                        signature: None,
+                    },
+                    Content::Text {
+                        content: "回答".into(),
+                    },
+                ],
+            )],
+            None,
+        );
         let input = body["input"].as_array().expect("input is an array");
         assert_eq!(input.len(), 1, "没有标识的推理项目无法回传");
         assert_eq!(

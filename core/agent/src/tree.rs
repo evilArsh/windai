@@ -4,8 +4,8 @@ pub mod phase;
 pub mod reduce;
 // pub mod view;
 pub use phase::Phase;
+use std::collections::BTreeMap;
 use std::mem;
-use std::{collections::BTreeMap, sync::Arc};
 use wind_ai::{Content, Message};
 
 pub type NodeId = i64;
@@ -19,7 +19,7 @@ pub struct Node {
     pub job: Option<JobId>,
     pub detached: bool,
     /// LLM 请求上下文
-    pub contexts: Arc<Vec<Message>>,
+    pub contexts: Vec<Message>,
     /// 待消费列表
     pub pending: Vec<Content>,
     /// 请求结果
