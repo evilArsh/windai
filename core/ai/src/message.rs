@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
@@ -55,13 +55,24 @@ pub enum Content {
         content: String,
     },
     File {
-        /// 文本文件内容
-        content: String,
+        /// 文件本地路径
+        source: Option<String>,
+        /// 文件数据 base64
+        content: Option<String>,
+        /// 额外内容
+        #[serde(flatten)]
+        extra: Option<Map<String, Value>>,
     },
     Audio {
+        /// 文件本地路径
+        source: Option<String>,
+        /// 文件数据 base64
         content: String,
         format: Option<String>,
         transcript: Option<String>,
+        /// 额外内容
+        #[serde(flatten)]
+        extra: Option<Map<String, Value>>,
     },
     ToolCall {
         call_id: String,
@@ -90,18 +101,44 @@ impl Content {
     }
 
     #[inline]
-    pub fn new_file(content: impl Into<String>) -> Self {
+    pub fn new_file(content: impl Into<String>, extra: Option<Map<String, Value>>) -> Self {
         Self::File {
-            content: content.into(),
+            source: None,
+            content: Some(content.into()),
+            extra,
+        }
+    }
+
+    /// 由本地路径在请求构造时读取
+    #[inline]
+    pub fn new_file_source(source: impl Into<String>) -> Self {
+        Self::File {
+            source: Some(source.into()),
+            content: None,
+            extra: None,
         }
     }
 
     #[inline]
     pub fn new_audio(content: impl Into<String>, format: impl Into<String>) -> Self {
         Self::Audio {
+            source: None,
             content: content.into(),
             format: Some(format.into()),
             transcript: None,
+            extra: None,
+        }
+    }
+
+    /// 由本地路径在请求构造时读取
+    #[inline]
+    pub fn new_audio_source(source: impl Into<String>) -> Self {
+        Self::Audio {
+            source: Some(source.into()),
+            content: String::new(),
+            format: None,
+            transcript: None,
+            extra: None,
         }
     }
 

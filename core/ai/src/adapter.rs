@@ -1,5 +1,5 @@
 use super::error::{AdapterError, ProviderError};
-use super::message::{Delta, Message};
+use super::message::{Content, Delta, Message};
 use super::model::Model;
 use super::tool::Tools;
 use super::vendors::deepseek_ocr::DeepSeekOcr;
@@ -61,6 +61,12 @@ pub trait ChatAdapter: Send + Sync {
     ) -> Result<impl Stream<Item = Result<Chunk, ProviderError>>, ProviderError>;
 }
 
+#[allow(async_fn_in_trait)]
+pub trait OcrAdapter: Send + Sync {
+    fn endpoint(&self) -> &'static str;
+    async fn send(&self, model: &Model, content: &Content) -> Result<Message, ProviderError>;
+}
+
 pub enum Chat {
     Completion(OpenAICompletion),
     Response(OpenAIResponse),
@@ -108,16 +114,34 @@ impl ChatAdapter for Chat {
     }
 }
 
+pub enum Ocr {
+    DeepSeek(DeepSeekOcr),
+}
+
+impl OcrAdapter for Ocr {
+    fn endpoint(&self) -> &'static str {
+        match self {
+            Self::DeepSeek(adapter) => adapter.endpoint(),
+        }
+    }
+
+    async fn send(&self, model: &Model, content: &Content) -> Result<Message, ProviderError> {
+        match self {
+            Self::DeepSeek(adapter) => adapter.send(model, content).await,
+        }
+    }
+}
+
 pub enum Adapter {
     Chat(Chat),
-    DsOcr(DeepSeekOcr),
+    Ocr(Ocr),
 }
 
 pub fn adapter_of(kind: AdapterType) -> Adapter {
     match kind {
         AdapterType::OpenAICompletion => Adapter::Chat(Chat::Completion(OpenAICompletion)),
         AdapterType::OpenAIResponse => Adapter::Chat(Chat::Response(OpenAIResponse)),
-        AdapterType::DeepSeekOcr => Adapter::DsOcr(DeepSeekOcr),
+        AdapterType::DeepSeekOcr => Adapter::Ocr(Ocr::DeepSeek(DeepSeekOcr)),
     }
 }
 
@@ -125,13 +149,13 @@ impl Adapter {
     pub fn into_chat(self) -> Option<Chat> {
         match self {
             Self::Chat(adapter) => Some(adapter),
-            Self::DsOcr(_) => None,
+            Self::Ocr(_) => None,
         }
     }
 
-    pub fn into_dsocr(self) -> Option<DeepSeekOcr> {
+    pub fn into_ocr(self) -> Option<Ocr> {
         match self {
-            Self::DsOcr(adapter) => Some(adapter),
+            Self::Ocr(adapter) => Some(adapter),
             Self::Chat(_) => None,
         }
     }
@@ -139,7 +163,7 @@ impl Adapter {
 
 #[cfg(test)]
 mod tests {
-    use super::{AdapterType, adapter_of};
+    use super::{AdapterType, OcrAdapter, adapter_of};
     use crate::adapter::ChatAdapter;
 
     #[test]
@@ -183,7 +207,7 @@ mod tests {
         );
         assert_eq!(
             adapter_of(AdapterType::DeepSeekOcr)
-                .into_dsocr()
+                .into_ocr()
                 .expect("ocr")
                 .endpoint(),
             "/v1/tools/ocr"
@@ -194,7 +218,7 @@ mod tests {
     fn a_kind_narrows_to_its_own_family_only() {
         assert!(
             adapter_of(AdapterType::OpenAICompletion)
-                .into_dsocr()
+                .into_ocr()
                 .is_none()
         );
         assert!(adapter_of(AdapterType::DeepSeekOcr).into_chat().is_none());

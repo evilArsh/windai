@@ -1,31 +1,33 @@
 use super::schema::deepseek_ocr::{
-    DsFinishReason, DsOcrDocument, DsOcrErrorBody, DsOcrPage, DsOcrRequest, DsOcrResult,
+    DsFinishReason, DsOcrDocument, DsOcrErrorBody, DsOcrPage, DsOcrPurpose, DsOcrResult,
     DsOcrResultPage,
 };
+use crate::adapter::OcrAdapter;
 use crate::error::{AdapterError, ProviderError};
+use crate::file::FileBytes;
 use crate::message::{Content, Message, Meta, Role, Usage};
 use crate::{Model, client};
 use reqwest::header;
 use reqwest::multipart::{Form, Part};
 use serde_json::Value;
 
+/// 无图 Word、PowerPoint 能直接提取文字的后缀
+const DIRECT_TEXT: [&str; 4] = ["doc", "docx", "ppt", "pptx"];
+
 pub struct DeepSeekOcr;
 
-impl DeepSeekOcr {
-    pub fn endpoint(&self) -> &'static str {
+impl OcrAdapter for DeepSeekOcr {
+    fn endpoint(&self) -> &'static str {
         "/v1/tools/ocr"
     }
 
-    pub async fn send(
-        &self,
-        model: &Model,
-        request: &DsOcrRequest,
-    ) -> Result<Message, ProviderError> {
+    async fn send(&self, model: &Model, content: &Content) -> Result<Message, ProviderError> {
         let path = model.endpoint.as_deref().unwrap_or_else(|| self.endpoint());
         let url = client::endpoint_url(&model.base_url, path)?;
+        let file = local_of(content)?;
         let response = client::post(&url, &model.api_key)?
             .header(header::ACCEPT, "application/json")
-            .multipart(self.build_request(request)?)
+            .multipart(self.build_request(file))
             .send()
             .await
             .map_err(|error| ProviderError::Transport(error.to_string()))?;
@@ -36,12 +38,14 @@ impl DeepSeekOcr {
             .map_err(|error| ProviderError::Transport(error.to_string()))?;
         Ok(self.parse_response(&bytes)?)
     }
+}
 
-    fn build_request(&self, request: &DsOcrRequest) -> Result<Form, AdapterError> {
-        let file = Part::bytes(request.file.content.clone()).file_name(request.file.name.clone());
-        Ok(Form::new()
-            .part("file", file)
-            .text("purpose", request.purpose.to_string()))
+impl DeepSeekOcr {
+    fn build_request(&self, file: FileBytes) -> Form {
+        let purpose = purpose_of(&file.name);
+        Form::new()
+            .part("file", Part::bytes(file.bytes).file_name(file.name))
+            .text("purpose", purpose.to_string())
     }
 
     fn parse_response(&self, data: &[u8]) -> Result<Message, AdapterError> {
@@ -100,12 +104,38 @@ fn page_of(page: DsOcrResultPage) -> DsOcrPage {
     }
 }
 
+fn local_of(content: &Content) -> Result<FileBytes, AdapterError> {
+    let Content::File {
+        source: Some(source),
+        ..
+    } = content
+    else {
+        return Err(AdapterError::Unsupported(
+            "ocr reads a file from a local source".to_owned(),
+        ));
+    };
+    FileBytes::read_sync(source).map_err(AdapterError::from)
+}
+
+/// 无图 Word、PowerPoint 直接提取文字，其余文件逐页识别
+fn purpose_of(name: &str) -> DsOcrPurpose {
+    let suffix = std::path::Path::new(name)
+        .extension()
+        .and_then(|suffix| suffix.to_str())
+        .map(str::to_lowercase);
+    match suffix.as_deref() {
+        Some(suffix) if DIRECT_TEXT.contains(&suffix) => DsOcrPurpose::TextRecognition,
+        _ => DsOcrPurpose::RichLayoutRecognition,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::DeepSeekOcr;
+    use super::{DeepSeekOcr, local_of, purpose_of};
+    use crate::adapter::OcrAdapter;
     use crate::error::AdapterError;
     use crate::message::{Content, Role};
-    use crate::vendors::schema::deepseek_ocr::DsOcrPage;
+    use crate::vendors::schema::deepseek_ocr::{DsOcrPage, DsOcrPurpose};
 
     const RESULT: &str = "\n\n\n{\"id\":\"ocr-1\",\"object\":\"ocr.result\",\"created\":1735689600,\"purpose\":\"text_recognition\",\"page_count\":2,\"pages\":[{\"index\":0,\"text\":\"first\",\"finish_reason\":\"stop\"},{\"index\":1,\"text\":\"second\",\"finish_reason\":\"length\"}],\"usage\":{\"input_tokens\":120,\"output_tokens\":30,\"total_tokens\":150}}";
 
@@ -164,5 +194,23 @@ mod tests {
             .expect_err("refuse the error body");
         assert!(matches!(error, AdapterError::Refused { code: Some(_), .. }));
         assert!(error.to_string().contains("OCR did not finish in time"));
+    }
+
+    #[test]
+    fn the_purpose_follows_the_suffix() {
+        assert_eq!(purpose_of("report.docx"), DsOcrPurpose::TextRecognition);
+        assert_eq!(purpose_of("report.doc"), DsOcrPurpose::TextRecognition);
+        assert_eq!(purpose_of("deck.PPTX"), DsOcrPurpose::TextRecognition);
+        assert_eq!(purpose_of("deck.ppt"), DsOcrPurpose::TextRecognition);
+        assert_eq!(purpose_of("scan.pdf"), DsOcrPurpose::RichLayoutRecognition);
+        assert_eq!(purpose_of("scan.png"), DsOcrPurpose::RichLayoutRecognition);
+        assert_eq!(purpose_of("notes"), DsOcrPurpose::RichLayoutRecognition);
+    }
+
+    #[test]
+    fn content_without_a_source_is_refused() {
+        let error = local_of(&Content::new_file("JVBERg==", None)).expect_err("refuse the content");
+
+        assert!(matches!(error, AdapterError::Unsupported(_)));
     }
 }

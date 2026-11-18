@@ -1,5 +1,6 @@
 mod adapter;
 mod error;
+mod file;
 mod message;
 mod model;
 mod tool;
@@ -10,8 +11,7 @@ mod vendors;
 
 pub use adapter::*;
 pub use error::*;
+pub use file::*;
 pub use message::*;
 pub use model::*;
 pub use tool::*;
-pub use vendors::deepseek_ocr::DeepSeekOcr;
-pub use vendors::schema::deepseek_ocr::{DsOcrFile, DsOcrPurpose, DsOcrRequest};

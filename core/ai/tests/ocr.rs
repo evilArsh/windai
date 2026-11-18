@@ -1,33 +1,27 @@
 //! 覆盖一次识别往返的地址、认证头、表单与响应映射
 
 use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use wind_ai::{
-    AdapterType, Content, DeepSeekOcr, DsOcrFile, DsOcrPurpose, DsOcrRequest, Model, ProviderError,
-    adapter_of,
-};
+use wind_ai::{AdapterType, Content, Model, Ocr, OcrAdapter, ProviderError, adapter_of};
 
 const RESULT: &str = "\n\n\n{\"id\":\"ocr-1\",\"object\":\"ocr.result\",\"created\":1735689600,\"purpose\":\"rich_layout_recognition\",\"page_count\":2,\"pages\":[{\"index\":0,\"text\":\"first\",\"finish_reason\":\"stop\"},{\"index\":1,\"text\":\"second\",\"finish_reason\":\"stop\"}],\"usage\":{\"input_tokens\":120,\"output_tokens\":30,\"total_tokens\":150}}";
 
 const ERROR: &str = "{\"error\":{\"message\":\"OCR did not finish in time\",\"type\":\"timeout\",\"param\":null,\"code\":\"ocr_timeout\"}}";
 
-fn adapter() -> DeepSeekOcr {
+fn adapter() -> Ocr {
     adapter_of(AdapterType::DeepSeekOcr)
-        .into_dsocr()
+        .into_ocr()
         .expect("ocr adapter")
 }
 
-/// 待识别的文件
-fn request() -> DsOcrRequest {
-    DsOcrRequest {
-        file: DsOcrFile {
-            name: "scan.png".to_string(),
-            content: b"\x89PNG\r\n\x1a\n".to_vec(),
-        },
-        purpose: DsOcrPurpose::RichLayoutRecognition,
-    }
+/// 待识别的文件，写在临时目录里
+fn scan(dir: &Path) -> Content {
+    let path = dir.join("scan.png");
+    std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+    Content::new_file_source(path.to_str().unwrap())
 }
 
 /// 把用例里的服务地址、端点与密钥安到模型描述上
@@ -40,9 +34,10 @@ fn model(server: &Server, endpoint: Option<&str>, api_key: &str) -> Model {
 
 #[tokio::test]
 async fn the_form_carries_the_purpose_and_the_file() {
+    let dir = tempfile::tempdir().unwrap();
     let server = Server::start(200, RESULT).await;
     let adapter = adapter();
-    let request = request();
+    let request = scan(dir.path());
 
     let message = adapter
         .send(&model(&server, None, "sk-test"), &request)
@@ -96,10 +91,34 @@ async fn the_form_carries_the_purpose_and_the_file() {
 }
 
 #[tokio::test]
+async fn a_word_document_is_read_without_laying_it_out_page_by_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.docx");
+    std::fs::write(&path, b"PK\x03\x04").unwrap();
+    let server = Server::start(200, RESULT).await;
+
+    let _ = adapter()
+        .send(
+            &model(&server, None, ""),
+            &Content::new_file_source(path.to_str().unwrap()),
+        )
+        .await
+        .expect("identify the file");
+
+    let body = String::from_utf8_lossy(&server.seen()[0].body).into_owned();
+    assert!(
+        body.contains("text_recognition"),
+        "无图 word 直接提取文字，不需要逐页识别"
+    );
+    assert!(body.contains("filename=\"report.docx\""));
+}
+
+#[tokio::test]
 async fn a_custom_endpoint_overrides_the_adapters_path() {
+    let dir = tempfile::tempdir().unwrap();
     let server = Server::start(200, RESULT).await;
     let adapter = adapter();
-    let request = request();
+    let request = scan(dir.path());
 
     let _ = adapter
         .send(&model(&server, Some("/v1/ocr"), ""), &request)
@@ -110,9 +129,10 @@ async fn a_custom_endpoint_overrides_the_adapters_path() {
 
 #[tokio::test]
 async fn an_error_object_in_a_200_is_refused_rather_than_read_as_a_result() {
+    let dir = tempfile::tempdir().unwrap();
     let server = Server::start(200, ERROR).await;
     let adapter = adapter();
-    let request = request();
+    let request = scan(dir.path());
 
     let error = adapter
         .send(&model(&server, None, ""), &request)
@@ -127,9 +147,10 @@ async fn an_error_object_in_a_200_is_refused_rather_than_read_as_a_result() {
 
 #[tokio::test]
 async fn a_rejected_upload_surfaces_the_status_and_the_body() {
+    let dir = tempfile::tempdir().unwrap();
     let server = Server::start(413, "the file exceeds the limit").await;
     let adapter = adapter();
-    let request = request();
+    let request = scan(dir.path());
 
     let error = adapter
         .send(&model(&server, None, ""), &request)

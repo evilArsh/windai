@@ -1,3 +1,5 @@
+use crate::FileError;
+
 #[derive(Debug, thiserror::Error)]
 pub enum AdapterError {
     #[error("the provider response does not match its declared shape: {0}")]
@@ -15,6 +17,12 @@ pub enum AdapterError {
     Transfer(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error("the file cannot be attached: {0}")]
+    File(#[from] FileError),
+    #[error("the endpoint cannot accept this content: {0}")]
+    Unsupported(String),
+    #[error("Unsupported adapter: {0}")]
+    UnknownAdapter(String),
 }
 
 #[derive(Debug, thiserror::Error)]

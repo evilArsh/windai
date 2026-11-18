@@ -8,6 +8,7 @@ use super::{once, stream, with_config};
 use crate::adapter::{ChatAdapter, Chunk};
 use crate::error::{AdapterError, ProviderError};
 use crate::eventsource::Event;
+use crate::file::FileContent;
 use crate::message::{Content, Delta, Message, Meta, Role, Usage};
 use crate::model::Model;
 use crate::tool;
@@ -140,13 +141,13 @@ fn tool_items(ctx: &Message) -> Vec<InputItem> {
         .collect()
 }
 
-fn input_content(ctx: &Message) -> Vec<InputContent> {
-    ctx.content
-        .iter()
-        .filter_map(|content| match content {
-            Content::Text { content } => Some(input_text(content)),
+fn input_content(ctx: &Message) -> Result<Vec<InputContent>, AdapterError> {
+    let mut contents = Vec::with_capacity(ctx.content.len());
+    for content in &ctx.content {
+        match content {
+            Content::Text { content } => contents.push(input_text(content)),
             Content::Image { content } => {
-                Some(InputContent::ResponseInputImage(ResponseInputImage {
+                contents.push(InputContent::ResponseInputImage(ResponseInputImage {
                     detail: None,
                     r#type: String::from("input_image"),
                     file_id: None,
@@ -154,29 +155,42 @@ fn input_content(ctx: &Message) -> Vec<InputContent> {
                     prompt_cache_breakpoint: None,
                 }))
             }
-            Content::File { content } => Some(InputContent::ResponseInputFile(ResponseInputFile {
-                r#type: String::from("input_file"),
-                file_data: Some(content.clone()),
-                file_id: None,
-                file_url: None,
-                filename: None,
-                detail: None,
-                prompt_cache_breakpoint: None,
-            })),
-            Content::Audio { content, .. } => {
-                Some(InputContent::ResponseInputFile(ResponseInputFile {
-                    r#type: String::from("input_file"),
-                    file_data: Some(content.clone()),
-                    file_id: None,
-                    file_url: None,
-                    filename: None,
-                    detail: None,
-                    prompt_cache_breakpoint: None,
-                }))
+            Content::File {
+                content, source, ..
+            } => {
+                if let Some(content) = content {
+                    contents.push(input_file(content, None));
+                } else if let Some(source) = source {
+                    let file = FileContent::read_sync(source)?;
+                    contents.push(input_file(&file.data_url(), Some(&file.name)));
+                }
             }
-            _ => None,
-        })
-        .collect()
+            Content::Audio {
+                content, source, ..
+            } => {
+                if !content.is_empty() {
+                    contents.push(input_file(content, None));
+                } else if let Some(source) = source {
+                    let file = FileContent::read_sync(source)?;
+                    contents.push(input_file(&file.data_url(), Some(&file.name)));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(contents)
+}
+
+fn input_file(data: &str, filename: Option<&str>) -> InputContent {
+    InputContent::ResponseInputFile(ResponseInputFile {
+        r#type: String::from("input_file"),
+        file_data: Some(data.to_owned()),
+        file_id: None,
+        file_url: None,
+        filename: filename.map(str::to_owned),
+        detail: None,
+        prompt_cache_breakpoint: None,
+    })
 }
 
 pub struct OpenAIResponse;
@@ -193,14 +207,14 @@ impl ChatAdapter for OpenAIResponse {
         tools: Option<&[tool::Tools]>,
     ) -> Result<Value, AdapterError> {
         let tools = transfer_response_tools(tools);
-        let input_messages = contexts
-            .iter()
-            .flat_map(|ctx| match ctx.role {
-                Role::Assistant => assistant_items(ctx),
-                Role::Tool => tool_items(ctx),
-                _ => vec![message_item(ctx.role, input_content(ctx))],
-            })
-            .collect::<Vec<InputItem>>();
+        let mut input_messages = Vec::with_capacity(contexts.len());
+        for ctx in contexts {
+            match ctx.role {
+                Role::Assistant => input_messages.extend(assistant_items(ctx)),
+                Role::Tool => input_messages.extend(tool_items(ctx)),
+                _ => input_messages.push(message_item(ctx.role, input_content(ctx)?)),
+            }
+        }
 
         let req = ResponseRequest {
             model: Some(model.name.clone()),
@@ -723,5 +737,51 @@ mod tests {
             input[0]["content"][0]["type"],
             serde_json::json!("output_text")
         );
+    }
+
+    #[test]
+    fn a_file_source_becomes_an_input_file_with_a_data_url() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("report.pdf");
+        std::fs::write(&path, b"%PDF").expect("write");
+
+        let body = body_of(
+            &model(),
+            &[Message::new(
+                Role::User,
+                vec![Content::new_file_source(path.to_str().expect("utf-8 path"))],
+            )],
+            None,
+        );
+
+        let input = body["input"].as_array().expect("input is an array");
+        assert_eq!(
+            input[0]["content"][0]["type"],
+            serde_json::json!("input_file")
+        );
+        assert_eq!(
+            input[0]["content"][0]["file_data"],
+            serde_json::json!("data:application/pdf;base64,JVBERg==")
+        );
+        assert_eq!(
+            input[0]["content"][0]["filename"],
+            serde_json::json!("report.pdf")
+        );
+    }
+
+    #[test]
+    fn an_unreadable_source_refuses_the_request() {
+        let error = OpenAIResponse
+            .body(
+                &model(),
+                &[Message::new(
+                    Role::User,
+                    vec![Content::new_file_source("relative/report.pdf")],
+                )],
+                None,
+            )
+            .expect_err("refuse to send a request without the file");
+
+        assert!(matches!(error, crate::error::AdapterError::File(_)));
     }
 }

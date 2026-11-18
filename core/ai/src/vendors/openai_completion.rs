@@ -11,6 +11,7 @@ use super::{once, stream, with_config};
 use crate::adapter::{ChatAdapter, Chunk};
 use crate::error::{AdapterError, ProviderError};
 use crate::eventsource::Event;
+use crate::file::FileContent;
 use crate::message::{Content, Delta, Message, Meta, Role, Usage};
 use crate::model::Model;
 use crate::tool::Tools;
@@ -77,9 +78,29 @@ impl ChatAdapter for OpenAICompletion {
                     Content::Text { content } => parts.push(text_object(content)),
                     Content::Image { content } => parts.push(image_object(content)),
                     Content::Audio {
-                        content, format, ..
-                    } => parts.push(audio_object(content, format)),
-                    Content::File { content } => parts.push(file_object(content)),
+                        content,
+                        format,
+                        source,
+                        ..
+                    } => {
+                        if !content.is_empty() {
+                            parts.push(audio_object(content, format));
+                        } else if let Some(source) = source {
+                            let file = FileContent::read_sync(source)?;
+                            let format = format.clone().or_else(|| format_of(source));
+                            parts.push(audio_object(&file.base64, &format));
+                        }
+                    }
+                    Content::File {
+                        content, source, ..
+                    } => {
+                        if let Some(content) = content {
+                            parts.push(file_object(content, None));
+                        } else if let Some(source) = source {
+                            let file = FileContent::read_sync(source)?;
+                            parts.push(file_object(&file.data_url(), Some(&file.name)));
+                        }
+                    }
                     Content::Reasoning { content, .. } => {
                         reasoning_content = Some(content.clone());
                     }
@@ -200,9 +221,11 @@ fn response_of(data: &[u8]) -> Result<Message, AdapterError> {
                 transcript,
                 data.filter(|data| !data.is_empty())
                     .map(|content| Content::Audio {
+                        source: None,
                         content,
                         format: None,
                         transcript: None,
+                        extra: None,
                     }),
             ),
             None => (None, None),
@@ -290,9 +313,11 @@ pub(crate) fn chunk_of(event: &Event) -> Result<Option<Delta>, AdapterError> {
                 parts.push((
                     index,
                     Content::Audio {
+                        source: None,
                         content,
                         format: None,
                         transcript: audio.transcript,
+                        extra: None,
                     },
                 ));
             }
@@ -363,20 +388,27 @@ fn audio_object(content: &str, format: &Option<String>) -> ContentObject {
     }
 }
 
-fn file_object(content: &str) -> ContentObject {
+fn file_object(content: &str, filename: Option<&str>) -> ContentObject {
     ContentObject {
         r#type: String::from("file"),
         text: None,
         file: Some(FileContentPart {
             file_data: Some(content.to_owned()),
             file_id: None,
-            filename: None,
+            filename: filename.map(str::to_owned),
         }),
         input_audio: None,
         image_url: None,
         refusal: None,
         prompt_cache_breakpoint: None,
     }
+}
+
+fn format_of(path: &str) -> Option<String> {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_lowercase)
 }
 
 /// 单段文本不带数组，多段内容保留顺序
@@ -725,9 +757,11 @@ mod tests {
         assert_eq!(
             fragment_of(&delta, 0),
             &Content::Audio {
+                source: None,
                 content: "QUJD".to_string(),
                 format: None,
                 transcript: None,
+                extra: None,
             }
         );
     }
@@ -827,5 +861,73 @@ mod tests {
             body["messages"][0]["reasoning_content"],
             serde_json::json!("2+2")
         );
+    }
+
+    #[test]
+    fn a_file_source_becomes_a_data_url_carrying_its_name() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("report.pdf");
+        std::fs::write(&path, b"%PDF").expect("write");
+
+        let body = body_of(
+            &model(),
+            &[Message::new(
+                Role::User,
+                vec![Content::new_file_source(path.to_str().expect("utf-8 path"))],
+            )],
+            None,
+        );
+
+        assert_eq!(
+            body["messages"][0]["content"][0]["file"]["file_data"],
+            serde_json::json!("data:application/pdf;base64,JVBERg==")
+        );
+        assert_eq!(
+            body["messages"][0]["content"][0]["file"]["filename"],
+            serde_json::json!("report.pdf")
+        );
+    }
+
+    #[test]
+    fn an_audio_source_takes_its_format_from_the_suffix() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("clip.WAV");
+        std::fs::write(&path, b"RIFF").expect("write");
+
+        let body = body_of(
+            &model(),
+            &[Message::new(
+                Role::User,
+                vec![Content::new_audio_source(
+                    path.to_str().expect("utf-8 path"),
+                )],
+            )],
+            None,
+        );
+
+        assert_eq!(
+            body["messages"][0]["content"][0]["input_audio"]["data"],
+            serde_json::json!("UklGRg==")
+        );
+        assert_eq!(
+            body["messages"][0]["content"][0]["input_audio"]["format"],
+            serde_json::json!("wav")
+        );
+    }
+
+    #[test]
+    fn an_unreadable_source_refuses_the_request() {
+        let error = OpenAICompletion
+            .body(
+                &model(),
+                &[Message::new(
+                    Role::User,
+                    vec![Content::new_file_source("relative/report.pdf")],
+                )],
+                None,
+            )
+            .expect_err("refuse to send a request without the file");
+
+        assert!(matches!(error, crate::error::AdapterError::File(_)));
     }
 }

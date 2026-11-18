@@ -25,20 +25,6 @@ pub enum DsOcrPurpose {
     RichLayoutRecognition,
 }
 
-/// 待识别的文件
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DsOcrFile {
-    /// 文件名，格式按内容判断
-    pub name: String,
-    pub content: Vec<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DsOcrRequest {
-    pub file: DsOcrFile,
-    pub purpose: DsOcrPurpose,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DsOcrPage {
     pub index: u32,
