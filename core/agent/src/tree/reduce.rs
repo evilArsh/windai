@@ -241,7 +241,7 @@ impl Tree {
         let Some(parent) = self.node(child).and_then(|node| node.parent) else {
             return Vec::new();
         };
-        if !matches!(self.phase(parent), Some(Phase::WaitingChildren)) {
+        if !matches!(self.phase(parent), Some(Phase::Awaiting)) {
             return Vec::new();
         }
         if !self.all_children_terminal(parent) {

@@ -1,5 +1,5 @@
 use crate::error::{CoreError, Result};
-use crate::jobs::{Jobs, TaskContext};
+use crate::jobs::Jobs;
 use crate::tree::event::{Effect, Event, TreeEvent};
 use crate::tree::{JobId, Node, NodeId, Tree};
 use tokio::sync::mpsc;
@@ -146,6 +146,8 @@ impl Agent {
     }
 
     /// todo:
+    /// 子任务包含: llm,audio,video,ocr,tool_call,
+    /// 其中任务类型又包括sync或background
     /// 1. event bus hook
     /// 2. ruleset hook
     /// 3. mod (prompts,tools,skills,mcp,) hook

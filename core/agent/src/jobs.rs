@@ -7,6 +7,8 @@ use tokio_util::sync::CancellationToken;
 use wind_ai::Content;
 
 pub mod llm;
+pub mod mcpcall;
+pub mod toolcall;
 
 #[async_trait::async_trait]
 pub trait Task: Send + Sync + 'static {

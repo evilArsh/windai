@@ -11,6 +11,15 @@ use wind_ai::{Content, Message};
 pub type NodeId = i64;
 pub type JobId = i64;
 
+pub enum TaskKind {
+    Llm,
+    ToolCall,
+    // McpCall
+    // Audio,
+    // Video,
+    // Ocr,
+}
+
 pub struct Node {
     pub id: NodeId,
     pub parent: Option<NodeId>,

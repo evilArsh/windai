@@ -25,7 +25,7 @@ pub enum CancelOrigin {
 pub enum Phase {
     Running,
     Suspended,
-    WaitingChildren,
+    Awaiting,
     Done,
     Failed,
     Cancelled,
