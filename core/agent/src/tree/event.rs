@@ -22,7 +22,7 @@ pub enum TreeEvent {
 pub enum Event {
     /// todo: 派生子任务,先创建子节点
     Spawn {
-        parent: NodeId,
+        parent: Option<NodeId>,
         input: Vec<Content>,
         detached: bool,
     },

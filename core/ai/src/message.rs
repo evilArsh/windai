@@ -1,4 +1,4 @@
-use crate::ocr::OcrDocument;
+use crate::vendors::schema::deepseek_ocr::OcrDocument;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -37,8 +37,6 @@ pub enum Role {
     Assistant,
     Tool,
     Developer,
-
-    DsOcr,
 }
 
 #[derive(

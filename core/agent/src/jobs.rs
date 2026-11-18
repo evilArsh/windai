@@ -6,13 +6,14 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use wind_ai::Content;
 
+pub mod dsocr;
 pub mod llm;
 pub mod mcpcall;
 pub mod toolcall;
 
 #[async_trait::async_trait]
 pub trait Task: Send + Sync + 'static {
-    async fn run(self: Box<Self>, ctx: TaskContext);
+    async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>);
 }
 
 pub struct TaskContext {
@@ -20,7 +21,6 @@ pub struct TaskContext {
     pub job: JobId,
     pub cancel: CancellationToken,
     pub input: Vec<Content>,
-    pub event_tx: mpsc::Sender<Event>,
 }
 
 pub struct Jobs {
@@ -40,6 +40,7 @@ impl Jobs {
         let node = ctx.node;
         let job = ctx.job;
         let running = Arc::clone(&self.running);
+        let event_tx = self.event_tx.clone();
 
         running
             .lock()
@@ -51,7 +52,7 @@ impl Jobs {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => (),
-                _ = task.run(ctx) => (),
+                _ = task.run(ctx, event_tx) => (),
             };
             running
                 .lock()
@@ -83,3 +84,5 @@ impl Jobs {
         running.clear();
     }
 }
+
+// todo: 任务骨架: stream_task once_task poll_task

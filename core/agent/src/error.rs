@@ -1,6 +1,6 @@
 use std::any::Any;
 use wind_ai::AdapterError;
-use wind_ai::chat::ProviderError;
+use wind_ai::ProviderError;
 // use wind_event::dispatch::BusError;
 // use wind_mcp::McpError;
 // use wind_mod::error::ModError;

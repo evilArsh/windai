@@ -4,6 +4,7 @@ pub mod phase;
 pub mod reduce;
 // pub mod view;
 pub use phase::Phase;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::mem;
 use wind_ai::{Content, Message};
@@ -11,22 +12,39 @@ use wind_ai::{Content, Message};
 pub type NodeId = i64;
 pub type JobId = i64;
 
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    strum::AsRefStr,
+    strum::EnumString,
+    strum::Display,
+    strum::EnumIter,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum TaskKind {
     Llm,
     ToolCall,
+    DsOcr,
     // McpCall
     // Audio,
     // Video,
-    // Ocr,
 }
 
 pub struct Node {
     pub id: NodeId,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
+    pub kind: TaskKind,
     pub phase: Phase,
     pub job: Option<JobId>,
     pub detached: bool,
+
     /// LLM 请求上下文
     pub contexts: Vec<Message>,
     /// 待消费列表

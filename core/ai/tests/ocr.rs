@@ -4,16 +4,17 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use wind_ai::ocr::{OcrFile, OcrPurpose, OcrRequest, once};
-use wind_ai::{AdapterType, Content, OcrAdapter, ProviderError, adapter_of};
+use wind_ai::{
+    AdapterType, Content, DeepSeekOcr, OcrFile, OcrPurpose, OcrRequest, ProviderError, adapter_of,
+};
 
 const RESULT: &str = "\n\n\n{\"id\":\"ocr-1\",\"object\":\"ocr.result\",\"created\":1735689600,\"purpose\":\"rich_layout_recognition\",\"page_count\":2,\"pages\":[{\"index\":0,\"text\":\"first\",\"finish_reason\":\"stop\"},{\"index\":1,\"text\":\"second\",\"finish_reason\":\"stop\"}],\"usage\":{\"input_tokens\":120,\"output_tokens\":30,\"total_tokens\":150}}";
 
 const ERROR: &str = "{\"error\":{\"message\":\"OCR did not finish in time\",\"type\":\"timeout\",\"param\":null,\"code\":\"ocr_timeout\"}}";
 
-fn adapter() -> Arc<dyn OcrAdapter> {
+fn adapter() -> DeepSeekOcr {
     adapter_of(AdapterType::DeepSeekOcr)
-        .into_ocr()
+        .into_dsocr()
         .expect("ocr adapter")
 }
 
@@ -34,15 +35,10 @@ async fn the_form_carries_the_purpose_and_the_file() {
     let adapter = adapter();
     let request = request();
 
-    let message = once(
-        adapter.as_ref(),
-        &server.base_url(),
-        None,
-        "sk-test",
-        &request,
-    )
-    .await
-    .expect("identify the file");
+    let message = adapter
+        .once(&server.base_url(), None, "sk-test", &request)
+        .await
+        .expect("identify the file");
 
     let seen = server.seen();
     assert_eq!(
@@ -96,15 +92,10 @@ async fn a_custom_endpoint_overrides_the_adapters_path() {
     let adapter = adapter();
     let request = request();
 
-    let _ = once(
-        adapter.as_ref(),
-        &server.base_url(),
-        Some("/v1/ocr"),
-        "",
-        &request,
-    )
-    .await
-    .expect("identify the file");
+    let _ = adapter
+        .once(&server.base_url(), Some("/v1/ocr"), "", &request)
+        .await
+        .expect("identify the file");
     assert_eq!(server.seen()[0].path, "/v1/ocr");
 }
 
@@ -114,7 +105,8 @@ async fn an_error_object_in_a_200_is_refused_rather_than_read_as_a_result() {
     let adapter = adapter();
     let request = request();
 
-    let error = once(adapter.as_ref(), &server.base_url(), None, "", &request)
+    let error = adapter
+        .once(&server.base_url(), None, "", &request)
         .await
         .expect_err("refuse the error body");
     assert!(
@@ -130,7 +122,8 @@ async fn a_rejected_upload_surfaces_the_status_and_the_body() {
     let adapter = adapter();
     let request = request();
 
-    let error = once(adapter.as_ref(), &server.base_url(), None, "", &request)
+    let error = adapter
+        .once(&server.base_url(), None, "", &request)
         .await
         .expect_err("surface the status");
     match error {

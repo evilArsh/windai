@@ -1,16 +1,41 @@
-use super::schema::deepseek_ocr::{FinishReason, OcrErrorBody, OcrResult, OcrResultPage};
-use crate::adapter::OcrAdapter;
-use crate::error::AdapterError;
+use super::schema::deepseek_ocr::{
+    FinishReason, OcrDocument, OcrErrorBody, OcrPage, OcrRequest, OcrResult, OcrResultPage,
+};
+use crate::client;
+use crate::error::{AdapterError, ProviderError};
 use crate::message::{Content, Message, Meta, Role, Usage};
-use crate::ocr::{OcrDocument, OcrPage, OcrRequest};
+use reqwest::header;
 use reqwest::multipart::{Form, Part};
 use serde_json::Value;
 
 pub struct DeepSeekOcr;
 
-impl OcrAdapter for DeepSeekOcr {
-    fn path(&self) -> &'static str {
+impl DeepSeekOcr {
+    pub fn path(&self) -> &'static str {
         "/v1/tools/ocr"
+    }
+
+    pub async fn once(
+        &self,
+        base_url: &str,
+        endpoint: Option<&str>,
+        api_key: &str,
+        request: &OcrRequest,
+    ) -> Result<Message, ProviderError> {
+        let path = endpoint.unwrap_or_else(|| self.path());
+        let url = client::endpoint_url(base_url, path)?;
+        let response = client::post(&url, api_key)?
+            .header(header::ACCEPT, "application/json")
+            .multipart(self.build_request(request)?)
+            .send()
+            .await
+            .map_err(|error| ProviderError::Transport(error.to_string()))?;
+        let response = client::ensure_success(response).await?;
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| ProviderError::Transport(error.to_string()))?;
+        Ok(self.parse_response(&bytes)?)
     }
 
     fn build_request(&self, request: &OcrRequest) -> Result<Form, AdapterError> {
@@ -20,7 +45,7 @@ impl OcrAdapter for DeepSeekOcr {
             .text("purpose", request.purpose.to_string()))
     }
 
-    fn parse_response(&self, data: &[u8]) -> Result<Message, AdapterError> {
+    pub fn parse_response(&self, data: &[u8]) -> Result<Message, AdapterError> {
         Ok(message_of(document_of(data)?))
     }
 }
@@ -60,7 +85,7 @@ fn message_of(document: OcrDocument) -> Message {
         usage: Some(document.usage),
     };
     Message {
-        role: Role::DsOcr,
+        role: Role::User,
         content: vec![Content::new_ds_ocr(document)],
         meta,
     }
@@ -77,10 +102,9 @@ fn page_of(page: OcrResultPage) -> OcrPage {
 #[cfg(test)]
 mod tests {
     use super::DeepSeekOcr;
-    use crate::adapter::OcrAdapter;
     use crate::error::AdapterError;
     use crate::message::{Content, Role};
-    use crate::ocr::{OcrDocument, OcrPurpose};
+    use crate::vendors::schema::deepseek_ocr::{OcrDocument, OcrPurpose};
 
     const RESULT: &str = "\n\n\n{\"id\":\"ocr-1\",\"object\":\"ocr.result\",\"created\":1735689600,\"purpose\":\"text_recognition\",\"page_count\":2,\"pages\":[{\"index\":0,\"text\":\"first\",\"finish_reason\":\"stop\"},{\"index\":1,\"text\":\"second\",\"finish_reason\":\"length\"}],\"usage\":{\"input_tokens\":120,\"output_tokens\":30,\"total_tokens\":150}}";
 

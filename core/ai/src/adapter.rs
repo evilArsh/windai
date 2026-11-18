@@ -2,10 +2,9 @@ use super::error::AdapterError;
 use super::eventsource::Event;
 use super::message::{Delta, Message};
 use super::model::Model;
-use super::ocr::OcrRequest;
 use crate::tool::Tools;
-use crate::vendors::{deepseek_ocr, openai_completion, openai_responses};
-use reqwest::multipart::Form;
+use crate::vendors::deepseek_ocr::DeepSeekOcr;
+use crate::vendors::{openai_completion, openai_responses};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -38,30 +37,19 @@ pub enum AdapterType {
 
 pub trait ChatAdapter: Send + Sync {
     fn path(&self) -> &'static str;
-
     fn build_request(
         &self,
         model: &Model,
         contexts: &[Message],
         tools: Option<&[Tools]>,
     ) -> Result<serde_json::Value, AdapterError>;
-
     fn parse_response(&self, data: &[u8]) -> Result<Message, AdapterError>;
-
     fn parse_stream_chunk(&self, event: &Event) -> Result<Option<Delta>, AdapterError>;
-}
-
-pub trait OcrAdapter: Send + Sync {
-    fn path(&self) -> &'static str;
-
-    fn build_request(&self, request: &OcrRequest) -> Result<Form, AdapterError>;
-
-    fn parse_response(&self, data: &[u8]) -> Result<Message, AdapterError>;
 }
 
 pub enum Adapter {
     Chat(Box<dyn ChatAdapter>),
-    Ocr(Box<dyn OcrAdapter>),
+    DsOcr(DeepSeekOcr),
 }
 
 pub fn adapter_of(kind: AdapterType) -> Adapter {
@@ -70,7 +58,7 @@ pub fn adapter_of(kind: AdapterType) -> Adapter {
             Adapter::Chat(Box::new(openai_completion::OpenAICompletion))
         }
         AdapterType::OpenAIResponse => Adapter::Chat(Box::new(openai_responses::OpenAIResponse)),
-        AdapterType::DeepSeekOcr => Adapter::Ocr(Box::new(deepseek_ocr::DeepSeekOcr)),
+        AdapterType::DeepSeekOcr => Adapter::DsOcr(DeepSeekOcr),
     }
 }
 
@@ -78,13 +66,13 @@ impl Adapter {
     pub fn into_chat(self) -> Option<Arc<dyn ChatAdapter>> {
         match self {
             Self::Chat(adapter) => Some(Arc::from(adapter)),
-            Self::Ocr(_) => None,
+            Self::DsOcr(_) => None,
         }
     }
 
-    pub fn into_ocr(self) -> Option<Arc<dyn OcrAdapter>> {
+    pub fn into_dsocr(self) -> Option<DeepSeekOcr> {
         match self {
-            Self::Ocr(adapter) => Some(Arc::from(adapter)),
+            Self::DsOcr(adapter) => Some(adapter),
             Self::Chat(_) => None,
         }
     }
@@ -135,7 +123,7 @@ mod tests {
         );
         assert_eq!(
             adapter_of(AdapterType::DeepSeekOcr)
-                .into_ocr()
+                .into_dsocr()
                 .expect("ocr")
                 .path(),
             "/v1/tools/ocr"
@@ -146,7 +134,7 @@ mod tests {
     fn a_kind_narrows_to_its_own_family_only() {
         assert!(
             adapter_of(AdapterType::OpenAICompletion)
-                .into_ocr()
+                .into_dsocr()
                 .is_none()
         );
         assert!(adapter_of(AdapterType::DeepSeekOcr).into_chat().is_none());

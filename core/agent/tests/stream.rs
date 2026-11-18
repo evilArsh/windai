@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use wind_agent::block::{Block, BlockAbsorb};
-use wind_ai::chat::{Chunk, ProviderError, once as chat_once, stream as chat_stream};
+use wind_ai::chat::{Chunk, once as chat_once, stream as chat_stream};
 use wind_ai::{
-    AdapterType, ChatAdapter, ChatModel, Content, Delta, Message, Role, Tools, Usage, adapter_of,
+    AdapterType, ChatAdapter, Content, Delta, Message, Model, ProviderError, Role, Tools, Usage,
+    adapter_of,
 };
 
 struct Target {
@@ -18,7 +19,7 @@ struct Target {
 }
 
 struct Request {
-    model: ChatModel,
+    model: Model,
     target: Target,
     contexts: Vec<Message>,
     tools: Option<Vec<Tools>>,
@@ -102,7 +103,7 @@ async fn a_custom_endpoint_overrides_the_adapters_path() {
 /// 构造一个指向某个服务的请求
 fn request_to(server: &Server, endpoint: Option<&str>) -> Request {
     Request {
-        model: ChatModel {
+        model: Model {
             endpoint: endpoint.map(str::to_string),
             ..model()
         },
@@ -336,8 +337,8 @@ async fn once_returns_the_whole_message() {
 }
 
 /// 构造一个走 chat completions 的模型描述
-fn model() -> ChatModel {
-    ChatModel {
+fn model() -> Model {
+    Model {
         name: "deepseek-chat".to_string(),
         adapter: AdapterType::OpenAICompletion,
         endpoint: None,
@@ -348,8 +349,12 @@ fn model() -> ChatModel {
 /// 一个走 chat completions 接口的适配器
 fn adapter() -> &'static dyn ChatAdapter {
     // 适配器不带状态，全部用例共用一个实例
-    static ADAPTER: OnceLock<Box<dyn ChatAdapter>> = OnceLock::new();
-    let adapter = ADAPTER.get_or_init(|| adapter_of(AdapterType::OpenAICompletion));
+    static ADAPTER: OnceLock<Arc<dyn ChatAdapter>> = OnceLock::new();
+    let adapter = ADAPTER.get_or_init(|| {
+        adapter_of(AdapterType::OpenAICompletion)
+            .into_chat()
+            .expect("chat adapter")
+    });
     &**adapter
 }
 

@@ -208,7 +208,10 @@ impl Block {
                 call_arguments,
                 ..
             } => self.fill_call(call_id, call_name) | self.append_arguments(&call_arguments),
-            Content::Image { .. } | Content::File { .. } | Content::ToolResult { .. } => false,
+            Content::Image { .. }
+            | Content::File { .. }
+            | Content::ToolResult { .. }
+            | Content::DsOcr { .. } => false,
         }
     }
 }
@@ -314,7 +317,7 @@ impl BlockAbsorb {
                 call_name,
                 call_arguments,
             } => !call_id.is_empty() || !call_name.is_empty() || !call_arguments.is_empty(),
-            Content::ToolResult { .. } => true,
+            Content::ToolResult { .. } | Content::DsOcr { .. } => true,
         }
     }
 }

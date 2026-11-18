@@ -1,7 +1,7 @@
 use crate::error::{CoreError, Result};
-use crate::jobs::Jobs;
+use crate::jobs::{Jobs, TaskContext};
 use crate::tree::event::{Effect, Event, TreeEvent};
-use crate::tree::{JobId, Node, NodeId, Tree};
+use crate::tree::{JobId, Node, NodeId, TaskKind, Tree};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use wind_ai::Content;
@@ -16,7 +16,13 @@ pub struct AgentHandle {
 }
 
 impl AgentHandle {
-    pub async fn spawn(&self, parent: NodeId, input: Vec<Content>, detached: bool) -> Result<()> {
+    pub async fn spawn(
+        &self,
+        kind: TaskKind,
+        parent: Option<NodeId>,
+        input: Vec<Content>,
+        detached: bool,
+    ) -> Result<()> {
         self.event_tx
             .send(Event::Spawn {
                 parent,
@@ -152,6 +158,26 @@ impl Agent {
     /// 2. ruleset hook
     /// 3. mod (prompts,tools,skills,mcp,) hook
     async fn launch(&mut self, node: NodeId, job: JobId) {
+        let mut ctx = TaskContext {
+            node,
+            job,
+            cancel: CancellationToken::new(),
+            input: todo!(),
+        };
+        // match self.router.build(&self.tree, node) {
+        //     Ok(task) => self.jobs.launch(ctx, task),
+        //     Err(error) => {
+        //         let _ = ctx
+        //             .event_tx
+        //             .send(Event::Failed {
+        //                 node,
+        //                 job,
+        //                 error: error.to_string(),
+        //             })
+        //             .await;
+        //     }
+        // }
+
         // let ctx = TaskContext {
         //     node: todo!(),
         //     job: todo!(),
@@ -197,3 +223,21 @@ impl Agent {
         // }
     }
 }
+
+// pub enum AnyTask {
+//     Llm(llm::LlmTask),
+//     Ocr(dsocr::DsOcrTask),
+//     Tool(toolcall::ToolTask),
+//     Mcp(mcpcall::McpCallTask),
+// }
+
+// impl AnyTask {
+//     async fn run(self, ctx: TaskContext) {
+//         match self {
+//             Self::Llm(task) => task.run(ctx).await,
+//             Self::Ocr(task) => task.run(ctx).await,
+//             Self::Tool(task) => task.run(ctx).await,
+//             Self::Mcp(task) => task.run(ctx).await,
+//         }
+//     }
+// }

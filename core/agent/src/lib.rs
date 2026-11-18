@@ -1,11 +1,12 @@
 use crate::block::Message;
 use crate::tree::{JobId, NodeId};
 use tokio_util::sync::CancellationToken;
-use wind_ai::{ChatAdapter, ChatModel, Message as AiMessage, Tools};
+use wind_ai::{ChatAdapter, Message as AiMessage, Model, Tools};
 
 pub mod block;
 pub mod error;
 pub mod handler;
+pub mod router;
 pub mod tree;
 
 mod jobs;

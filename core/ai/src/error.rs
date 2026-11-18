@@ -1,5 +1,3 @@
-use crate::adapter::AdapterType;
-
 #[derive(Debug, thiserror::Error)]
 pub enum AdapterError {
     #[error("the provider response does not match its declared shape: {0}")]
@@ -11,11 +9,6 @@ pub enum AdapterError {
     },
     #[error("unknown content type: {0}")]
     ContentType(String),
-    #[error("adapter `{kind}` does not speak {want}")]
-    Family {
-        kind: AdapterType,
-        want: &'static str,
-    },
     #[error("invalid adapter type")]
     Kind(#[from] strum::ParseError),
     #[error("transfer failed: {0}")]

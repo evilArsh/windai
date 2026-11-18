@@ -7,10 +7,12 @@ use futures::{Stream, StreamExt, stream};
 use serde_json::Value;
 use std::mem;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval};
-use wind_ai::chat::{Chunk, ProviderError, once, stream as chat_stream};
-use wind_ai::{ChatAdapter, ChatModel, Content, Message, Role, Tools};
+use wind_ai::chat::{Chunk, once, stream as chat_stream};
+use wind_ai::{ChatAdapter, Content, Message, Model, ProviderError, Role, Tools};
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -20,9 +22,9 @@ enum LlmEvent {
 }
 
 pub struct LlmTask {
-    pub adapter: Box<dyn ChatAdapter>,
+    pub adapter: Arc<dyn ChatAdapter>,
     pub body: Value,
-    pub model: ChatModel,
+    pub model: Model,
     pub tools: Option<Vec<Tools>>,
     pub base_url: String,
     pub api_key: String,
@@ -30,8 +32,8 @@ pub struct LlmTask {
 impl LlmTask {
     pub fn new(
         body: Value,
-        adapter: Box<dyn ChatAdapter>,
-        model: ChatModel,
+        adapter: Arc<dyn ChatAdapter>,
+        model: Model,
         tools: Option<Vec<Tools>>,
         base_url: String,
         api_key: String,
@@ -126,11 +128,10 @@ impl LlmTask {
 
 #[async_trait::async_trait]
 impl Task for LlmTask {
-    async fn run(self: Box<Self>, ctx: TaskContext) {
+    async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
         let node = ctx.node;
         let job = ctx.job;
 
-        let event_tx = ctx.event_tx.clone();
         let mut events = Box::pin(self.run_inner(ctx));
         let mut result = None;
         let mut error = None;
