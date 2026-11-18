@@ -1,5 +1,3 @@
-pub mod chat;
-
 mod adapter;
 mod error;
 mod message;
@@ -16,4 +14,4 @@ pub use message::*;
 pub use model::*;
 pub use tool::*;
 pub use vendors::deepseek_ocr::DeepSeekOcr;
-pub use vendors::schema::deepseek_ocr::{OcrDocument, OcrFile, OcrPage, OcrPurpose, OcrRequest};
+pub use vendors::schema::deepseek_ocr::{DsOcrFile, DsOcrPurpose, DsOcrRequest};

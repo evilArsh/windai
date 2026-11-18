@@ -7,12 +7,14 @@ use super::schema::openai_completion::{
     Content as WireContent, ContentObject, FileContentPart, TokenUsage, ToolCallRequest,
     ToolCallRequestParams,
 };
-use crate::adapter::ChatAdapter;
-use crate::error::AdapterError;
+use super::{once, stream, with_config};
+use crate::adapter::{ChatAdapter, Chunk};
+use crate::error::{AdapterError, ProviderError};
 use crate::eventsource::Event;
 use crate::message::{Content, Delta, Message, Meta, Role, Usage};
 use crate::model::Model;
 use crate::tool::Tools;
+use futures::Stream;
 use serde_json::Value;
 
 pub struct OpenAICompletion;
@@ -30,11 +32,11 @@ fn usage_from(usage: TokenUsage) -> Usage {
 }
 
 impl ChatAdapter for OpenAICompletion {
-    fn path(&self) -> &'static str {
+    fn endpoint(&self) -> &'static str {
         "/chat/completions"
     }
 
-    fn build_request(
+    fn body(
         &self,
         model: &Model,
         contexts: &[Message],
@@ -101,7 +103,6 @@ impl ChatAdapter for OpenAICompletion {
                             ctx.role
                         );
                     }
-                    _ => {}
                 }
             }
             input_messages.push(ChatCompletionMessageParam {
@@ -159,160 +160,165 @@ impl ChatAdapter for OpenAICompletion {
             functions: None,
             function_call: None,
         };
-        let mut body = serde_json::to_value(&req)?;
-        if let (Some(body), Some(config)) = (body.as_object_mut(), model.config.as_ref()) {
-            body.extend(
-                config
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
-        }
-        Ok(body)
+        with_config(&req, model.config.as_ref())
     }
 
-    fn parse_response(&self, data: &[u8]) -> Result<Message, AdapterError> {
-        let completion: ChatCompletion = serde_json::from_slice(data)?;
-        log::debug!(
-            "[raw completion] id: {}, bytes: {}",
-            completion.id,
-            data.len()
-        );
-        let mut content = Vec::with_capacity(4);
-        if let Some(choice) = completion.choices.into_iter().next() {
-            let msg = choice.message;
-            if let Some(reasoning) = msg.reasoning_content.filter(|content| !content.is_empty()) {
-                content.push(Content::Reasoning {
-                    content: reasoning,
-                    signature: None,
-                });
-            }
-            let (transcript, audio) = match msg.audio {
-                Some(ChatCompletionMessageAudio {
-                    data, transcript, ..
-                }) => (
-                    transcript,
-                    data.filter(|data| !data.is_empty())
-                        .map(|content| Content::Audio {
-                            content,
-                            format: None,
-                            transcript: None,
-                        }),
+    async fn send(&self, model: &Model, body: Value) -> Result<Message, AdapterError> {
+        let data = once(self.endpoint(), model, &body).await?;
+        response_of(&data)
+    }
+
+    async fn send_stream(
+        &self,
+        model: &Model,
+        body: Value,
+    ) -> Result<impl Stream<Item = Result<Chunk, ProviderError>>, ProviderError> {
+        stream(self.endpoint(), model, &body, chunk_of).await
+    }
+}
+
+fn response_of(data: &[u8]) -> Result<Message, AdapterError> {
+    let completion: ChatCompletion = serde_json::from_slice(data)?;
+    log::debug!(
+        "[raw completion] id: {}, bytes: {}",
+        completion.id,
+        data.len()
+    );
+    let mut content = Vec::with_capacity(4);
+    if let Some(choice) = completion.choices.into_iter().next() {
+        let msg = choice.message;
+        if let Some(reasoning) = msg.reasoning_content.filter(|content| !content.is_empty()) {
+            content.push(Content::Reasoning {
+                content: reasoning,
+                signature: None,
+            });
+        }
+        let (transcript, audio) = match msg.audio {
+            Some(ChatCompletionMessageAudio {
+                data, transcript, ..
+            }) => (
+                transcript,
+                data.filter(|data| !data.is_empty())
+                    .map(|content| Content::Audio {
+                        content,
+                        format: None,
+                        transcript: None,
+                    }),
+            ),
+            None => (None, None),
+        };
+        let text = msg.content.unwrap_or_default();
+        let text = if text.is_empty() {
+            transcript.unwrap_or_default()
+        } else {
+            text
+        };
+        if !text.is_empty() {
+            content.push(Content::Text { content: text });
+        }
+        if let Some(audio) = audio {
+            content.push(audio);
+        }
+        for tool in msg.tool_calls.unwrap_or_default() {
+            let (call_id, call_name, call_arguments) = match tool {
+                ChatCompletionMessageToolCall::Function(tool) => (
+                    tool.id,
+                    tool.function.name.unwrap_or_default(),
+                    tool.function.arguments.unwrap_or_default(),
                 ),
-                None => (None, None),
+                ChatCompletionMessageToolCall::Custom(tool) => {
+                    (tool.id, tool.custom.name, tool.custom.input)
+                }
             };
-            let text = msg.content.unwrap_or_default();
-            let text = if text.is_empty() {
-                transcript.unwrap_or_default()
-            } else {
-                text
-            };
-            if !text.is_empty() {
-                content.push(Content::Text { content: text });
-            }
-            if let Some(audio) = audio {
-                content.push(audio);
-            }
-            for tool in msg.tool_calls.unwrap_or_default() {
-                let (call_id, call_name, call_arguments) = match tool {
-                    ChatCompletionMessageToolCall::Function(tool) => (
-                        tool.id,
-                        tool.function.name.unwrap_or_default(),
-                        tool.function.arguments.unwrap_or_default(),
-                    ),
-                    ChatCompletionMessageToolCall::Custom(tool) => {
-                        (tool.id, tool.custom.name, tool.custom.input)
-                    }
-                };
-                content.push(Content::ToolCall {
-                    call_id,
-                    call_name,
-                    call_arguments,
-                });
-            }
+            content.push(Content::ToolCall {
+                call_id,
+                call_name,
+                call_arguments,
+            });
         }
-        Ok(Message {
-            role: Role::Assistant,
-            content,
-            meta: Meta {
-                created_at: Some(completion.created),
-                usage: completion.usage.map(usage_from),
-            },
-        })
     }
-
-    fn parse_stream_chunk(&self, event: &Event) -> Result<Option<Delta>, AdapterError> {
-        let completion: ChatStreamCompletion = serde_json::from_str(&event.data)?;
-
-        let meta = Meta {
+    Ok(Message {
+        role: Role::Assistant,
+        content,
+        meta: Meta {
             created_at: Some(completion.created),
             usage: completion.usage.map(usage_from),
-        };
+        },
+    })
+}
 
-        let mut parts = Vec::new();
+pub(crate) fn chunk_of(event: &Event) -> Result<Option<Delta>, AdapterError> {
+    let completion: ChatStreamCompletion = serde_json::from_str(&event.data)?;
 
-        for choice in completion.choices {
-            let index = choice.index;
-            let mut delta: ChatCompletionStreamResponseDelta = choice.delta;
-            let transcript = delta
-                .audio
-                .as_mut()
-                .and_then(|audio| audio.transcript.take())
-                .filter(|transcript| !transcript.is_empty());
-            if let Some(content) = delta
-                .content
-                .filter(|content| !content.is_empty())
-                .or(transcript)
-            {
-                parts.push((index, Content::Text { content }));
-            }
-            if let Some(content) = delta
-                .reasoning_content
-                .filter(|content| !content.is_empty())
-            {
+    let meta = Meta {
+        created_at: Some(completion.created),
+        usage: completion.usage.map(usage_from),
+    };
+
+    let mut parts = Vec::new();
+
+    for choice in completion.choices {
+        let index = choice.index;
+        let mut delta: ChatCompletionStreamResponseDelta = choice.delta;
+        let transcript = delta
+            .audio
+            .as_mut()
+            .and_then(|audio| audio.transcript.take())
+            .filter(|transcript| !transcript.is_empty());
+        if let Some(content) = delta
+            .content
+            .filter(|content| !content.is_empty())
+            .or(transcript)
+        {
+            parts.push((index, Content::Text { content }));
+        }
+        if let Some(content) = delta
+            .reasoning_content
+            .filter(|content| !content.is_empty())
+        {
+            parts.push((
+                index,
+                Content::Reasoning {
+                    content,
+                    signature: None,
+                },
+            ));
+        }
+        if let Some(audio) = delta.audio {
+            let content = audio.data.unwrap_or_default();
+            if !content.is_empty() {
                 parts.push((
                     index,
-                    Content::Reasoning {
+                    Content::Audio {
                         content,
-                        signature: None,
-                    },
-                ));
-            }
-            if let Some(audio) = delta.audio {
-                let content = audio.data.unwrap_or_default();
-                if !content.is_empty() {
-                    parts.push((
-                        index,
-                        Content::Audio {
-                            content,
-                            format: None,
-                            transcript: audio.transcript,
-                        },
-                    ));
-                }
-            }
-            for chunk in delta.tool_calls.unwrap_or_default() {
-                let (call_name, call_arguments) = chunk
-                    .function
-                    .map(|function| {
-                        (
-                            function.name.unwrap_or_default(),
-                            function.arguments.unwrap_or_default(),
-                        )
-                    })
-                    .unwrap_or_default();
-                parts.push((
-                    chunk.index,
-                    Content::ToolCall {
-                        call_id: chunk.id.unwrap_or_default(),
-                        call_name,
-                        call_arguments,
+                        format: None,
+                        transcript: audio.transcript,
                     },
                 ));
             }
         }
-        let delta = Delta { parts, meta };
-        Ok((!delta.is_empty()).then_some(delta))
+        for chunk in delta.tool_calls.unwrap_or_default() {
+            let (call_name, call_arguments) = chunk
+                .function
+                .map(|function| {
+                    (
+                        function.name.unwrap_or_default(),
+                        function.arguments.unwrap_or_default(),
+                    )
+                })
+                .unwrap_or_default();
+            parts.push((
+                chunk.index,
+                Content::ToolCall {
+                    call_id: chunk.id.unwrap_or_default(),
+                    call_name,
+                    call_arguments,
+                },
+            ));
+        }
     }
+    let delta = Delta { parts, meta };
+    Ok((!delta.is_empty()).then_some(delta))
 }
 
 fn text_object(content: &str) -> ContentObject {
@@ -405,7 +411,7 @@ fn transform_tools(tools: Option<&[Tools]>) -> Option<Vec<ChatCompletionTool>> {
 
 #[cfg(test)]
 mod tests {
-    use super::OpenAICompletion;
+    use super::{OpenAICompletion, chunk_of, response_of};
     use crate::adapter::{AdapterType, ChatAdapter};
     use crate::eventsource::Event;
     use crate::message::Delta;
@@ -416,10 +422,13 @@ mod tests {
     /// 构造一个走 chat completions 的模型描述
     fn model() -> Model {
         Model {
-            name: "deepseek-chat".to_string(),
-            adapter: AdapterType::OpenAICompletion,
-            endpoint: None,
             config: serde_json::json!({ "stream": true }).as_object().cloned(),
+            ..Model::new(
+                "deepseek-chat",
+                AdapterType::OpenAICompletion,
+                "https://api.deepseek.com",
+                "sk-test",
+            )
         }
     }
 
@@ -441,7 +450,7 @@ mod tests {
 
     fn body_of(model: &Model, contexts: &[Message], tools: Option<&[Tools]>) -> serde_json::Value {
         OpenAICompletion
-            .build_request(model, contexts, tools)
+            .body(model, contexts, tools)
             .expect("construct")
     }
 
@@ -564,8 +573,7 @@ mod tests {
 
     #[test]
     fn a_whole_response_becomes_one_message_with_its_usage() {
-        let message = OpenAICompletion
-            .parse_response(
+        let message = response_of(
                 r#"{"id":"x","object":"chat.completion","created":7,"model":"m",
                      "choices":[{"index":0,
                                  "message":{"role":"assistant","content":"hello"},
@@ -615,12 +623,11 @@ mod tests {
     }
 
     fn decode(data: &str) -> Option<Delta> {
-        OpenAICompletion
-            .parse_stream_chunk(&Event {
-                data: data.to_string(),
-                ..Default::default()
-            })
-            .expect("parse")
+        chunk_of(&Event {
+            data: data.to_string(),
+            ..Default::default()
+        })
+        .expect("parse")
     }
 
     fn fragment_of(delta: &Delta, index: i32) -> &Content {

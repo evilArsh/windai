@@ -4,12 +4,14 @@ use super::schema::openai_responses::{
     ResponseInputText, ResponseOutput, ResponseOutputText, ResponseRequest, ResponseStream,
     TokenUsage, Tools,
 };
-use crate::adapter::ChatAdapter;
-use crate::error::AdapterError;
+use super::{once, stream, with_config};
+use crate::adapter::{ChatAdapter, Chunk};
+use crate::error::{AdapterError, ProviderError};
 use crate::eventsource::Event;
 use crate::message::{Content, Delta, Message, Meta, Role, Usage};
 use crate::model::Model;
 use crate::tool;
+use futures::Stream;
 use serde_json::Value;
 
 fn transfer_response_tools(tools: Option<&[tool::Tools]>) -> Option<Vec<Tools>> {
@@ -180,11 +182,11 @@ fn input_content(ctx: &Message) -> Vec<InputContent> {
 pub struct OpenAIResponse;
 
 impl ChatAdapter for OpenAIResponse {
-    fn path(&self) -> &'static str {
+    fn endpoint(&self) -> &'static str {
         "/responses"
     }
 
-    fn build_request(
+    fn body(
         &self,
         model: &Model,
         contexts: &[Message],
@@ -235,172 +237,175 @@ impl ChatAdapter for OpenAIResponse {
             prompt_cache_options: None,
             user: None,
         };
-        let mut body = serde_json::to_value(&req)?;
-        if let (Some(body), Some(config)) = (body.as_object_mut(), model.config.as_ref()) {
-            body.extend(
-                config
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
-        }
-        Ok(body)
+        with_config(&req, model.config.as_ref())
     }
 
-    fn parse_response(&self, data: &[u8]) -> Result<Message, AdapterError> {
-        let response: Response = serde_json::from_slice(data)?;
-        log::debug!(
-            "[raw completion] id: {}, bytes: {}",
-            response.id,
-            data.len()
-        );
-        let mut content = Vec::with_capacity(response.output.len());
-        for output in response.output {
-            match output {
-                OutputItem::ResponseOutputMessage(msg) => {
-                    let text: String = msg
-                        .content
-                        .into_iter()
-                        .map(|part| match part {
-                            ResponseOutput::ResponseOutputText(output_text) => output_text.text,
-                            ResponseOutput::ResponseOutputRefusal(refusal) => refusal.refusal,
-                        })
-                        .collect();
-                    if !text.is_empty() {
-                        content.push(Content::Text { content: text });
-                    }
+    async fn send(&self, model: &Model, body: Value) -> Result<Message, AdapterError> {
+        let data = once(self.endpoint(), model, &body).await?;
+        response_of(&data)
+    }
+
+    async fn send_stream(
+        &self,
+        model: &Model,
+        body: Value,
+    ) -> Result<impl Stream<Item = Result<Chunk, ProviderError>>, ProviderError> {
+        stream(self.endpoint(), model, &body, chunk_of).await
+    }
+}
+
+fn response_of(data: &[u8]) -> Result<Message, AdapterError> {
+    let response: Response = serde_json::from_slice(data)?;
+    log::debug!(
+        "[raw completion] id: {}, bytes: {}",
+        response.id,
+        data.len()
+    );
+    let mut content = Vec::with_capacity(response.output.len());
+    for output in response.output {
+        match output {
+            OutputItem::ResponseOutputMessage(msg) => {
+                let text: String = msg
+                    .content
+                    .into_iter()
+                    .map(|part| match part {
+                        ResponseOutput::ResponseOutputText(output_text) => output_text.text,
+                        ResponseOutput::ResponseOutputRefusal(refusal) => refusal.refusal,
+                    })
+                    .collect();
+                if !text.is_empty() {
+                    content.push(Content::Text { content: text });
                 }
-                OutputItem::Reasoning(reason) => {
-                    let text = reason
-                        .content
-                        .as_ref()
-                        .map(|parts| {
-                            parts
-                                .iter()
-                                .map(|part| part.text.as_str())
-                                .collect::<String>()
-                        })
-                        .unwrap_or_default();
-                    let signature = serde_json::to_string(&reason).ok();
-                    if signature.is_some() || !text.is_empty() {
-                        content.push(Content::Reasoning {
-                            content: text,
-                            signature,
-                        });
-                    }
-                }
-                OutputItem::FunctionCall(call) => {
-                    content.push(Content::ToolCall {
-                        call_id: call.call_id,
-                        call_name: call.name,
-                        call_arguments: call.arguments,
+            }
+            OutputItem::Reasoning(reason) => {
+                let text = reason
+                    .content
+                    .as_ref()
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .map(|part| part.text.as_str())
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default();
+                let signature = serde_json::to_string(&reason).ok();
+                if signature.is_some() || !text.is_empty() {
+                    content.push(Content::Reasoning {
+                        content: text,
+                        signature,
                     });
                 }
-                OutputItem::ImageGenerationCall(call) => {
-                    if let Some(image) = call.result.filter(|result| !result.is_empty()) {
-                        content.push(Content::Image { content: image });
-                    }
-                }
-                _ => {}
             }
+            OutputItem::FunctionCall(call) => {
+                content.push(Content::ToolCall {
+                    call_id: call.call_id,
+                    call_name: call.name,
+                    call_arguments: call.arguments,
+                });
+            }
+            OutputItem::ImageGenerationCall(call) => {
+                if let Some(image) = call.result.filter(|result| !result.is_empty()) {
+                    content.push(Content::Image { content: image });
+                }
+            }
+            _ => {}
         }
-        Ok(Message {
-            role: Role::Assistant,
-            content,
-            meta: Meta {
-                created_at: Some(response.created_at),
-                usage: response.usage.map(usage_from),
-            },
-        })
+    }
+    Ok(Message {
+        role: Role::Assistant,
+        content,
+        meta: Meta {
+            created_at: Some(response.created_at),
+            usage: response.usage.map(usage_from),
+        },
+    })
+}
+
+pub(crate) fn chunk_of(event: &Event) -> Result<Option<Delta>, AdapterError> {
+    let frame: ResponseStream = serde_json::from_str(&event.data)?;
+    let kind = frame.r#type.as_str();
+
+    let mut meta = Meta {
+        created_at: frame.response.as_ref().map(|response| response.created_at),
+        usage: None,
+    };
+    if matches!(kind, "response.completed" | "response.incomplete") {
+        meta.usage = frame
+            .response
+            .and_then(|response| response.usage)
+            .map(usage_from);
     }
 
-    fn parse_stream_chunk(&self, event: &Event) -> Result<Option<Delta>, AdapterError> {
-        let frame: ResponseStream = serde_json::from_str(&event.data)?;
-        let kind = frame.r#type.as_str();
+    let mut parts = Vec::new();
 
-        let mut meta = Meta {
-            created_at: frame.response.as_ref().map(|response| response.created_at),
-            usage: None,
-        };
-        if matches!(kind, "response.completed" | "response.incomplete") {
-            meta.usage = frame
-                .response
-                .and_then(|response| response.usage)
-                .map(usage_from);
-        }
-
-        let mut parts = Vec::new();
-
-        if let Some(index) = frame.output_index {
-            match kind {
-                "response.output_text.delta" => {
-                    if let Some(content) = frame.delta.filter(|content| !content.is_empty()) {
-                        parts.push((index, Content::Text { content }));
+    if let Some(index) = frame.output_index {
+        match kind {
+            "response.output_text.delta" => {
+                if let Some(content) = frame.delta.filter(|content| !content.is_empty()) {
+                    parts.push((index, Content::Text { content }));
+                }
+            }
+            "response.reasoning_text.delta" => {
+                if let Some(content) = frame.delta.filter(|content| !content.is_empty()) {
+                    parts.push((
+                        index,
+                        Content::Reasoning {
+                            content,
+                            signature: None,
+                        },
+                    ));
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                if let Some(call_arguments) = frame.delta.filter(|fragment| !fragment.is_empty()) {
+                    parts.push((
+                        index,
+                        Content::ToolCall {
+                            call_id: String::new(),
+                            call_name: String::new(),
+                            call_arguments,
+                        },
+                    ));
+                }
+            }
+            "response.output_item.added" => {
+                if let Some(OutputItem::FunctionCall(call)) = frame.item {
+                    parts.push((
+                        index,
+                        Content::ToolCall {
+                            call_id: call.call_id,
+                            call_name: call.name,
+                            call_arguments: String::new(),
+                        },
+                    ));
+                }
+            }
+            "response.output_item.done" => match frame.item {
+                Some(OutputItem::ImageGenerationCall(call)) => {
+                    if let Some(content) = call.result.filter(|result| !result.is_empty()) {
+                        parts.push((index, Content::Image { content }));
                     }
                 }
-                "response.reasoning_text.delta" => {
-                    if let Some(content) = frame.delta.filter(|content| !content.is_empty()) {
+                Some(OutputItem::Reasoning(reason)) => {
+                    if let Ok(signature) = serde_json::to_string(&reason) {
                         parts.push((
                             index,
                             Content::Reasoning {
-                                content,
-                                signature: None,
+                                content: String::new(),
+                                signature: Some(signature),
                             },
                         ));
                     }
                 }
-                "response.function_call_arguments.delta" => {
-                    if let Some(call_arguments) =
-                        frame.delta.filter(|fragment| !fragment.is_empty())
-                    {
-                        parts.push((
-                            index,
-                            Content::ToolCall {
-                                call_id: String::new(),
-                                call_name: String::new(),
-                                call_arguments,
-                            },
-                        ));
-                    }
-                }
-                "response.output_item.added" => {
-                    if let Some(OutputItem::FunctionCall(call)) = frame.item {
-                        parts.push((
-                            index,
-                            Content::ToolCall {
-                                call_id: call.call_id,
-                                call_name: call.name,
-                                call_arguments: String::new(),
-                            },
-                        ));
-                    }
-                }
-                "response.output_item.done" => match frame.item {
-                    Some(OutputItem::ImageGenerationCall(call)) => {
-                        if let Some(content) = call.result.filter(|result| !result.is_empty()) {
-                            parts.push((index, Content::Image { content }));
-                        }
-                    }
-                    Some(OutputItem::Reasoning(reason)) => {
-                        if let Ok(signature) = serde_json::to_string(&reason) {
-                            parts.push((
-                                index,
-                                Content::Reasoning {
-                                    content: String::new(),
-                                    signature: Some(signature),
-                                },
-                            ));
-                        }
-                    }
-                    _ => {}
-                },
                 _ => {}
-            }
+            },
+            _ => {}
         }
-
-        let delta = Delta { parts, meta };
-
-        Ok((!delta.is_empty()).then_some(delta))
     }
+
+    let delta = Delta { parts, meta };
+
+    Ok((!delta.is_empty()).then_some(delta))
 }
 
 fn usage_from(usage: TokenUsage) -> Usage {
@@ -417,7 +422,7 @@ fn usage_from(usage: TokenUsage) -> Usage {
 
 #[cfg(test)]
 mod tests {
-    use super::OpenAIResponse;
+    use super::{OpenAIResponse, chunk_of, response_of};
     use crate::adapter::{AdapterType, ChatAdapter};
     use crate::eventsource::Event;
     use crate::message::Delta;
@@ -427,12 +432,12 @@ mod tests {
 
     /// 构造一个走 responses 接口的模型描述
     fn model() -> Model {
-        Model {
-            name: "gpt-5.4".to_string(),
-            adapter: AdapterType::OpenAIResponse,
-            endpoint: None,
-            config: None,
-        }
+        Model::new(
+            "gpt-5.4",
+            AdapterType::OpenAIResponse,
+            "https://api.openai.com",
+            "sk-test",
+        )
     }
 
     /// 构造一个走 responses 接口、带请求配置的模型描述
@@ -453,7 +458,7 @@ mod tests {
 
     fn body_of(model: &Model, contexts: &[Message], tools: Option<&[Tools]>) -> serde_json::Value {
         OpenAIResponse
-            .build_request(model, contexts, tools)
+            .body(model, contexts, tools)
             .expect("construct")
     }
 
@@ -502,8 +507,7 @@ mod tests {
 
     #[test]
     fn a_whole_responses_body_becomes_one_message() {
-        let message = OpenAIResponse
-            .parse_response(
+        let message = response_of(
                 r#"{"id":"x","object":"response","created_at":7,"model":"m","status":"completed",
                      "output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed",
                                 "content":[{"type":"output_text","text":"hello","annotations":[]}]}],
@@ -529,12 +533,11 @@ mod tests {
     }
 
     fn decode(data: &str) -> Option<Delta> {
-        OpenAIResponse
-            .parse_stream_chunk(&Event {
-                data: data.to_string(),
-                ..Default::default()
-            })
-            .expect("parse")
+        chunk_of(&Event {
+            data: data.to_string(),
+            ..Default::default()
+        })
+        .expect("parse")
     }
 
     #[test]

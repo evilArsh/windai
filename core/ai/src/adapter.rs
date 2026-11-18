@@ -1,12 +1,14 @@
-use super::error::AdapterError;
-use super::eventsource::Event;
+use super::error::{AdapterError, ProviderError};
 use super::message::{Delta, Message};
 use super::model::Model;
-use crate::tool::Tools;
-use crate::vendors::deepseek_ocr::DeepSeekOcr;
-use crate::vendors::{openai_completion, openai_responses};
+use super::tool::Tools;
+use super::vendors::deepseek_ocr::DeepSeekOcr;
+use super::vendors::openai_completion::{self, OpenAICompletion};
+use super::vendors::openai_responses::{self, OpenAIResponse};
+use super::vendors::{FrameFn, stream};
+use futures::Stream;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use serde_json::Value;
 
 #[derive(
     Debug,
@@ -35,37 +37,94 @@ pub enum AdapterType {
     DeepSeekOcr,
 }
 
+#[derive(Debug, Clone)]
+pub enum Chunk {
+    Delta(Delta),
+    Full(Message),
+    Done,
+}
+
+#[allow(async_fn_in_trait)]
 pub trait ChatAdapter: Send + Sync {
-    fn path(&self) -> &'static str;
-    fn build_request(
+    fn endpoint(&self) -> &'static str;
+    fn body(
         &self,
         model: &Model,
         contexts: &[Message],
         tools: Option<&[Tools]>,
-    ) -> Result<serde_json::Value, AdapterError>;
-    fn parse_response(&self, data: &[u8]) -> Result<Message, AdapterError>;
-    fn parse_stream_chunk(&self, event: &Event) -> Result<Option<Delta>, AdapterError>;
+    ) -> Result<Value, AdapterError>;
+    async fn send(&self, model: &Model, body: Value) -> Result<Message, AdapterError>;
+    async fn send_stream(
+        &self,
+        model: &Model,
+        body: Value,
+    ) -> Result<impl Stream<Item = Result<Chunk, ProviderError>>, ProviderError>;
+}
+
+pub enum Chat {
+    Completion(OpenAICompletion),
+    Response(OpenAIResponse),
+}
+
+impl ChatAdapter for Chat {
+    fn endpoint(&self) -> &'static str {
+        match self {
+            Self::Completion(adapter) => adapter.endpoint(),
+            Self::Response(adapter) => adapter.endpoint(),
+        }
+    }
+
+    fn body(
+        &self,
+        model: &Model,
+        contexts: &[Message],
+        tools: Option<&[Tools]>,
+    ) -> Result<Value, AdapterError> {
+        match self {
+            Self::Completion(adapter) => adapter.body(model, contexts, tools),
+            Self::Response(adapter) => adapter.body(model, contexts, tools),
+        }
+    }
+
+    async fn send(&self, model: &Model, body: Value) -> Result<Message, AdapterError> {
+        match self {
+            Self::Completion(adapter) => adapter.send(model, body).await,
+            Self::Response(adapter) => adapter.send(model, body).await,
+        }
+    }
+
+    async fn send_stream(
+        &self,
+        model: &Model,
+        body: Value,
+    ) -> Result<impl Stream<Item = Result<Chunk, ProviderError>>, ProviderError> {
+        let (endpoint, frame) = match self {
+            Self::Completion(adapter) => {
+                (adapter.endpoint(), openai_completion::chunk_of as FrameFn)
+            }
+            Self::Response(adapter) => (adapter.endpoint(), openai_responses::chunk_of as FrameFn),
+        };
+        stream(endpoint, model, &body, frame).await
+    }
 }
 
 pub enum Adapter {
-    Chat(Box<dyn ChatAdapter>),
+    Chat(Chat),
     DsOcr(DeepSeekOcr),
 }
 
 pub fn adapter_of(kind: AdapterType) -> Adapter {
     match kind {
-        AdapterType::OpenAICompletion => {
-            Adapter::Chat(Box::new(openai_completion::OpenAICompletion))
-        }
-        AdapterType::OpenAIResponse => Adapter::Chat(Box::new(openai_responses::OpenAIResponse)),
+        AdapterType::OpenAICompletion => Adapter::Chat(Chat::Completion(OpenAICompletion)),
+        AdapterType::OpenAIResponse => Adapter::Chat(Chat::Response(OpenAIResponse)),
         AdapterType::DeepSeekOcr => Adapter::DsOcr(DeepSeekOcr),
     }
 }
 
 impl Adapter {
-    pub fn into_chat(self) -> Option<Arc<dyn ChatAdapter>> {
+    pub fn into_chat(self) -> Option<Chat> {
         match self {
-            Self::Chat(adapter) => Some(Arc::from(adapter)),
+            Self::Chat(adapter) => Some(adapter),
             Self::DsOcr(_) => None,
         }
     }
@@ -81,6 +140,7 @@ impl Adapter {
 #[cfg(test)]
 mod tests {
     use super::{AdapterType, adapter_of};
+    use crate::adapter::ChatAdapter;
 
     #[test]
     fn an_adapter_type_parses_from_its_serialized_literal() {
@@ -111,21 +171,21 @@ mod tests {
             adapter_of(AdapterType::OpenAICompletion)
                 .into_chat()
                 .expect("chat")
-                .path(),
+                .endpoint(),
             "/chat/completions"
         );
         assert_eq!(
             adapter_of(AdapterType::OpenAIResponse)
                 .into_chat()
                 .expect("chat")
-                .path(),
+                .endpoint(),
             "/responses"
         );
         assert_eq!(
             adapter_of(AdapterType::DeepSeekOcr)
                 .into_dsocr()
                 .expect("ocr")
-                .path(),
+                .endpoint(),
             "/v1/tools/ocr"
         );
     }

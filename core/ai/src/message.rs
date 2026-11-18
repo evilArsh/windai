@@ -1,4 +1,3 @@
-use crate::vendors::schema::deepseek_ocr::OcrDocument;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -56,6 +55,7 @@ pub enum Content {
         content: String,
     },
     File {
+        /// 文本文件内容
         content: String,
     },
     Audio {
@@ -71,9 +71,6 @@ pub enum Content {
     ToolResult {
         call_id: String,
         content: Value,
-    },
-    DsOcr {
-        document: OcrDocument,
     },
 }
 
@@ -114,11 +111,6 @@ impl Content {
             call_id: call_id.into(),
             content,
         }
-    }
-
-    #[inline]
-    pub fn new_ds_ocr(document: OcrDocument) -> Self {
-        Self::DsOcr { document }
     }
 }
 

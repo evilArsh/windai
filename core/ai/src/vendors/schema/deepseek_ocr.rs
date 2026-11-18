@@ -20,27 +20,27 @@ use serde_json::Value;
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
-pub enum OcrPurpose {
+pub enum DsOcrPurpose {
     TextRecognition,
     RichLayoutRecognition,
 }
 
 /// 待识别的文件
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OcrFile {
+pub struct DsOcrFile {
     /// 文件名，格式按内容判断
     pub name: String,
     pub content: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OcrRequest {
-    pub file: OcrFile,
-    pub purpose: OcrPurpose,
+pub struct DsOcrRequest {
+    pub file: DsOcrFile,
+    pub purpose: DsOcrPurpose,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct OcrPage {
+pub struct DsOcrPage {
     pub index: u32,
     pub text: String,
     /// 输出达到上限，该页文本不完整
@@ -49,63 +49,53 @@ pub struct OcrPage {
 
 /// 一次识别的全部页
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct OcrDocument {
+pub struct DsOcrDocument {
     pub id: String,
     pub created: i64,
-    pub purpose: OcrPurpose,
-    pub pages: Vec<OcrPage>,
+    pub purpose: DsOcrPurpose,
+    pub pages: Vec<DsOcrPage>,
     pub usage: Usage,
 }
 
-impl OcrDocument {
-    pub fn text(&self) -> String {
-        self.pages
-            .iter()
-            .map(|page| page.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize)]
-pub struct OcrResult {
+pub struct DsOcrResult {
     pub id: String,
     pub object: String,
     pub created: i64,
-    pub purpose: OcrPurpose,
+    pub purpose: DsOcrPurpose,
     pub page_count: u32,
-    pub pages: Vec<OcrResultPage>,
-    pub usage: OcrUsage,
+    pub pages: Vec<DsOcrResultPage>,
+    pub usage: DsOcrUsage,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct OcrResultPage {
+pub struct DsOcrResultPage {
     pub index: u32,
     pub text: String,
-    pub finish_reason: FinishReason,
+    pub finish_reason: DsFinishReason,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum FinishReason {
+pub enum DsFinishReason {
     Stop,
     Length,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct OcrUsage {
+pub struct DsOcrUsage {
     pub input_tokens: i32,
     pub output_tokens: i32,
     pub total_tokens: i32,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct OcrErrorBody {
-    pub error: OcrError,
+pub struct DsOcrErrorBody {
+    pub error: DsOcrError,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct OcrError {
+pub struct DsOcrError {
     pub message: String,
     pub r#type: Option<String>,
     pub param: Option<Value>,

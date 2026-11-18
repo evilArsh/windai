@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use wind_ai::{
-    AdapterType, Content, DeepSeekOcr, OcrFile, OcrPurpose, OcrRequest, ProviderError, adapter_of,
+    AdapterType, Content, DeepSeekOcr, DsOcrFile, DsOcrPurpose, DsOcrRequest, Model, ProviderError,
+    adapter_of,
 };
 
 const RESULT: &str = "\n\n\n{\"id\":\"ocr-1\",\"object\":\"ocr.result\",\"created\":1735689600,\"purpose\":\"rich_layout_recognition\",\"page_count\":2,\"pages\":[{\"index\":0,\"text\":\"first\",\"finish_reason\":\"stop\"},{\"index\":1,\"text\":\"second\",\"finish_reason\":\"stop\"}],\"usage\":{\"input_tokens\":120,\"output_tokens\":30,\"total_tokens\":150}}";
@@ -19,13 +20,21 @@ fn adapter() -> DeepSeekOcr {
 }
 
 /// 待识别的文件
-fn request() -> OcrRequest {
-    OcrRequest {
-        file: OcrFile {
+fn request() -> DsOcrRequest {
+    DsOcrRequest {
+        file: DsOcrFile {
             name: "scan.png".to_string(),
             content: b"\x89PNG\r\n\x1a\n".to_vec(),
         },
-        purpose: OcrPurpose::RichLayoutRecognition,
+        purpose: DsOcrPurpose::RichLayoutRecognition,
+    }
+}
+
+/// 把用例里的服务地址、端点与密钥安到模型描述上
+fn model(server: &Server, endpoint: Option<&str>, api_key: &str) -> Model {
+    Model {
+        endpoint: endpoint.map(str::to_string),
+        ..Model::new("ocr", AdapterType::DeepSeekOcr, server.base_url(), api_key)
     }
 }
 
@@ -36,7 +45,7 @@ async fn the_form_carries_the_purpose_and_the_file() {
     let request = request();
 
     let message = adapter
-        .once(&server.base_url(), None, "sk-test", &request)
+        .send(&model(&server, None, "sk-test"), &request)
         .await
         .expect("identify the file");
 
@@ -74,16 +83,16 @@ async fn the_form_carries_the_purpose_and_the_file() {
         "the raw bytes of the file ride along"
     );
     assert_eq!(message.role, wind_ai::Role::User);
-    let document = message
+    let pages: Vec<serde_json::Value> = message
         .content
         .iter()
-        .find_map(|content| match content {
-            Content::DsOcr { document } => Some(document),
-            _ => None,
+        .map(|content| match content {
+            Content::Text { content } => serde_json::from_str(content).expect("a page"),
+            other => panic!("expected a text block, got {other:?}"),
         })
-        .expect("an ocr block");
-    assert_eq!(document.pages.len(), 2);
-    assert_eq!(document.pages[1].text, "second");
+        .collect();
+    assert_eq!(pages.len(), 2, "one text block per page");
+    assert_eq!(pages[1]["text"], "second");
 }
 
 #[tokio::test]
@@ -93,7 +102,7 @@ async fn a_custom_endpoint_overrides_the_adapters_path() {
     let request = request();
 
     let _ = adapter
-        .once(&server.base_url(), Some("/v1/ocr"), "", &request)
+        .send(&model(&server, Some("/v1/ocr"), ""), &request)
         .await
         .expect("identify the file");
     assert_eq!(server.seen()[0].path, "/v1/ocr");
@@ -106,7 +115,7 @@ async fn an_error_object_in_a_200_is_refused_rather_than_read_as_a_result() {
     let request = request();
 
     let error = adapter
-        .once(&server.base_url(), None, "", &request)
+        .send(&model(&server, None, ""), &request)
         .await
         .expect_err("refuse the error body");
     assert!(
@@ -123,7 +132,7 @@ async fn a_rejected_upload_surfaces_the_status_and_the_body() {
     let request = request();
 
     let error = adapter
-        .once(&server.base_url(), None, "", &request)
+        .send(&model(&server, None, ""), &request)
         .await
         .expect_err("surface the status");
     match error {
