@@ -1,4 +1,5 @@
 pub mod chat;
+pub mod ocr;
 
 mod adapter;
 mod error;
@@ -14,4 +15,5 @@ pub use adapter::*;
 pub use error::*;
 pub use message::*;
 pub use model::*;
+pub use ocr::*;
 pub use tool::*;

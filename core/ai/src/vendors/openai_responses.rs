@@ -8,7 +8,7 @@ use crate::adapter::ChatAdapter;
 use crate::error::AdapterError;
 use crate::eventsource::Event;
 use crate::message::{Content, Delta, Message, Meta, Role, Usage};
-use crate::model::ChatModel;
+use crate::model::Model;
 use crate::tool;
 use serde_json::Value;
 
@@ -44,7 +44,23 @@ fn message_item(role: Role, content: Vec<InputContent>) -> InputItem {
     })
 }
 
-/// 推理块整条回传，没有签名就无法回传
+fn output_text(text: &str) -> InputContent {
+    InputContent::ResponseOutputText(ResponseOutputText {
+        annotations: Some(Vec::new()),
+        logprobs: None,
+        text: text.to_owned(),
+        r#type: Some(String::from("output_text")),
+    })
+}
+
+fn input_text(text: &str) -> InputContent {
+    InputContent::ResponseInputText(ResponseInputText {
+        text: text.to_owned(),
+        r#type: String::from("input_text"),
+        prompt_cache_breakpoint: None,
+    })
+}
+
 fn reasoning_item(signature: &Option<String>) -> Option<InputItem> {
     signature
         .as_ref()
@@ -52,20 +68,12 @@ fn reasoning_item(signature: &Option<String>) -> Option<InputItem> {
         .map(InputItem::Reasoning)
 }
 
-/// assistant 的历史按块序摊平成输入项
 fn assistant_items(ctx: &Message) -> Vec<InputItem> {
     let mut items = Vec::new();
     let mut texts = Vec::new();
     for content in &ctx.content {
         match content {
-            Content::Text { content } => {
-                texts.push(InputContent::ResponseOutputText(ResponseOutputText {
-                    annotations: Some(Vec::new()),
-                    logprobs: None,
-                    text: content.clone(),
-                    r#type: Some(String::from("output_text")),
-                }))
-            }
+            Content::Text { content } => texts.push(output_text(content)),
             Content::Reasoning { signature, .. } => {
                 if let Some(item) = reasoning_item(signature) {
                     if !texts.is_empty() {
@@ -134,11 +142,7 @@ fn input_content(ctx: &Message) -> Vec<InputContent> {
     ctx.content
         .iter()
         .filter_map(|content| match content {
-            Content::Text { content } => Some(InputContent::ResponseInputText(ResponseInputText {
-                text: content.clone(),
-                r#type: String::from("input_text"),
-                prompt_cache_breakpoint: None,
-            })),
+            Content::Text { content } => Some(input_text(content)),
             Content::Image { content } => {
                 Some(InputContent::ResponseInputImage(ResponseInputImage {
                     detail: None,
@@ -168,13 +172,7 @@ fn input_content(ctx: &Message) -> Vec<InputContent> {
                     prompt_cache_breakpoint: None,
                 }))
             }
-            _ => {
-                log::warn!(
-                    "message filtered, only texts messages are allowed. role: {}",
-                    ctx.role
-                );
-                None
-            }
+            _ => None,
         })
         .collect()
 }
@@ -188,7 +186,7 @@ impl ChatAdapter for OpenAIResponse {
 
     fn build_request(
         &self,
-        model: &ChatModel,
+        model: &Model,
         contexts: &[Message],
         tools: Option<&[tool::Tools]>,
     ) -> Result<Value, AdapterError> {
@@ -424,12 +422,12 @@ mod tests {
     use crate::eventsource::Event;
     use crate::message::Delta;
     use crate::message::{Content, Message, Role};
-    use crate::model::ChatModel;
+    use crate::model::Model;
     use crate::tool::Tools;
 
     /// 构造一个走 responses 接口的模型描述
-    fn model() -> ChatModel {
-        ChatModel {
+    fn model() -> Model {
+        Model {
             name: "gpt-5.4".to_string(),
             adapter: AdapterType::OpenAIResponse,
             endpoint: None,
@@ -438,8 +436,8 @@ mod tests {
     }
 
     /// 构造一个走 responses 接口、带请求配置的模型描述
-    fn model_with_config() -> ChatModel {
-        ChatModel {
+    fn model_with_config() -> Model {
+        Model {
             config: serde_json::json!({
                 "stream": true,
                 "reasoning": { "effort": "high" },
@@ -453,11 +451,7 @@ mod tests {
         }
     }
 
-    fn body_of(
-        model: &ChatModel,
-        contexts: &[Message],
-        tools: Option<&[Tools]>,
-    ) -> serde_json::Value {
+    fn body_of(model: &Model, contexts: &[Message], tools: Option<&[Tools]>) -> serde_json::Value {
         OpenAIResponse
             .build_request(model, contexts, tools)
             .expect("construct")

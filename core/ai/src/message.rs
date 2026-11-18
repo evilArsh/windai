@@ -1,3 +1,4 @@
+use crate::ocr::OcrDocument;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -36,9 +37,10 @@ pub enum Role {
     Assistant,
     Tool,
     Developer,
+
+    DsOcr,
 }
 
-/// 内容载荷，变体即块类型
 #[derive(
     Debug, Clone, PartialEq, Serialize, Deserialize, strum::AsRefStr, schemars::JsonSchema,
 )]
@@ -71,6 +73,9 @@ pub enum Content {
     ToolResult {
         call_id: String,
         content: Value,
+    },
+    DsOcr {
+        document: OcrDocument,
     },
 }
 
@@ -111,6 +116,11 @@ impl Content {
             call_id: call_id.into(),
             content,
         }
+    }
+
+    #[inline]
+    pub fn new_ds_ocr(document: OcrDocument) -> Self {
+        Self::DsOcr { document }
     }
 }
 

@@ -2,20 +2,19 @@
 
 use super::adapter::ChatAdapter;
 use super::client;
-use super::error::AdapterError;
+use super::error::ProviderError;
 use super::eventsource::{Event, EventStreamError, Eventsource};
-use super::model::ChatModel;
+use super::model::Model;
 use crate::message::Delta;
 use crate::message::Message;
 use futures::Stream;
 use pin_project_lite::pin_project;
+use reqwest::Response;
 use reqwest::header;
-use reqwest::{Method, Response};
 use serde_json::Value;
 use std::fmt::Display;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use url::{ParseError, Url};
 
 #[derive(Debug, Clone)]
 pub enum Chunk {
@@ -24,22 +23,10 @@ pub enum Chunk {
     Done,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum ProviderError {
-    #[error("the provider answered {code}: {body}")]
-    Status { code: u16, body: String },
-    #[error("transfer failed: {0}")]
-    Transport(String),
-    #[error("the request url is invalid: {0}")]
-    Url(#[from] ParseError),
-    #[error(transparent)]
-    Adapter(#[from] AdapterError),
-}
-
 /// 请求体已给定的一次性请求
 pub async fn once(
     adapter: &dyn ChatAdapter,
-    model: &ChatModel,
+    model: &Model,
     base_url: &str,
     api_key: &str,
     body: Value,
@@ -75,34 +62,19 @@ fn url_of(
     endpoint: Option<&str>,
     base_url: &str,
 ) -> Result<String, ProviderError> {
-    let base = base_url.trim_end_matches('/');
     let path = endpoint.unwrap_or_else(|| adapter.path());
-    let path = if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("/{path}")
-    };
-    Ok(Url::parse(&format!("{base}{path}"))?.to_string())
+    Ok(client::endpoint_url(base_url, path)?)
 }
 
 async fn send(url: &str, api_key: &str, body: Value) -> Result<Response, ProviderError> {
-    let client = client::get().map_err(ProviderError::Transport)?;
-    let mut builder = client
-        .request(Method::POST, url)
+    let response = client::post(url, api_key)?
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-        .header(header::ACCEPT, "text/event-stream");
-    builder = builder.header(header::AUTHORIZATION, format!("Bearer {api_key}"));
-    let response = builder
+        .header(header::ACCEPT, "text/event-stream")
         .json(&body)
         .send()
         .await
         .map_err(|error| ProviderError::Transport(error.to_string()))?;
-    if !response.status().is_success() {
-        let code = response.status().as_u16();
-        let body = response.text().await.unwrap_or_default();
-        return Err(ProviderError::Status { code, body });
-    }
-    Ok(response)
+    client::ensure_success(response).await
 }
 
 pin_project! {

@@ -11,7 +11,7 @@ use crate::adapter::ChatAdapter;
 use crate::error::AdapterError;
 use crate::eventsource::Event;
 use crate::message::{Content, Delta, Message, Meta, Role, Usage};
-use crate::model::ChatModel;
+use crate::model::Model;
 use crate::tool::Tools;
 use serde_json::Value;
 
@@ -36,7 +36,7 @@ impl ChatAdapter for OpenAICompletion {
 
     fn build_request(
         &self,
-        model: &ChatModel,
+        model: &Model,
         contexts: &[Message],
         tools: Option<&[Tools]>,
     ) -> Result<Value, AdapterError> {
@@ -101,6 +101,7 @@ impl ChatAdapter for OpenAICompletion {
                             ctx.role
                         );
                     }
+                    _ => {}
                 }
             }
             input_messages.push(ChatCompletionMessageParam {
@@ -409,12 +410,12 @@ mod tests {
     use crate::eventsource::Event;
     use crate::message::Delta;
     use crate::message::{Content, Message, Role, Usage};
-    use crate::model::ChatModel;
+    use crate::model::Model;
     use crate::tool::{FunctionTool, Tools};
 
     /// 构造一个走 chat completions 的模型描述
-    fn model() -> ChatModel {
-        ChatModel {
+    fn model() -> Model {
+        Model {
             name: "deepseek-chat".to_string(),
             adapter: AdapterType::OpenAICompletion,
             endpoint: None,
@@ -423,8 +424,8 @@ mod tests {
     }
 
     /// 构造一个带请求配置的模型描述
-    fn model_with_config() -> ChatModel {
-        ChatModel {
+    fn model_with_config() -> Model {
+        Model {
             config: serde_json::json!({
                 "stream": true,
                 "reasoning": "high",
@@ -438,11 +439,7 @@ mod tests {
         }
     }
 
-    fn body_of(
-        model: &ChatModel,
-        contexts: &[Message],
-        tools: Option<&[Tools]>,
-    ) -> serde_json::Value {
+    fn body_of(model: &Model, contexts: &[Message], tools: Option<&[Tools]>) -> serde_json::Value {
         OpenAICompletion
             .build_request(model, contexts, tools)
             .expect("construct")
