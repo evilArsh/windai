@@ -2,12 +2,11 @@ use super::schema::deepseek_ocr::{
     DsFinishReason, DsOcrDocument, DsOcrErrorBody, DsOcrPage, DsOcrPurpose, DsOcrResult,
     DsOcrResultPage,
 };
-use crate::adapter::OcrAdapter;
-use crate::error::{AdapterError, ProviderError};
+use crate::adapter::{Body, OcrAdapter, ResponseFn};
+use crate::error::AdapterError;
 use crate::file::FileBytes;
 use crate::message::{Content, Message, Meta, Role, Usage};
-use crate::{Model, client};
-use reqwest::header;
+use crate::model::Model;
 use reqwest::multipart::{Form, Part};
 use serde_json::Value;
 
@@ -16,42 +15,28 @@ const DIRECT_TEXT: [&str; 4] = ["doc", "docx", "ppt", "pptx"];
 
 pub struct DeepSeekOcr;
 
-#[async_trait::async_trait]
 impl OcrAdapter for DeepSeekOcr {
-    fn endpoint(&self) -> &'static str {
+    fn default_endpoint(&self) -> &'static str {
         "/v1/tools/ocr"
     }
 
-    async fn send(&self, model: &Model, content: &Content) -> Result<Message, ProviderError> {
-        let path = model.endpoint.as_deref().unwrap_or_else(|| self.endpoint());
-        let url = client::endpoint_url(&model.base_url, path)?;
+    fn body(&self, _model: &Model, content: &Content) -> Result<Body, AdapterError> {
         let file = local_of(content)?;
-        let response = client::post(&url, &model.api_key)?
-            .header(header::ACCEPT, "application/json")
-            .multipart(self.build_request(file))
-            .send()
-            .await
-            .map_err(|error| ProviderError::Transport(error.to_string()))?;
-        let response = client::ensure_success(response).await?;
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| ProviderError::Transport(error.to_string()))?;
-        Ok(self.parse_response(&bytes)?)
+        let purpose = purpose_of(&file.name);
+        Ok(Body::Multipart(
+            Form::new()
+                .part("file", Part::bytes(file.bytes).file_name(file.name))
+                .text("purpose", purpose.to_string()),
+        ))
+    }
+
+    fn response(&self) -> ResponseFn {
+        response_of
     }
 }
 
-impl DeepSeekOcr {
-    fn build_request(&self, file: FileBytes) -> Form {
-        let purpose = purpose_of(&file.name);
-        Form::new()
-            .part("file", Part::bytes(file.bytes).file_name(file.name))
-            .text("purpose", purpose.to_string())
-    }
-
-    fn parse_response(&self, data: &[u8]) -> Result<Message, AdapterError> {
-        message_of(document_of(data)?)
-    }
+fn response_of(data: &[u8]) -> Result<Message, AdapterError> {
+    message_of(document_of(data)?)
 }
 
 fn document_of(data: &[u8]) -> Result<DsOcrDocument, AdapterError> {
@@ -132,7 +117,7 @@ fn purpose_of(name: &str) -> DsOcrPurpose {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeepSeekOcr, local_of, purpose_of};
+    use super::{DeepSeekOcr, local_of, purpose_of, response_of};
     use crate::adapter::OcrAdapter;
     use crate::error::AdapterError;
     use crate::message::{Content, Role};
@@ -142,12 +127,11 @@ mod tests {
 
     #[test]
     fn the_path_is_the_endpoint_the_document_publishes() {
-        assert_eq!(DeepSeekOcr.endpoint(), "/v1/tools/ocr");
+        assert_eq!(DeepSeekOcr.default_endpoint(), "/v1/tools/ocr");
     }
 
     fn parsed(data: &[u8]) -> Vec<DsOcrPage> {
-        DeepSeekOcr
-            .parse_response(data)
+        response_of(data)
             .expect("parse")
             .content
             .into_iter()
@@ -160,9 +144,7 @@ mod tests {
 
     #[test]
     fn every_page_rides_along_as_its_own_text_block() {
-        let message = DeepSeekOcr
-            .parse_response(RESULT.as_bytes())
-            .expect("parse");
+        let message = response_of(RESULT.as_bytes()).expect("parse");
         assert_eq!(message.role, Role::User);
         assert_eq!(message.content.len(), 2);
         assert_eq!(message.meta.created_at, Some(1_735_689_600));
@@ -188,11 +170,10 @@ mod tests {
 
     #[test]
     fn an_error_body_is_refused_with_its_message() {
-        let error = DeepSeekOcr
-            .parse_response(
-                br#"{"error":{"message":"OCR did not finish in time","type":"timeout","param":null,"code":"ocr_timeout"}}"#,
-            )
-            .expect_err("refuse the error body");
+        let error = response_of(
+            br#"{"error":{"message":"OCR did not finish in time","type":"timeout","param":null,"code":"ocr_timeout"}}"#,
+        )
+        .expect_err("refuse the error body");
         assert!(matches!(error, AdapterError::Refused { code: Some(_), .. }));
         assert!(error.to_string().contains("OCR did not finish in time"));
     }

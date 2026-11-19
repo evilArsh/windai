@@ -7,15 +7,14 @@ use super::schema::openai_completion::{
     Content as WireContent, ContentObject, FileContentPart, TokenUsage, ToolCallRequest,
     ToolCallRequestParams,
 };
-use super::{once, stream, with_config};
-use crate::adapter::{ChatAdapter, Chunk};
-use crate::error::{AdapterError, ProviderError};
+use super::with_config;
+use crate::adapter::{ChatAdapter, FrameFn, ResponseFn};
+use crate::error::AdapterError;
 use crate::eventsource::Event;
 use crate::file::FileContent;
 use crate::message::{Content, Delta, Message, Meta, Role, Usage};
 use crate::model::Model;
 use crate::tool::Tools;
-use futures::Stream;
 use serde_json::Value;
 
 pub struct OpenAICompletion;
@@ -32,9 +31,8 @@ fn usage_from(usage: TokenUsage) -> Usage {
     }
 }
 
-#[async_trait::async_trait]
 impl ChatAdapter for OpenAICompletion {
-    fn endpoint(&self) -> &'static str {
+    fn default_endpoint(&self) -> &'static str {
         "/chat/completions"
     }
 
@@ -185,17 +183,12 @@ impl ChatAdapter for OpenAICompletion {
         with_config(&req, model.config.as_ref())
     }
 
-    async fn send(&self, model: &Model, body: Value) -> Result<Message, AdapterError> {
-        let data = once(self.endpoint(), model, &body).await?;
-        response_of(&data)
+    fn response(&self) -> ResponseFn {
+        response_of
     }
 
-    async fn send_stream(
-        &self,
-        model: &Model,
-        body: Value,
-    ) -> Result<impl Stream<Item = Result<Chunk, ProviderError>>, ProviderError> {
-        stream(self.endpoint(), model, &body, chunk_of).await
+    fn frame(&self) -> FrameFn {
+        chunk_of
     }
 }
 

@@ -4,15 +4,14 @@ use super::schema::openai_responses::{
     ResponseInputText, ResponseOutput, ResponseOutputText, ResponseRequest, ResponseStream,
     TokenUsage, Tools,
 };
-use super::{once, stream, with_config};
-use crate::adapter::{ChatAdapter, Chunk};
-use crate::error::{AdapterError, ProviderError};
+use super::with_config;
+use crate::adapter::{ChatAdapter, FrameFn, ResponseFn};
+use crate::error::AdapterError;
 use crate::eventsource::Event;
 use crate::file::FileContent;
 use crate::message::{Content, Delta, Message, Meta, Role, Usage};
 use crate::model::Model;
 use crate::tool;
-use futures::Stream;
 use serde_json::Value;
 
 fn transfer_response_tools(tools: Option<&[tool::Tools]>) -> Option<Vec<Tools>> {
@@ -195,9 +194,8 @@ fn input_file(data: &str, filename: Option<&str>) -> InputContent {
 
 pub struct OpenAIResponse;
 
-#[async_trait::async_trait]
 impl ChatAdapter for OpenAIResponse {
-    fn endpoint(&self) -> &'static str {
+    fn default_endpoint(&self) -> &'static str {
         "/responses"
     }
 
@@ -255,17 +253,12 @@ impl ChatAdapter for OpenAIResponse {
         with_config(&req, model.config.as_ref())
     }
 
-    async fn send(&self, model: &Model, body: Value) -> Result<Message, AdapterError> {
-        let data = once(self.endpoint(), model, &body).await?;
-        response_of(&data)
+    fn response(&self) -> ResponseFn {
+        response_of
     }
 
-    async fn send_stream(
-        &self,
-        model: &Model,
-        body: Value,
-    ) -> Result<impl Stream<Item = Result<Chunk, ProviderError>>, ProviderError> {
-        stream(self.endpoint(), model, &body, chunk_of).await
+    fn frame(&self) -> FrameFn {
+        chunk_of
     }
 }
 

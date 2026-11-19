@@ -20,7 +20,6 @@ strum = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
-async-trait = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use wind_ai::{AdapterType, Content, Model, Ocr, OcrAdapter, ProviderError, adapter_of};
+use wind_ai::{AdapterType, Content, Model, Ocr, ProviderError, adapter_of};
 
 const RESULT: &str = "\n\n\n{\"id\":\"ocr-1\",\"object\":\"ocr.result\",\"created\":1735689600,\"purpose\":\"rich_layout_recognition\",\"page_count\":2,\"pages\":[{\"index\":0,\"text\":\"first\",\"finish_reason\":\"stop\"},{\"index\":1,\"text\":\"second\",\"finish_reason\":\"stop\"}],\"usage\":{\"input_tokens\":120,\"output_tokens\":30,\"total_tokens\":150}}";
 
@@ -40,7 +40,7 @@ async fn the_form_carries_the_purpose_and_the_file() {
     let request = scan(dir.path());
 
     let message = adapter
-        .send(&model(&server, None, "sk-test"), &request)
+        .once(&model(&server, None, "sk-test"), &request)
         .await
         .expect("identify the file");
 
@@ -98,7 +98,7 @@ async fn a_word_document_is_read_without_laying_it_out_page_by_page() {
     let server = Server::start(200, RESULT).await;
 
     let _ = adapter()
-        .send(
+        .once(
             &model(&server, None, ""),
             &Content::new_file_source(path.to_str().unwrap()),
         )
@@ -121,7 +121,7 @@ async fn a_custom_endpoint_overrides_the_adapters_path() {
     let request = scan(dir.path());
 
     let _ = adapter
-        .send(&model(&server, Some("/v1/ocr"), ""), &request)
+        .once(&model(&server, Some("/v1/ocr"), ""), &request)
         .await
         .expect("identify the file");
     assert_eq!(server.seen()[0].path, "/v1/ocr");
@@ -135,7 +135,7 @@ async fn an_error_object_in_a_200_is_refused_rather_than_read_as_a_result() {
     let request = scan(dir.path());
 
     let error = adapter
-        .send(&model(&server, None, ""), &request)
+        .once(&model(&server, None, ""), &request)
         .await
         .expect_err("refuse the error body");
     assert!(
@@ -153,7 +153,7 @@ async fn a_rejected_upload_surfaces_the_status_and_the_body() {
     let request = scan(dir.path());
 
     let error = adapter
-        .send(&model(&server, None, ""), &request)
+        .once(&model(&server, None, ""), &request)
         .await
         .expect_err("surface the status");
     match error {
