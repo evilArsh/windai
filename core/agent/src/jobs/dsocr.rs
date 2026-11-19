@@ -26,11 +26,7 @@ impl Task for DsOcrTask {
         let node = ctx.node;
         let job = ctx.job;
         let event = match self.adapter.once(&self.model, &self.input).await {
-            Ok(result) => Event::Completed {
-                node,
-                job,
-                result: result.into(),
-            },
+            Ok(result) => Event::Completed { node, job, result },
             Err(error) => {
                 log::error!("[DsOcrTask] ocr run failed on node {node} job {job}: {error}");
                 Event::Failed {

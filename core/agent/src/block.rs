@@ -58,12 +58,12 @@ impl From<wind_ai::Message> for Message {
         }
     }
 }
-impl Into<wind_ai::Message> for Message {
-    fn into(self) -> wind_ai::Message {
+impl From<Message> for wind_ai::Message {
+    fn from(val: Message) -> Self {
         wind_ai::Message {
-            role: self.role,
-            content: self.content.into_iter().map(|c| c.content).collect(),
-            meta: self.meta,
+            role: val.role,
+            content: val.content.into_iter().map(|c| c.content).collect(),
+            meta: val.meta,
         }
     }
 }

@@ -3,13 +3,15 @@ use crate::jobs::{Jobs, TaskContext};
 use crate::router::{Route, Router};
 use crate::tree::event::{Effect, Event, TreeEvent};
 use crate::tree::{Node, NodeId, Tree};
-use std::mem;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use wind_ai::Content;
 
 /// 事件循环最多积压的事件数
 const EVENT_CAPACITY: usize = 1024;
+
+/// 对外事件最多积压的事件数
+const NOTIFY_CAPACITY: usize = 256;
 
 #[derive(Clone)]
 pub struct AgentHandle {
@@ -141,7 +143,7 @@ impl Agent {
     }
 
     async fn apply(&mut self, event: Event) {
-        let mut stack = vec![self.tree.reduce(event).into_iter()];
+        let mut stack = vec![self.tree.reduce(event, self.router.catalog()).into_iter()];
         while let Some(effects) = stack.last_mut() {
             let Some(effect) = effects.next() else {
                 stack.pop();
@@ -149,7 +151,7 @@ impl Agent {
             };
             let events = self.execute(effect).await;
             for event in events.into_iter().rev() {
-                stack.push(self.tree.reduce(event).into_iter());
+                stack.push(self.tree.reduce(event, self.router.catalog()).into_iter());
             }
         }
     }
@@ -169,7 +171,7 @@ impl Agent {
     }
 
     async fn launch(&mut self, node_id: NodeId) -> Vec<Event> {
-        let Some(node) = self.tree.node_mut(node_id) else {
+        let Some(node) = self.tree.node(node_id) else {
             log::error!("Launch failed, node {node_id} not found");
             return vec![];
         };
@@ -180,33 +182,36 @@ impl Agent {
                 error: format!("Launch failed, job_id of {node_id} not found"),
             }];
         };
-
+        let route = node.route.clone();
         let ctx = TaskContext {
-            node: node.id,
+            node: node_id,
             job: job_id,
             cancel: self.cancel.child_token(),
         };
+        let input = self.tree.take_pending(node_id);
 
-        match self.router.build(
-            node.route.as_deref(),
-            &mut node.contexts,
-            mem::take(&mut node.pending),
-        ) {
+        let Some(node) = self.tree.node_mut(node_id) else {
+            return vec![];
+        };
+        match self
+            .router
+            .build(route.as_deref(), &mut node.contexts, input)
+        {
             Ok(task) => {
                 self.jobs.launch(ctx, task);
-                return vec![];
+                vec![]
             }
             Err(error) => {
-                return vec![Event::Failed {
+                vec![Event::Failed {
                     node: node_id,
                     job: Some(job_id),
                     error: error.to_string(),
-                }];
+                }]
             }
-        };
+        }
     }
 
-    /// todo: 接入eventbus后再做
+    /// todo:  
     fn notify(&self, event: TreeEvent) {
         // match event {
         //     TreeEvent::NodeCreated { node, parent } => self.dispatcher.notify(

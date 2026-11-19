@@ -10,13 +10,33 @@ use std::pin::Pin;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval};
-use wind_ai::{Chat, Chunk, Content, Message, Model, ProviderError, Role};
+use wind_ai::{Chat, Chunk, Content, Message, Model, ProviderError, Role, Tools};
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
 enum LlmEvent {
     Block(Vec<BlockDelta>),
     Finish(Message),
+}
+
+/// 工具结果进 tool 消息, 其余进 user 消息
+fn messages_of(input: Vec<Content>) -> Vec<Message> {
+    let mut results = Vec::new();
+    let mut rest = Vec::new();
+    for content in input {
+        match content {
+            Content::ToolCallRes { .. } => results.push(content),
+            content => rest.push(content),
+        }
+    }
+    let mut messages = Vec::new();
+    if !results.is_empty() {
+        messages.push(Message::new(Role::Tool, results));
+    }
+    if !rest.is_empty() {
+        messages.push(Message::new(Role::User, rest));
+    }
+    messages
 }
 
 pub struct LlmTask {
@@ -30,10 +50,14 @@ impl LlmTask {
         contexts: &mut Vec<Message>,
         input: Vec<Content>,
         model: Model,
+        tools: Vec<Tools>,
     ) -> Result<Self> {
-        contexts.push(Message::new(Role::User, input));
-        // todo: tools 由新的机制注入
-        let body = adapter.body(&model, contexts, None)?;
+        contexts.extend(messages_of(input));
+        let body = adapter.body(
+            &model,
+            contexts,
+            (!tools.is_empty()).then_some(tools.as_slice()),
+        )?;
 
         Ok(Self {
             adapter,
@@ -76,7 +100,7 @@ impl LlmTask {
                             if !pending.is_empty() {
                                 yield LlmEvent::Block(mem::take(&mut pending));
                             }
-                            yield LlmEvent::Finish(message.into());
+                            yield LlmEvent::Finish(message);
                             return
                         },
                         Some(Ok(Chunk::Done)) | None => break,
@@ -119,7 +143,7 @@ impl Task for LlmTask {
                     break;
                 }
                 Ok(LlmEvent::Block(delta)) => {
-                    event_tx.send(Event::Partial { node, job, delta }).await;
+                    let _ = event_tx.send(Event::Partial { node, job, delta }).await;
                 }
                 Err(err) => {
                     log::error!("[jobs] llm run failed on node {node} job {job}: {err}");
@@ -130,7 +154,7 @@ impl Task for LlmTask {
         }
 
         if let Some(error) = error {
-            event_tx
+            let _ = event_tx
                 .send(Event::Failed {
                     node,
                     job: Some(job),
@@ -140,7 +164,7 @@ impl Task for LlmTask {
             return;
         };
         if let Some(result) = result {
-            event_tx.send(Event::Completed { node, job, result }).await;
+            let _ = event_tx.send(Event::Completed { node, job, result }).await;
         };
     }
 }

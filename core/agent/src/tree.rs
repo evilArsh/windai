@@ -4,10 +4,9 @@ pub mod phase;
 pub mod reduce;
 // pub mod view;
 pub use phase::Phase;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::mem;
-use wind_ai::{AdapterType, Content, Message};
+use wind_ai::{Content, Message};
 
 pub type NodeId = i64;
 pub type JobId = i64;
@@ -37,7 +36,7 @@ pub struct Node {
     /// 待消费列表
     pub pending: Vec<Content>,
     /// 请求结果
-    pub result: Vec<Message>,
+    pub result: Option<Message>,
     pub error: Option<String>,
 }
 
@@ -46,6 +45,12 @@ pub struct Tree {
     root: Option<NodeId>,
     node_seq: NodeId,
     job_seq: JobId,
+}
+
+impl Default for Tree {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Tree {
@@ -115,7 +120,7 @@ impl Tree {
         !barrier.is_empty()
             && barrier
                 .iter()
-                .all(|child| self.phase(*child).is_some_and(Phase::is_terminal))
+                .all(|child| self.phase(*child).is_none_or(Phase::is_terminal))
     }
 
     pub fn subtree_post_order(&self, root: NodeId) -> Vec<NodeId> {
@@ -193,7 +198,7 @@ impl Tree {
         detached: bool,
         contexts: Option<Vec<Message>>,
         pending: Option<Vec<Content>>,
-        result: Option<Vec<Message>>,
+        result: Option<Message>,
     ) {
         self.nodes.insert(
             id,
@@ -238,6 +243,12 @@ impl Tree {
         self.node_seq
     }
 
+    pub(crate) fn push_context(&mut self, id: NodeId, message: Message) {
+        if let Some(node) = self.node_mut(id) {
+            node.contexts.push(message);
+        }
+    }
+
     pub(crate) fn push_pending(&mut self, id: NodeId, input: Vec<Content>) {
         if let Some(node) = self.node_mut(id) {
             node.pending.extend(input);
@@ -246,7 +257,7 @@ impl Tree {
 
     pub(crate) fn take_pending(&mut self, id: NodeId) -> Vec<Content> {
         self.node_mut(id)
-            .map_or_else(Vec::new, |node| mem::take(&mut node.pending).into())
+            .map_or_else(Vec::new, |node| mem::take(&mut node.pending))
     }
 
     pub(crate) fn clear_pending(&mut self, id: NodeId) {
@@ -259,12 +270,6 @@ impl Tree {
         if let Some(node) = self.node_mut(id) {
             node.result = Some(output);
         }
-    }
-
-    pub(crate) fn take_result(&mut self, id: NodeId) -> Option<Message> {
-        self.node_mut(id)
-            .and_then(|node| Some(node.result.take()))
-            .unwrap_or_default()
     }
 
     pub(crate) fn clear_result(&mut self, id: NodeId) {
