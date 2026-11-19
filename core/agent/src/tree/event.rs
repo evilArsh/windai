@@ -22,7 +22,8 @@ pub enum TreeEvent {
 pub enum Event {
     /// todo: 派生子任务,先创建子节点
     Spawn {
-        router_name: String,
+        /// 子任务路由, 未指定时默认走 LLM 路由
+        router_name: Option<String>,
         parent: Option<NodeId>,
         input: Vec<Content>,
         detached: bool,

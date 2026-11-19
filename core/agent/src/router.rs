@@ -2,9 +2,8 @@ use crate::error::{CoreError, Result};
 use crate::jobs::Task;
 use crate::jobs::dsocr::DsOcrTask;
 use crate::jobs::llm::LlmTask;
-use crate::tree::Node;
 use std::collections::HashMap;
-use wind_ai::{Adapter, AdapterError, AdapterType, Content, Message, Model, adapter_of};
+use wind_ai::{Adapter, Content, Message, Model, adapter_of};
 
 pub struct Route {
     pub name: String,
@@ -46,7 +45,7 @@ impl Router {
     /// 3. mod (prompts,tools,skills,mcp,) hook
     pub fn build(
         &self,
-        name: &str,
+        name: Option<&str>,
         contexts: &mut Vec<Message>,
         input: Vec<Content>,
     ) -> Result<Box<dyn Task>> {

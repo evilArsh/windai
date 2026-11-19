@@ -2,8 +2,7 @@ use crate::error::{CoreError, Result};
 use crate::jobs::{Jobs, TaskContext};
 use crate::router::{Route, Router};
 use crate::tree::event::{Effect, Event, TreeEvent};
-use crate::tree::{JobId, Node, NodeId, Tree};
-use futures::future::err;
+use crate::tree::{Node, NodeId, Tree};
 use std::mem;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -19,16 +18,16 @@ pub struct AgentHandle {
 }
 
 impl AgentHandle {
+    /// spawn LLM
     pub async fn spawn(
         &self,
         parent: Option<NodeId>,
         input: Vec<Content>,
-        router_name: String,
         detached: bool,
     ) -> Result<()> {
         self.event_tx
             .send(Event::Spawn {
-                router_name,
+                router_name: None,
                 parent,
                 input,
                 detached,
@@ -42,11 +41,6 @@ impl AgentHandle {
             .send(Event::Enqueue { node, input })
             .await
             .map_err(|_| CoreError::Closed)
-    }
-
-    pub fn routes(&self) -> impl Iterator<Item = &Route> {
-        // Router::routes
-        todo!()
     }
 
     pub async fn cancel(&self, node: NodeId) -> Result<()> {
@@ -147,42 +141,44 @@ impl Agent {
     }
 
     async fn apply(&mut self, event: Event) {
-        for effect in self.tree.reduce(event) {
-            self.execute(effect).await;
+        let mut stack = vec![self.tree.reduce(event).into_iter()];
+        while let Some(effects) = stack.last_mut() {
+            let Some(effect) = effects.next() else {
+                stack.pop();
+                continue;
+            };
+            let events = self.execute(effect).await;
+            for event in events.into_iter().rev() {
+                stack.push(self.tree.reduce(event).into_iter());
+            }
         }
     }
 
-    async fn execute(&mut self, effect: Effect) {
+    async fn execute(&mut self, effect: Effect) -> Vec<Event> {
         match effect {
-            Effect::Publish(event) => self.notify(event),
-            Effect::Launch { node } => {
-                self.launch(node);
+            Effect::Publish(event) => {
+                self.notify(event);
+                Vec::new()
             }
+            Effect::Launch { node } => self.launch(node).await,
             Effect::Stop { node, job } => {
-                // todo
-                self.jobs.stop(node, job)
+                self.jobs.stop(node, job);
+                Vec::new()
             }
         }
     }
 
-    async fn launch(&mut self, node_id: NodeId) -> Option<Event> {
+    async fn launch(&mut self, node_id: NodeId) -> Vec<Event> {
         let Some(node) = self.tree.node_mut(node_id) else {
             log::error!("Launch failed, node {node_id} not found");
-            return None;
+            return vec![];
         };
         let Some(job_id) = node.job else {
-            return Some(Event::Failed {
+            return vec![Event::Failed {
                 node: node_id,
                 job: None,
                 error: format!("Launch failed, job_id of {node_id} not found"),
-            });
-        };
-        let Some(router_name) = node.router_name.as_deref() else {
-            return Some(Event::Failed {
-                node: node_id,
-                job: Some(job_id),
-                error: format!("Launch failed, no router for {node_id} found"),
-            });
+            }];
         };
 
         let ctx = TaskContext {
@@ -191,20 +187,21 @@ impl Agent {
             cancel: self.cancel.child_token(),
         };
 
-        match self
-            .router
-            .build(router_name, &mut node.contexts, mem::take(&mut node.pending))
-        {
+        match self.router.build(
+            node.router_name.as_deref(),
+            &mut node.contexts,
+            mem::take(&mut node.pending),
+        ) {
             Ok(task) => {
                 self.jobs.launch(ctx, task);
-                return None;
+                return vec![];
             }
             Err(error) => {
-                return Some(Event::Failed {
+                return vec![Event::Failed {
                     node: node_id,
                     job: Some(job_id),
                     error: error.to_string(),
-                });
+                }];
             }
         };
     }
@@ -240,21 +237,3 @@ impl Agent {
         // }
     }
 }
-
-// pub enum AnyTask {
-//     Llm(llm::LlmTask),
-//     Ocr(dsocr::DsOcrTask),
-//     Tool(toolcall::ToolTask),
-//     Mcp(mcpcall::McpCallTask),
-// }
-
-// impl AnyTask {
-//     async fn run(self, ctx: TaskContext) {
-//         match self {
-//             Self::Llm(task) => task.run(ctx).await,
-//             Self::Ocr(task) => task.run(ctx).await,
-//             Self::Tool(task) => task.run(ctx).await,
-//             Self::Mcp(task) => task.run(ctx).await,
-//         }
-//     }
-// }
