@@ -7,12 +7,10 @@ use futures::{Stream, StreamExt, stream};
 use serde_json::Value;
 use std::mem;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval};
-use wind_ai::chat::{Chunk, once, stream as chat_stream};
-use wind_ai::{ChatAdapter, Content, Message, Model, ProviderError, Role, Tools};
+use wind_ai::{Chat, Chunk, Content, Message, Model, ProviderError, Role};
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -22,71 +20,50 @@ enum LlmEvent {
 }
 
 pub struct LlmTask {
-    pub adapter: Arc<dyn ChatAdapter>,
-    pub body: Value,
+    pub adapter: Chat,
     pub model: Model,
-    pub tools: Option<Vec<Tools>>,
-    pub base_url: String,
-    pub api_key: String,
+    pub body: Value,
 }
 impl LlmTask {
     pub fn new(
-        body: Value,
-        adapter: Arc<dyn ChatAdapter>,
+        adapter: Chat,
+        contexts: &mut Vec<Message>,
+        input: Vec<Content>,
         model: Model,
-        tools: Option<Vec<Tools>>,
-        base_url: String,
-        api_key: String,
-    ) -> Self {
-        Self {
-            body,
+    ) -> Result<Self> {
+        contexts.push(Message::new(Role::User, input));
+        // todo: tools 由新的机制注入
+        let body = adapter.body(&model, contexts, None)?;
+
+        Ok(Self {
             adapter,
             model,
-            tools,
-            base_url,
-            api_key,
-        }
+            body,
+        })
     }
 
     fn run_inner(self, ctx: TaskContext) -> impl Stream<Item = Result<LlmEvent>> + Send {
-        try_stream! {
-            let streaming = self
-                .model
-                .config
-                .as_ref()
-                .and_then(|config| config.get("stream"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+        let Self { adapter, model, .. } = self;
+        let streaming = model
+            .config
+            .as_ref()
+            .and_then(|config| config.get("stream"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut absorber = BlockAbsorb::new(Role::Assistant);
+        let mut pending = Vec::new();
+        let mut flush = interval(FLUSH_INTERVAL);
+        flush.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
+        try_stream! {
             let mut chunks: Pin<
                 Box<dyn Stream<Item = std::result::Result<Chunk, ProviderError>> + Send + '_>,
             > = if streaming {
-                Box::pin(
-                    chat_stream(
-                        self.adapter.as_ref(),
-                        &self.base_url,
-                        self.model.endpoint.as_deref(),
-                        &self.api_key,
-                        self.body,
-                    )
-                    .await?,
-                )
+                Box::pin(adapter.once_stream(&model, self.body).await?)
             } else {
-                let message = once(
-                    self.adapter.as_ref(),
-                    &self.model,
-                    &self.base_url,
-                    &self.api_key,
-                    self.body,
-                )
-                .await?;
+                let message = adapter.once(&model, self.body).await?;
                 Box::pin(stream::iter([Ok(Chunk::Full(message)), Ok(Chunk::Done)]))
             };
-
-            let mut absorber = BlockAbsorb::new(Role::Assistant);
-            let mut pending = Vec::new();
-            let mut flush = interval(FLUSH_INTERVAL);
-            flush.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     biased;
@@ -153,7 +130,13 @@ impl Task for LlmTask {
         }
 
         if let Some(error) = error {
-            event_tx.send(Event::Failed { node, job, error }).await;
+            event_tx
+                .send(Event::Failed {
+                    node,
+                    job: Some(job),
+                    error,
+                })
+                .await;
             return;
         };
         if let Some(result) = result {

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use wind_ai::Content;
+use wind_ai::{Content, Message};
 
 pub mod dsocr;
 pub mod llm;
@@ -20,7 +20,8 @@ pub struct TaskContext {
     pub node: NodeId,
     pub job: JobId,
     pub cancel: CancellationToken,
-    pub input: Vec<Content>,
+    // pub contexts: Option<Vec<Message>>,
+    // pub input: Vec<Content>,
 }
 
 pub struct Jobs {
@@ -84,5 +85,3 @@ impl Jobs {
         running.clear();
     }
 }
-
-// todo: 任务骨架: stream_task once_task poll_task

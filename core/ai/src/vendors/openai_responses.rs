@@ -84,7 +84,7 @@ fn assistant_items(ctx: &Message) -> Vec<InputItem> {
                     items.push(item);
                 }
             }
-            Content::ToolCall {
+            Content::ToolCallReq {
                 call_id,
                 call_name,
                 call_arguments,
@@ -117,7 +117,7 @@ fn tool_items(ctx: &Message) -> Vec<InputItem> {
     ctx.content
         .iter()
         .filter_map(|content| match content {
-            Content::ToolResult { call_id, content } => {
+            Content::ToolCallRes { call_id, content } => {
                 Some(InputItem::FunctionCallOutput(FunctionCallOutput {
                     call_id: call_id.clone(),
                     output: Value::String(content.to_string()),
@@ -305,7 +305,7 @@ fn response_of(data: &[u8]) -> Result<Message, AdapterError> {
                 }
             }
             OutputItem::FunctionCall(call) => {
-                content.push(Content::ToolCall {
+                content.push(Content::ToolCallReq {
                     call_id: call.call_id,
                     call_name: call.name,
                     call_arguments: call.arguments,
@@ -368,7 +368,7 @@ pub(crate) fn chunk_of(event: &Event) -> Result<Option<Delta>, AdapterError> {
                 if let Some(call_arguments) = frame.delta.filter(|fragment| !fragment.is_empty()) {
                     parts.push((
                         index,
-                        Content::ToolCall {
+                        Content::ToolCallReq {
                             call_id: String::new(),
                             call_name: String::new(),
                             call_arguments,
@@ -380,7 +380,7 @@ pub(crate) fn chunk_of(event: &Event) -> Result<Option<Delta>, AdapterError> {
                 if let Some(OutputItem::FunctionCall(call)) = frame.item {
                     parts.push((
                         index,
-                        Content::ToolCall {
+                        Content::ToolCallReq {
                             call_id: call.call_id,
                             call_name: call.name,
                             call_arguments: String::new(),
@@ -561,7 +561,7 @@ mod tests {
             delta.parts,
             vec![(
                 0,
-                Content::ToolCall {
+                Content::ToolCallReq {
                     call_id: "call_1".to_string(),
                     call_name: "get_weather".to_string(),
                     call_arguments: String::new()
@@ -582,7 +582,7 @@ mod tests {
             delta.parts,
             vec![(
                 0,
-                Content::ToolCall {
+                Content::ToolCallReq {
                     call_id: String::new(),
                     call_name: String::new(),
                     call_arguments: "{\"area\":\"Shanghai\"}".to_string()
@@ -612,7 +612,7 @@ mod tests {
         );
         assert_eq!(
             fragment.parts[0].1,
-            Content::ToolCall {
+            Content::ToolCallReq {
                 call_id: String::new(),
                 call_name: String::new(),
                 call_arguments: "{\"area\":\"Shanghai\"}".to_string()
@@ -681,7 +681,7 @@ mod tests {
 
     #[test]
     fn an_assistant_turn_keeps_reasoning_text_and_tool_calls() {
-        let body = body_of(&model(), &[Message::new( Role::Assistant, vec![ Content::Reasoning { content: String::new(), signature: Some( serde_json::json!({ "id": "rs_1", "type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "需要先拿到清单"}] }) .to_string(), ), }, Content::Text { content: "先看目录".into(), }, Content::ToolCall { call_id: "call_1".into(), call_name: "m_fs__list_home".into(), call_arguments: "{}".into(), }, ], )], None,);
+        let body = body_of(&model(), &[Message::new( Role::Assistant, vec![ Content::Reasoning { content: String::new(), signature: Some( serde_json::json!({ "id": "rs_1", "type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "需要先拿到清单"}] }) .to_string(), ), }, Content::Text { content: "先看目录".into(), }, Content::ToolCallReq { call_id: "call_1".into(), call_name: "m_fs__list_home".into(), call_arguments: "{}".into(), }, ], )], None,);
         let input = body["input"].as_array().expect("input is an array");
         assert_eq!(input[0]["type"], serde_json::json!("reasoning"));
         assert_eq!(input[0]["id"], serde_json::json!("rs_1"));

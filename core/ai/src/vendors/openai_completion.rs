@@ -51,7 +51,7 @@ impl ChatAdapter for OpenAICompletion {
             let mut reasoning_content = None;
             if ctx.role == Role::Tool {
                 for content in &ctx.content {
-                    let Content::ToolResult { call_id, content } = content else {
+                    let Content::ToolCallRes { call_id, content } = content else {
                         log::warn!(
                             "message filtered, only tool results are allowed. role: {}",
                             ctx.role
@@ -103,7 +103,7 @@ impl ChatAdapter for OpenAICompletion {
                     Content::Reasoning { content, .. } => {
                         reasoning_content = Some(content.clone());
                     }
-                    Content::ToolCall {
+                    Content::ToolCallReq {
                         call_id,
                         call_name,
                         call_arguments,
@@ -117,7 +117,7 @@ impl ChatAdapter for OpenAICompletion {
                             r#type: String::from("function"),
                         },
                     )),
-                    Content::ToolResult { .. } => {
+                    Content::ToolCallRes { .. } => {
                         log::warn!(
                             "message filtered, tool results need the tool role. role: {}",
                             ctx.role
@@ -247,7 +247,7 @@ fn response_of(data: &[u8]) -> Result<Message, AdapterError> {
                     (tool.id, tool.custom.name, tool.custom.input)
                 }
             };
-            content.push(Content::ToolCall {
+            content.push(Content::ToolCallReq {
                 call_id,
                 call_name,
                 call_arguments,
@@ -328,7 +328,7 @@ pub(crate) fn chunk_of(event: &Event) -> Result<Option<Delta>, AdapterError> {
                 .unwrap_or_default();
             parts.push((
                 chunk.index,
-                Content::ToolCall {
+                Content::ToolCallReq {
                     call_id: chunk.id.unwrap_or_default(),
                     call_name,
                     call_arguments,
@@ -499,7 +499,7 @@ mod tests {
             &model(),
             &[Message::new(
                 Role::Assistant,
-                vec![Content::ToolCall {
+                vec![Content::ToolCallReq {
                     call_id: "call_1".into(),
                     call_name: "get_weather".into(),
                     call_arguments: "{\"city\":\"SF\"}".into(),
@@ -700,7 +700,7 @@ mod tests {
 
         assert_eq!(
             fragment_of(&first, 0),
-            &Content::ToolCall {
+            &Content::ToolCallReq {
                 call_id: "call_1".to_string(),
                 call_name: "get_weather".to_string(),
                 call_arguments: String::new()
@@ -708,7 +708,7 @@ mod tests {
         );
         assert_eq!(
             fragment_of(&second, 0),
-            &Content::ToolCall {
+            &Content::ToolCallReq {
                 call_id: String::new(),
                 call_name: String::new(),
                 call_arguments: "{\"city\":\"SF\"}".to_string()
@@ -793,7 +793,7 @@ mod tests {
             delta.parts,
             vec![(
                 3,
-                Content::ToolCall {
+                Content::ToolCallReq {
                     call_id: String::new(),
                     call_name: String::new(),
                     call_arguments: "{\"city\"".to_string()
@@ -813,7 +813,7 @@ mod tests {
                     Content::Text {
                         content: "先看目录".into(),
                     },
-                    Content::ToolCall {
+                    Content::ToolCallReq {
                         call_id: "call_1".into(),
                         call_name: "m_fs__list_home".into(),
                         call_arguments: "{}".into(),

@@ -22,6 +22,7 @@ pub enum TreeEvent {
 pub enum Event {
     /// todo: 派生子任务,先创建子节点
     Spawn {
+        router_name: String,
         parent: Option<NodeId>,
         input: Vec<Content>,
         detached: bool,
@@ -75,7 +76,7 @@ pub enum Event {
     },
     Failed {
         node: NodeId,
-        job: JobId,
+        job: Option<JobId>,
         error: String,
     },
     Partial {
@@ -95,7 +96,7 @@ pub enum Event {
 impl Event {
     pub fn node(&self) -> Option<NodeId> {
         match self {
-            Event::Spawn { parent, .. } => Some(*parent),
+            Event::Spawn { parent, .. } => Some(*parent)?,
             Event::Enqueue { node, .. }
             | Event::Resume { node, .. }
             | Event::CancelRequest { node, .. }
@@ -125,7 +126,6 @@ pub enum Effect {
     /// TODO: 取出node的pending并开始任务
     Launch {
         node: NodeId,
-        job: JobId,
     },
     Stop {
         node: NodeId,

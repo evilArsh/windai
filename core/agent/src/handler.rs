@@ -1,7 +1,10 @@
 use crate::error::{CoreError, Result};
 use crate::jobs::{Jobs, TaskContext};
+use crate::router::{Route, Router};
 use crate::tree::event::{Effect, Event, TreeEvent};
-use crate::tree::{JobId, Node, NodeId, TaskKind, Tree};
+use crate::tree::{JobId, Node, NodeId, Tree};
+use futures::future::err;
+use std::mem;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use wind_ai::Content;
@@ -18,16 +21,17 @@ pub struct AgentHandle {
 impl AgentHandle {
     pub async fn spawn(
         &self,
-        kind: TaskKind,
         parent: Option<NodeId>,
         input: Vec<Content>,
+        router_name: String,
         detached: bool,
     ) -> Result<()> {
         self.event_tx
             .send(Event::Spawn {
+                router_name,
                 parent,
-                detached,
                 input,
+                detached,
             })
             .await
             .map_err(|_| CoreError::Closed)
@@ -38,6 +42,11 @@ impl AgentHandle {
             .send(Event::Enqueue { node, input })
             .await
             .map_err(|_| CoreError::Closed)
+    }
+
+    pub fn routes(&self) -> impl Iterator<Item = &Route> {
+        // Router::routes
+        todo!()
     }
 
     pub async fn cancel(&self, node: NodeId) -> Result<()> {
@@ -59,6 +68,7 @@ impl AgentHandle {
 pub struct AgentOptions {
     pub cancel: CancellationToken,
     pub restored: Option<Vec<Node>>,
+    pub entries: Vec<Route>,
 }
 
 pub struct Agent {
@@ -66,10 +76,12 @@ pub struct Agent {
     event_rx: mpsc::Receiver<Event>,
     cancel: CancellationToken,
     jobs: Jobs,
+    router: Router,
     // dispatcher: Arc<Dispatcher>,
 }
 impl Agent {
     pub fn new(options: AgentOptions) -> (Self, AgentHandle) {
+        let router = Router::new(options.entries);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CAPACITY);
         let handle = AgentHandle {
             event_tx: event_tx.clone(),
@@ -83,6 +95,7 @@ impl Agent {
                 tree.restore_node(
                     node.id,
                     node.parent,
+                    node.router_name,
                     node.children,
                     node.phase,
                     node.detached,
@@ -98,6 +111,7 @@ impl Agent {
             event_rx,
             cancel: options.cancel,
             jobs,
+            router,
         };
 
         (agent, handle)
@@ -141,55 +155,58 @@ impl Agent {
     async fn execute(&mut self, effect: Effect) {
         match effect {
             Effect::Publish(event) => self.notify(event),
-            Effect::Launch { node, job } => {
-                self.launch(node, job);
+            Effect::Launch { node } => {
+                self.launch(node);
             }
             Effect::Stop { node, job } => {
                 // todo
-                // self.jobs.stop(node, job)
+                self.jobs.stop(node, job)
             }
         }
     }
 
-    /// todo:
-    /// 子任务包含: llm,audio,video,ocr,tool_call,
-    /// 其中任务类型又包括sync或background
-    /// 1. event bus hook
-    /// 2. ruleset hook
-    /// 3. mod (prompts,tools,skills,mcp,) hook
-    async fn launch(&mut self, node: NodeId, job: JobId) {
-        let mut ctx = TaskContext {
-            node,
-            job,
-            cancel: CancellationToken::new(),
-            input: todo!(),
+    async fn launch(&mut self, node_id: NodeId) -> Option<Event> {
+        let Some(node) = self.tree.node_mut(node_id) else {
+            log::error!("Launch failed, node {node_id} not found");
+            return None;
         };
-        // match self.router.build(&self.tree, node) {
-        //     Ok(task) => self.jobs.launch(ctx, task),
-        //     Err(error) => {
-        //         let _ = ctx
-        //             .event_tx
-        //             .send(Event::Failed {
-        //                 node,
-        //                 job,
-        //                 error: error.to_string(),
-        //             })
-        //             .await;
-        //     }
-        // }
+        let Some(job_id) = node.job else {
+            return Some(Event::Failed {
+                node: node_id,
+                job: None,
+                error: format!("Launch failed, job_id of {node_id} not found"),
+            });
+        };
+        let Some(router_name) = node.router_name.as_deref() else {
+            return Some(Event::Failed {
+                node: node_id,
+                job: Some(job_id),
+                error: format!("Launch failed, no router for {node_id} found"),
+            });
+        };
 
-        // let ctx = TaskContext {
-        //     node: todo!(),
-        //     job: todo!(),
-        //     cancel: todo!(),
-        //     contexts: todo!(),
-        //     input: todo!(),
-        //     adapter: todo!(),
-        //     model: todo!(),
-        //     tools: todo!(),
-        //     base_url: todo!(),
-        //     api_key: todo!(),
-        // };
+        let ctx = TaskContext {
+            node: node.id,
+            job: job_id,
+            cancel: self.cancel.child_token(),
+        };
+
+        match self
+            .router
+            .build(router_name, &mut node.contexts, mem::take(&mut node.pending))
+        {
+            Ok(task) => {
+                self.jobs.launch(ctx, task);
+                return None;
+            }
+            Err(error) => {
+                return Some(Event::Failed {
+                    node: node_id,
+                    job: Some(job_id),
+                    error: error.to_string(),
+                });
+            }
+        };
     }
 
     /// todo: 接入eventbus后再做

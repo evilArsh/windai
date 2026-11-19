@@ -1,62 +1,83 @@
 use crate::error::{CoreError, Result};
+use crate::jobs::Task;
 use crate::jobs::dsocr::DsOcrTask;
 use crate::jobs::llm::LlmTask;
-use std::sync::Arc;
-use wind_ai::{ChatAdapter, DeepSeekOcr, Model, Tools};
+use crate::tree::Node;
+use std::collections::HashMap;
+use wind_ai::{Adapter, AdapterError, AdapterType, Content, Message, Model, adapter_of};
 
-use crate::jobs::Task;
-use crate::tree::{Node, TaskKind};
+pub struct Route {
+    pub name: String,
+    pub model: Model,
+    // pub description: String,
+    // pub input_schema: fn() -> Value,
+}
 
 pub struct Router {
-    llm: LlmRoute,
-    ocr: DsOcrRoute,
-}
-
-pub struct LlmRoute {
-    adapter: Arc<dyn ChatAdapter>,
-    model: Model,
-    tools: Option<Vec<Tools>>,
-    base_url: String,
-    api_key: String,
-}
-
-pub struct DsOcrRoute {
-    adapter: DeepSeekOcr,
-    model: Model,
-    base_url: String,
-    api_key: String,
+    entries: HashMap<String, Route>,
 }
 
 impl Router {
-    pub fn new(llm: LlmRoute, ocr: DsOcrRoute) -> Self {
-        Self { llm, ocr }
+    pub fn new(entries: Vec<Route>) -> Self {
+        let mut router = Self {
+            entries: HashMap::new(),
+        };
+        for entry in entries {
+            router.register(entry);
+        }
+        router
+    }
+    pub fn register(&mut self, entry: Route) {
+        if self.entries.contains_key(&entry.name) {
+            log::warn!("duplicate entry: {}, covered", entry.name);
+        }
+        self.entries.insert(entry.name.clone(), entry);
     }
 
-    pub fn build(&self, node: &Node) -> Result<Box<dyn Task>> {
-        match node.kind {
-            TaskKind::Llm => {
-                let body = self.llm.adapter.build_request(
-                    &self.llm.model,
-                    &node.contexts,
-                    self.llm.tools.as_deref(),
-                )?;
-                Ok(Box::new(LlmTask::new(
-                    body,
-                    Arc::clone(&self.llm.adapter),
-                    self.llm.model.clone(),
-                    self.llm.tools.clone(),
-                    self.llm.base_url.clone(),
-                    self.llm.api_key.clone(),
-                )))
+    pub fn routes(&self) -> impl Iterator<Item = &Route> {
+        self.entries.values()
+    }
+
+    /// todo:
+    /// 子任务包含: llm,audio,video,ocr,tool_call,
+    /// 其中任务类型又包括sync或background
+    /// 1. event bus hook
+    /// 2. ruleset hook
+    /// 3. mod (prompts,tools,skills,mcp,) hook
+    pub fn build(
+        &self,
+        name: &str,
+        contexts: &mut Vec<Message>,
+        input: Vec<Content>,
+    ) -> Result<Box<dyn Task>> {
+        if input.is_empty() {
+            return Err(CoreError::Internal("input content is empty".to_string()));
+        }
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| CoreError::Internal(format!("unknown entry: {name}")))?;
+
+        match adapter_of(entry.model.adapter) {
+            Adapter::Chat(chat) => Ok(Box::new(LlmTask::new(
+                chat,
+                contexts,
+                input,
+                entry.model.clone(),
+            )?)),
+            Adapter::Ocr(ocr) => {
+                let mut inputs = input.into_iter();
+                let content = inputs
+                    .next()
+                    .ok_or_else(|| CoreError::Internal("input content is empty".to_string()))?;
+                if inputs.len() > 0 {
+                    log::warn!(
+                        "[router] entry {name} takes one input, dropping {} extra",
+                        inputs.len()
+                    );
+                }
+                Ok(Box::new(DsOcrTask::new(ocr, content, entry.model.clone())))
             }
-            TaskKind::DsOcr => Ok(Box::new(DsOcrTask::new(
-                self.ocr.adapter,
-                self.ocr.request,
-                self.ocr.model.endpoint,
-                self.ocr.base_url,
-                self.ocr.api_key,
-            ))),
-            TaskKind::ToolCall => Err(CoreError::Internal(TaskKind::ToolCall.to_string())),
         }
     }
 }

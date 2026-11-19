@@ -74,12 +74,12 @@ pub enum Content {
         #[serde(flatten)]
         extra: Option<Map<String, Value>>,
     },
-    ToolCall {
+    ToolCallReq {
         call_id: String,
         call_name: String,
         call_arguments: String,
     },
-    ToolResult {
+    ToolCallRes {
         call_id: String,
         content: Value,
     },
@@ -144,7 +144,7 @@ impl Content {
 
     #[inline]
     pub fn new_tool_result(call_id: impl Into<String>, content: Value) -> Self {
-        Self::ToolResult {
+        Self::ToolCallRes {
             call_id: call_id.into(),
             content,
         }

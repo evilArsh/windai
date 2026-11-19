@@ -1,7 +1,6 @@
 use crate::block::Message;
 use crate::tree::{JobId, NodeId};
 use tokio_util::sync::CancellationToken;
-use wind_ai::{ChatAdapter, Message as AiMessage, Model, Tools};
 
 pub mod block;
 pub mod error;
@@ -10,6 +9,8 @@ pub mod router;
 pub mod tree;
 
 mod jobs;
+
+// todo: 任务骨架: stream_task once_task poll_task
 
 /// 系统 tool_call 预留关键字
 ///

@@ -7,40 +7,28 @@ pub use phase::Phase;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::mem;
-use wind_ai::{Content, Message};
+use wind_ai::{AdapterType, Content, Message};
 
 pub type NodeId = i64;
 pub type JobId = i64;
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    strum::AsRefStr,
-    strum::EnumString,
-    strum::Display,
-    strum::EnumIter,
-    Serialize,
-    Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum TaskKind {
-    Llm,
-    ToolCall,
-    DsOcr,
-    // McpCall
-    // Audio,
-    // Video,
-}
+// #[derive(
+//     Debug, Clone, Copy, PartialEq, Eq, strum::AsRefStr, strum::Display, Serialize, Deserialize,
+// )]
+// #[serde(rename_all = "snake_case")]
+// #[strum(serialize_all = "snake_case")]
+// pub enum TaskKind {
+//     Adapter(AdapterType),
+//     ToolCall,
+//     McpCall,
+// }
 
 pub struct Node {
     pub id: NodeId,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
-    pub kind: TaskKind,
+    /// 节点能力路由名
+    pub router_name: Option<String>,
     pub phase: Phase,
     pub job: Option<JobId>,
     pub detached: bool,
@@ -57,6 +45,7 @@ pub struct Node {
 pub struct Tree {
     nodes: BTreeMap<NodeId, Node>,
     root: Option<NodeId>,
+    node_seq: NodeId,
     job_seq: JobId,
 }
 
@@ -66,6 +55,7 @@ impl Tree {
             nodes: BTreeMap::new(),
             root: None,
             job_seq: 0,
+            node_seq: 0,
         }
     }
 
@@ -149,28 +139,26 @@ impl Tree {
 
     pub(crate) fn insert_node(
         &mut self,
-        id: NodeId,
         parent: Option<NodeId>,
         phase: Phase,
+        router_name: Option<String>,
         pending: Option<Vec<Content>>,
         contexts: Option<Vec<Message>>,
         detached: bool,
-    ) -> bool {
-        if self.nodes.contains_key(&id) {
-            log::warn!("[tree] duplicate node id ignored: {id}");
-            return false;
-        }
+    ) -> Option<NodeId> {
         if let Some(parent_id) = parent
             && !self.nodes.contains_key(&parent_id)
         {
             log::warn!("[tree] unknown parent ignored: {parent_id}");
-            return false;
+            return None;
         }
+        let node_id = self.next_node_id();
         self.nodes.insert(
-            id,
+            node_id,
             Node {
-                id,
+                id: node_id,
                 parent,
+                router_name,
                 children: Vec::new(),
                 phase,
                 job: None,
@@ -184,22 +172,23 @@ impl Tree {
         match parent {
             Some(parent_id) => {
                 if let Some(node) = self.node_mut(parent_id) {
-                    node.children.push(id);
+                    node.children.push(node_id);
                 }
             }
             None => {
                 if self.root.is_none() {
-                    self.root = Some(id);
+                    self.root = Some(node_id);
                 }
             }
         }
-        true
+        Some(node_id)
     }
 
     pub(crate) fn restore_node(
         &mut self,
         id: NodeId,
         parent: Option<NodeId>,
+        router_name: Option<String>,
         children: Vec<NodeId>,
         phase: Phase,
         detached: bool,
@@ -213,6 +202,7 @@ impl Tree {
                 id,
                 parent,
                 children,
+                router_name,
                 phase,
                 job: None,
                 detached,
@@ -242,6 +232,11 @@ impl Tree {
     pub(crate) fn next_job_id(&mut self) -> JobId {
         self.job_seq += 1;
         self.job_seq
+    }
+
+    pub(crate) fn next_node_id(&mut self) -> NodeId {
+        self.node_seq += 1;
+        self.node_seq
     }
 
     pub(crate) fn push_pending(&mut self, id: NodeId, input: Vec<Content>) {

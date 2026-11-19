@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "wind-agent"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2948,10 +2948,12 @@ dependencies = [
 
 [[package]]
 name = "wind-ai"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "base64",
  "futures",
  "log",
+ "mime_guess",
  "nom",
  "pin-project-lite",
  "reqwest",
@@ -2959,6 +2961,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strum",
+ "tempfile",
  "thiserror",
  "tokio",
  "url",
@@ -2966,7 +2969,7 @@ dependencies = [
 
 [[package]]
 name = "wind-rule"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "evalexpr",
  "log",

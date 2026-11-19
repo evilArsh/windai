@@ -7,10 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use wind_agent::block::{Block, BlockAbsorb};
-use wind_ai::chat::{Chunk, once as chat_once, stream as chat_stream};
 use wind_ai::{
-    AdapterType, ChatAdapter, Content, Delta, Message, Model, ProviderError, Role, Tools, Usage,
-    adapter_of,
+    AdapterError, AdapterType, Chat, Chunk, Content, Delta, Message, Model, ProviderError, Role,
+    Tools, Usage, adapter_of,
 };
 
 struct Target {
@@ -26,32 +25,27 @@ struct Request {
 }
 
 async fn stream(
-    adapter: &dyn ChatAdapter,
+    adapter: &Chat,
     request: &Request,
 ) -> Result<impl Stream<Item = Result<Chunk, ProviderError>>, ProviderError> {
-    let body =
-        adapter.build_request(&request.model, &request.contexts, request.tools.as_deref())?;
-    chat_stream(
-        adapter,
-        &request.target.base_url,
-        request.model.endpoint.as_deref(),
-        request.target.api_key.as_deref().unwrap_or(""),
-        body,
-    )
-    .await
+    let model = at(request);
+    let body = adapter.body(&model, &request.contexts, request.tools.as_deref())?;
+    adapter.once_stream(&model, body).await
 }
 
-async fn once(adapter: &dyn ChatAdapter, request: &Request) -> Result<Message, ProviderError> {
-    let body =
-        adapter.build_request(&request.model, &request.contexts, request.tools.as_deref())?;
-    chat_once(
-        adapter,
-        &request.model,
-        &request.target.base_url,
-        request.target.api_key.as_deref().unwrap_or(""),
-        body,
-    )
-    .await
+async fn once(adapter: &Chat, request: &Request) -> Result<Message, AdapterError> {
+    let model = at(request);
+    let body = adapter.body(&model, &request.contexts, request.tools.as_deref())?;
+    adapter.once(&model, body).await
+}
+
+/// 把用例里的服务地址与密钥安到模型描述上
+fn at(request: &Request) -> Model {
+    Model {
+        base_url: request.target.base_url.clone(),
+        api_key: request.target.api_key.clone().unwrap_or_default(),
+        ..request.model.clone()
+    }
 }
 
 #[tokio::test]
@@ -128,10 +122,7 @@ async fn the_stream_ends_with_done() {
         .expect("send request")
         .collect()
         .await;
-    assert!(matches!(
-        chunks.last(),
-        Some(Ok(wind_ai::chat::Chunk::Done))
-    ));
+    assert!(matches!(chunks.last(), Some(Ok(Chunk::Done))));
 }
 
 #[tokio::test]
@@ -248,7 +239,7 @@ async fn interleaved_tool_calls_accumulate_apart() {
     assert_eq!(blocks.len(), 2, "two tool indexes yield two blocks");
     assert_eq!(
         blocks[0].content,
-        Content::ToolCall {
+        Content::ToolCallReq {
             call_id: "call_1".to_string(),
             call_name: "a".to_string(),
             call_arguments: "{\"x\":1}".to_string()
@@ -256,7 +247,7 @@ async fn interleaved_tool_calls_accumulate_apart() {
     );
     assert_eq!(
         blocks[1].content,
-        Content::ToolCall {
+        Content::ToolCallReq {
             call_id: "call_2".to_string(),
             call_name: "b".to_string(),
             call_arguments: "[1]".to_string()
@@ -339,23 +330,25 @@ async fn once_returns_the_whole_message() {
 /// 构造一个走 chat completions 的模型描述
 fn model() -> Model {
     Model {
-        name: "deepseek-chat".to_string(),
-        adapter: AdapterType::OpenAICompletion,
-        endpoint: None,
         config: serde_json::json!({ "stream": true }).as_object().cloned(),
+        ..Model::new(
+            "deepseek-chat",
+            AdapterType::OpenAICompletion,
+            "http://127.0.0.1",
+            "sk-test",
+        )
     }
 }
 
 /// 一个走 chat completions 接口的适配器
-fn adapter() -> &'static dyn ChatAdapter {
+fn adapter() -> &'static Chat {
     // 适配器不带状态，全部用例共用一个实例
-    static ADAPTER: OnceLock<Arc<dyn ChatAdapter>> = OnceLock::new();
-    let adapter = ADAPTER.get_or_init(|| {
+    static ADAPTER: OnceLock<Chat> = OnceLock::new();
+    ADAPTER.get_or_init(|| {
         adapter_of(AdapterType::OpenAICompletion)
             .into_chat()
             .expect("chat adapter")
-    });
-    &**adapter
+    })
 }
 
 /// 收到的请求记录，每项含路径与认证头

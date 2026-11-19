@@ -18,7 +18,7 @@ impl Message {
             Content::Reasoning { .. }
                 | Content::Text { .. }
                 | Content::Audio { .. }
-                | Content::ToolCall { .. }
+                | Content::ToolCallReq { .. }
         );
 
         if mergeable
@@ -86,7 +86,7 @@ impl Block {
 
     pub fn tool_call(self) -> Option<FunctionCall> {
         match self.content {
-            Content::ToolCall {
+            Content::ToolCallReq {
                 call_id,
                 call_name,
                 call_arguments,
@@ -116,7 +116,7 @@ impl Block {
         if fragment.is_empty() {
             return false;
         }
-        let Content::ToolCall { call_arguments, .. } = &mut self.content else {
+        let Content::ToolCallReq { call_arguments, .. } = &mut self.content else {
             return false;
         };
         call_arguments.push_str(fragment);
@@ -170,7 +170,7 @@ impl Block {
     }
 
     pub fn fill_call(&mut self, call_id: String, call_name: String) -> bool {
-        let Content::ToolCall {
+        let Content::ToolCallReq {
             call_id: current_id,
             call_name: current_name,
             ..
@@ -201,17 +201,15 @@ impl Block {
                 content,
                 format,
                 transcript,
+                ..
             } => self.fill_audio(format, transcript) | self.append_audio(&content),
-            Content::ToolCall {
+            Content::ToolCallReq {
                 call_id,
                 call_name,
                 call_arguments,
                 ..
             } => self.fill_call(call_id, call_name) | self.append_arguments(&call_arguments),
-            Content::Image { .. }
-            | Content::File { .. }
-            | Content::ToolResult { .. }
-            | Content::DsOcr { .. } => false,
+            Content::Image { .. } | Content::File { .. } | Content::ToolCallRes { .. } => false,
         }
     }
 }
@@ -304,20 +302,22 @@ impl BlockAbsorb {
     fn carries(&self, fragment: &Content) -> bool {
         match fragment {
             Content::Reasoning { content, signature } => signature.is_some() || !content.is_empty(),
-            Content::Text { content } | Content::Image { content } | Content::File { content } => {
-                !content.is_empty()
-            }
+            Content::Text { content } | Content::Image { content } => !content.is_empty(),
+            Content::File {
+                content, source, ..
+            } => content.as_ref().is_some_and(|content| !content.is_empty()) || source.is_some(),
             Content::Audio {
                 content,
                 format,
                 transcript,
+                ..
             } => format.is_some() || transcript.is_some() || !content.is_empty(),
-            Content::ToolCall {
+            Content::ToolCallReq {
                 call_id,
                 call_name,
                 call_arguments,
             } => !call_id.is_empty() || !call_name.is_empty() || !call_arguments.is_empty(),
-            Content::ToolResult { .. } | Content::DsOcr { .. } => true,
+            Content::ToolCallRes { .. } => true,
         }
     }
 }
