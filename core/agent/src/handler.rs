@@ -27,7 +27,7 @@ impl AgentHandle {
     ) -> Result<()> {
         self.event_tx
             .send(Event::Spawn {
-                router_name: None,
+                route: None,
                 parent,
                 input,
                 detached,
@@ -89,7 +89,7 @@ impl Agent {
                 tree.restore_node(
                     node.id,
                     node.parent,
-                    node.router_name,
+                    node.route,
                     node.children,
                     node.phase,
                     node.detached,
@@ -188,7 +188,7 @@ impl Agent {
         };
 
         match self.router.build(
-            node.router_name.as_deref(),
+            node.route.as_deref(),
             &mut node.contexts,
             mem::take(&mut node.pending),
         ) {

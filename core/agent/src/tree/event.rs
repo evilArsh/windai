@@ -23,7 +23,7 @@ pub enum Event {
     /// todo: 派生子任务,先创建子节点
     Spawn {
         /// 子任务路由, 未指定时默认走 LLM 路由
-        router_name: Option<String>,
+        route: Option<String>,
         parent: Option<NodeId>,
         input: Vec<Content>,
         detached: bool,

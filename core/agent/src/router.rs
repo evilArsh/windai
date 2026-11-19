@@ -5,6 +5,9 @@ use crate::jobs::llm::LlmTask;
 use std::collections::HashMap;
 use wind_ai::{Adapter, Content, Message, Model, adapter_of};
 
+pub const ROUTE_TOOL_CALL: &str = "wind_tool_call";
+pub const ROUTE_MCP_CALL: &str = "wind_mcp_call";
+
 pub struct Route {
     pub name: String,
     pub model: Model,

@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use wind_ai::{Content, Message};
 
 pub mod dsocr;
 pub mod llm;

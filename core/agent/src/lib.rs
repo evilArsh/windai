@@ -12,13 +12,6 @@ mod jobs;
 
 // todo: 任务骨架: stream_task once_task poll_task
 
-/// 系统 tool_call 预留关键字
-///
-/// TODO: 设想 new feature：
-/// mod系统通过实现这些关键工具使 agent 拥有核心功能。
-/// 系统拥有默认的实现以保证基础功能运转
-pub const TOOL_SPAWN_AGENT: &str = "wind_spawn_agent";
-
 // #[derive(Debug)]
 // pub enum Outcome {
 //     Completed(Message),

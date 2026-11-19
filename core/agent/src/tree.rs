@@ -27,8 +27,7 @@ pub struct Node {
     pub id: NodeId,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
-    /// 节点能力路由名
-    pub router_name: Option<String>,
+    pub route: Option<String>,
     pub phase: Phase,
     pub job: Option<JobId>,
     pub detached: bool,
@@ -38,7 +37,7 @@ pub struct Node {
     /// 待消费列表
     pub pending: Vec<Content>,
     /// 请求结果
-    pub result: Option<Message>,
+    pub result: Vec<Message>,
     pub error: Option<String>,
 }
 
@@ -141,7 +140,7 @@ impl Tree {
         &mut self,
         parent: Option<NodeId>,
         phase: Phase,
-        router_name: Option<String>,
+        route: Option<String>,
         pending: Option<Vec<Content>>,
         contexts: Option<Vec<Message>>,
         detached: bool,
@@ -158,7 +157,7 @@ impl Tree {
             Node {
                 id: node_id,
                 parent,
-                router_name,
+                route,
                 children: Vec::new(),
                 phase,
                 job: None,
@@ -194,7 +193,7 @@ impl Tree {
         detached: bool,
         contexts: Option<Vec<Message>>,
         pending: Option<Vec<Content>>,
-        result: Option<Message>,
+        result: Option<Vec<Message>>,
     ) {
         self.nodes.insert(
             id,
@@ -202,7 +201,7 @@ impl Tree {
                 id,
                 parent,
                 children,
-                router_name,
+                route: router_name,
                 phase,
                 job: None,
                 detached,
