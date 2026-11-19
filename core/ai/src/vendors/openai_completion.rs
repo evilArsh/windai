@@ -32,6 +32,7 @@ fn usage_from(usage: TokenUsage) -> Usage {
     }
 }
 
+#[async_trait::async_trait]
 impl ChatAdapter for OpenAICompletion {
     fn endpoint(&self) -> &'static str {
         "/chat/completions"

@@ -16,6 +16,7 @@ const DIRECT_TEXT: [&str; 4] = ["doc", "docx", "ppt", "pptx"];
 
 pub struct DeepSeekOcr;
 
+#[async_trait::async_trait]
 impl OcrAdapter for DeepSeekOcr {
     fn endpoint(&self) -> &'static str {
         "/v1/tools/ocr"

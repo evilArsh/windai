@@ -44,7 +44,7 @@ pub enum Chunk {
     Done,
 }
 
-#[allow(async_fn_in_trait)]
+#[async_trait::async_trait]
 pub trait ChatAdapter: Send + Sync {
     fn endpoint(&self) -> &'static str;
     fn body(
@@ -61,7 +61,7 @@ pub trait ChatAdapter: Send + Sync {
     ) -> Result<impl Stream<Item = Result<Chunk, ProviderError>>, ProviderError>;
 }
 
-#[allow(async_fn_in_trait)]
+#[async_trait::async_trait]
 pub trait OcrAdapter: Send + Sync {
     fn endpoint(&self) -> &'static str;
     async fn send(&self, model: &Model, content: &Content) -> Result<Message, ProviderError>;
@@ -72,6 +72,7 @@ pub enum Chat {
     Response(OpenAIResponse),
 }
 
+#[async_trait::async_trait]
 impl ChatAdapter for Chat {
     fn endpoint(&self) -> &'static str {
         match self {
@@ -118,6 +119,7 @@ pub enum Ocr {
     DeepSeek(DeepSeekOcr),
 }
 
+#[async_trait::async_trait]
 impl OcrAdapter for Ocr {
     fn endpoint(&self) -> &'static str {
         match self {

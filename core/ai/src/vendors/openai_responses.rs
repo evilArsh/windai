@@ -195,6 +195,7 @@ fn input_file(data: &str, filename: Option<&str>) -> InputContent {
 
 pub struct OpenAIResponse;
 
+#[async_trait::async_trait]
 impl ChatAdapter for OpenAIResponse {
     fn endpoint(&self) -> &'static str {
         "/responses"
