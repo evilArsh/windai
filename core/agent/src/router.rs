@@ -52,12 +52,25 @@ impl Router {
         if input.is_empty() {
             return Err(CoreError::Internal("input content is empty".to_string()));
         }
-        let entry = self
-            .entries
-            .get(name)
-            .ok_or_else(|| CoreError::Internal(format!("unknown entry: {name}")))?;
+        let (entry, adapter) = match name {
+            Some(name) => {
+                let entry = self
+                    .entries
+                    .get(name)
+                    .ok_or_else(|| CoreError::Internal(format!("unknown entry: {name}")))?;
+                (entry, adapter_of(entry.model.adapter))
+            }
+            None => self
+                .entries
+                .values()
+                .find_map(|entry| match adapter_of(entry.model.adapter) {
+                    adapter @ Adapter::Chat(_) => Some((entry, adapter)),
+                    Adapter::Ocr(_) => None,
+                })
+                .ok_or_else(|| CoreError::Internal("no chat route found".to_string()))?,
+        };
 
-        match adapter_of(entry.model.adapter) {
+        match adapter {
             Adapter::Chat(chat) => Ok(Box::new(LlmTask::new(
                 chat,
                 contexts,
@@ -71,7 +84,8 @@ impl Router {
                     .ok_or_else(|| CoreError::Internal("input content is empty".to_string()))?;
                 if inputs.len() > 0 {
                     log::warn!(
-                        "[router] entry {name} takes one input, dropping {} extra",
+                        "[router] entry {} takes one input, dropping {} extra",
+                        entry.name,
                         inputs.len()
                     );
                 }
