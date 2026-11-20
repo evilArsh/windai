@@ -681,7 +681,7 @@ mod tests {
 
     #[test]
     fn an_assistant_turn_keeps_reasoning_text_and_tool_calls() {
-        let body = body_of(&model(), &[Message::new( Role::Assistant, 
+        let body = body_of(&model(), &[Message::new( Role::Assistant,
             vec![ Content::Reasoning { content: String::new(), signature: Some(serde_json::json!({ "id": "rs_1", "type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "需要先拿到清单"}] }) .to_string(), ), }, Content::Text { content: "先看目录".into(), }, Content::ToolCallReq { call_id: "call_1".into(), call_name: "m_fs__list_home".into(), call_arguments: Some("{}".into()), }, ], )], None,);
         let input = body["input"].as_array().expect("input is an array");
         assert_eq!(input[0]["type"], serde_json::json!("reasoning"));

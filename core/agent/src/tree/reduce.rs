@@ -238,7 +238,7 @@ impl Tree {
             }
         };
         let mode = args.mode.unwrap_or(Mode::Sync);
-        let args_str = args.params.and_then(|p| Some(p.to_string()));
+        let args_str = args.params.map(|p| p.to_string());
         let (route, input) = match &spec.source {
             Source::Route(route) => (
                 route.clone(),
@@ -263,7 +263,7 @@ impl Tree {
         };
 
         if mode == Mode::Background {
-            self.push_pending_call_res(node, call_id, running_marker(&call_id));
+            self.push_pending_call_res(node, call_id, running_marker(call_id));
         }
         self.spawn(node, Some(route), input, mode == Mode::Background)
     }
@@ -344,7 +344,7 @@ impl Tree {
         if !self.all_children_terminal(node.id) {
             return Vec::new();
         }
-        // todo: 将所有已完成的子节点的result取出设置成本node的pending列表,然后开启下一轮
+        // todo: 将所有已完成的子节点的result取出,并设置成本node的pending列表,然后开启下一轮
         // 1. 需要排序: ToolCallReq 一定排在前面, ToolCallRes 其次,其它排在后面,位置随意
         // 2. detached 节点如果也完成了,也将result数据take并放到pending列表,否则忽略这种类型的节点数据
         // 3. 将所有Role::User消息合并,并放到最后
@@ -366,6 +366,7 @@ fn has_tool_result(message: &Message) -> bool {
             .iter()
             .all(|content| matches!(content, Content::ToolCallRes { .. }))
 }
+
 fn tool_result_of(message: Message) -> Vec<Content> {
     if message.role == Role::Tool {
         message
@@ -377,9 +378,10 @@ fn tool_result_of(message: Message) -> Vec<Content> {
             })
             .collect()
     } else {
-        return vec![];
+        vec![]
     }
 }
+
 fn has_tool_calls(message: &Message) -> bool {
     message
         .content

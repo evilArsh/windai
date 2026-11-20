@@ -1,4 +1,4 @@
-use super::tool::{Catalog, Mode, Source, Spec};
+use super::tool::{Catalog, Source, Spec};
 use crate::error::{CoreError, Result};
 use crate::jobs::Task;
 use crate::jobs::dsocr::DsOcrTask;
@@ -23,7 +23,7 @@ impl Route {
         Some(Spec {
             name: self.name.clone(),
             description: Some(self.description.clone()?),
-            parameters: Some(self.input_schema.clone()?),
+            parameters: Some(serde_json::from_value(self.input_schema.clone()?).ok()?),
             source: Source::Route(self.name.clone()),
         })
     }
@@ -66,7 +66,7 @@ impl Router {
         &self.tools
     }
 
-    fn build_tool_call(&self, input: &[Content]) -> Result<Box<dyn Task>> {
+    fn build_tool_call(&self, input: &[Message]) -> Result<Box<dyn Task>> {
         let (call_id, call_name, arguments) = first_call(input)?;
         let spec = self
             .tools
@@ -84,7 +84,7 @@ impl Router {
         )))
     }
 
-    fn build_mcp_call(&self, input: &[Content]) -> Result<Box<dyn Task>> {
+    fn build_mcp_call(&self, input: &[Message]) -> Result<Box<dyn Task>> {
         let (call_id, call_name, arguments) = first_call(input)?;
         let spec = self
             .tools
@@ -109,7 +109,7 @@ impl Router {
         &self,
         name: Option<&str>,
         contexts: &mut Vec<Message>,
-        input: Vec<Content>,
+        input: Vec<Message>,
     ) -> Result<Box<dyn Task>> {
         if input.is_empty() {
             return Err(CoreError::Internal("input content is empty".to_string()));
@@ -147,15 +147,16 @@ impl Router {
                 tools,
             )?)),
             Adapter::Ocr(ocr) => {
-                let mut inputs = input.into_iter();
+                let mut inputs = input.into_iter().flat_map(|message| message.content);
                 let content = inputs
                     .next()
                     .ok_or_else(|| CoreError::Internal("input content is empty".to_string()))?;
-                if inputs.len() > 0 {
+                let extra = inputs.count();
+                if extra > 0 {
                     log::warn!(
                         "[router] entry {} takes one input, dropping {} extra",
                         entry.name,
-                        inputs.len()
+                        extra
                     );
                 }
                 Ok(Box::new(DsOcrTask::new(ocr, content, entry.model.clone())))
@@ -164,14 +165,16 @@ impl Router {
     }
 }
 
-fn first_call(input: &[Content]) -> Result<(String, String, Value)> {
-    let Some((call_id, call_name, call_arguments)) =
-        input.iter().find_map(|content| match content {
+fn first_call(input: &[Message]) -> Result<(String, String, Value)> {
+    let Some((call_id, call_name, call_arguments)) = input
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .find_map(|content| match content {
             Content::ToolCallReq {
                 call_id,
                 call_name,
                 call_arguments,
-            } => Some((call_id.clone(), call_name.clone(), call_arguments.clone())),
+            } => Some((call_id, call_name, call_arguments)),
             _ => None,
         })
     else {
@@ -179,11 +182,10 @@ fn first_call(input: &[Content]) -> Result<(String, String, Value)> {
             "tool call input is missing".to_string(),
         ));
     };
-    let arguments = if call_arguments.trim().is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_str(&call_arguments)
-            .map_err(|error| CoreError::Internal(format!("invalid arguments: {error}")))?
+    let arguments = match call_arguments.as_deref().map(str::trim) {
+        Some(arguments) if !arguments.is_empty() => serde_json::from_str(arguments)
+            .map_err(|error| CoreError::Internal(format!("invalid arguments: {error}")))?,
+        _ => Value::Null,
     };
-    Ok((call_id, call_name, arguments))
+    Ok((call_id.clone(), call_name.clone(), arguments))
 }

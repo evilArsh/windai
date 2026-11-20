@@ -20,7 +20,7 @@ enum LlmEvent {
 }
 
 /// 工具结果进 tool 消息, 其余进 user 消息
-fn messages_of(input: Vec<Content>) -> Vec<Message> {
+pub(crate) fn messages_of(input: Vec<Content>) -> Vec<Message> {
     let mut results = Vec::new();
     let mut rest = Vec::new();
     for content in input {
@@ -48,11 +48,11 @@ impl LlmTask {
     pub fn new(
         adapter: Chat,
         contexts: &mut Vec<Message>,
-        input: Vec<Content>,
+        input: Vec<Message>,
         model: Model,
         tools: Vec<Tools>,
     ) -> Result<Self> {
-        contexts.extend(messages_of(input));
+        contexts.extend(input);
         let body = adapter.body(
             &model,
             contexts,

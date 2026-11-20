@@ -1,19 +1,19 @@
 pub mod event;
 pub mod phase;
 pub mod reduce;
+use crate::jobs::llm::messages_of;
 pub use phase::Phase;
 use std::collections::BTreeMap;
 use std::mem;
 use wind_ai::{Content, Message};
-
 pub type NodeId = i64;
 pub type JobId = i64;
-
 
 pub struct Node {
     pub id: NodeId,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
+    pub route: Option<String>,
     pub phase: Phase,
     pub job: Option<JobId>,
     pub detached: bool,
@@ -153,10 +153,9 @@ impl Tree {
                 phase,
                 job: None,
                 detached,
-                pending: pending.unwrap_or_default(),
+                pending: pending.map(messages_of).unwrap_or_default(),
                 contexts: contexts.unwrap_or_default(),
                 result: None,
-                error: None,
             },
         );
         match parent {
@@ -183,7 +182,7 @@ impl Tree {
         phase: Phase,
         detached: bool,
         contexts: Option<Vec<Message>>,
-        pending: Option<Vec<Content>>,
+        pending: Option<Vec<Message>>,
         result: Option<Message>,
     ) {
         self.nodes.insert(
@@ -199,7 +198,6 @@ impl Tree {
                 pending: pending.unwrap_or_default(),
                 contexts: contexts.unwrap_or_default(),
                 result,
-                error: None,
             },
         );
         if parent.is_none() && self.root.is_none() {
@@ -237,7 +235,7 @@ impl Tree {
 
     pub(crate) fn push_pending(&mut self, id: NodeId, input: Message) {
         if let Some(node) = self.node_mut(id) {
-            node.pending.extend(input);
+            node.pending.push(input);
         }
     }
 

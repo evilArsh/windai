@@ -2,7 +2,7 @@ use crate::error::{CoreError, Result};
 use builtin::Builtin;
 use mcp::McpTool;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, to_value};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use wind_ai::{FunctionTool, Tools};

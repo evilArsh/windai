@@ -7,7 +7,7 @@ use crate::tree::event::{Effect, Event, TreeEvent};
 use crate::tree::{Node, NodeId, Tree};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use wind_ai::Content;
+use wind_ai::{Content, Message};
 
 /// 事件循环最多积压的事件数
 const EVENT_CAPACITY: usize = 1024;
@@ -37,7 +37,7 @@ impl AgentHandle {
             .map_err(|_| CoreError::Closed)
     }
 
-    pub async fn enqueue(&self, node: NodeId, input: Vec<Content>) -> Result<()> {
+    pub async fn enqueue(&self, node: NodeId, input: Message) -> Result<()> {
         self.event_tx
             .send(Event::Enqueue { node, input })
             .await
@@ -72,7 +72,6 @@ pub struct Agent {
     cancel: CancellationToken,
     jobs: Jobs,
     router: Router,
-    // dispatcher: Arc<Dispatcher>,
 }
 impl Agent {
     pub fn new(options: AgentOptions) -> (Self, AgentHandle) {
@@ -130,9 +129,6 @@ impl Agent {
                 event = self.event_rx.recv() => match event {
                     Some(event) => {
                         self.apply(event).await;
-                        // if let Some(applied) = command.applied {
-                        //     let _ = applied.send(());
-                        // }
                     },
                     None => break,
                 },

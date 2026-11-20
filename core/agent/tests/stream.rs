@@ -242,7 +242,7 @@ async fn interleaved_tool_calls_accumulate_apart() {
         Content::ToolCallReq {
             call_id: "call_1".to_string(),
             call_name: "a".to_string(),
-            call_arguments: "{\"x\":1}".to_string()
+            call_arguments: Some("{\"x\":1}".to_string())
         }
     );
     assert_eq!(
@@ -250,7 +250,7 @@ async fn interleaved_tool_calls_accumulate_apart() {
         Content::ToolCallReq {
             call_id: "call_2".to_string(),
             call_name: "b".to_string(),
-            call_arguments: "[1]".to_string()
+            call_arguments: Some("[1]".to_string())
         }
     );
 }
