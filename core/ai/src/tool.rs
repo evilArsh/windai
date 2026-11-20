@@ -23,7 +23,7 @@ pub struct FunctionCall {
     /// 工具调用 id
     pub call_id: String,
     pub name: String,
-    pub arguments: String,
+    pub arguments: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, schemars::JsonSchema)]

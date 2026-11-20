@@ -77,7 +77,7 @@ pub enum Content {
     ToolCallReq {
         call_id: String,
         call_name: String,
-        call_arguments: String,
+        call_arguments: Option<String>,
     },
     ToolCallRes {
         call_id: String,

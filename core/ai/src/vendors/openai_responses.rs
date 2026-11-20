@@ -93,7 +93,7 @@ fn assistant_items(ctx: &Message) -> Vec<InputItem> {
                     items.push(message_item(Role::Assistant, std::mem::take(&mut texts)));
                 }
                 items.push(InputItem::FunctionCall(FunctionCall {
-                    arguments: call_arguments.clone(),
+                    arguments: call_arguments.clone().unwrap_or_default(),
                     call_id: call_id.clone(),
                     name: call_name.clone(),
                     r#type: String::from("function_call"),
@@ -308,7 +308,7 @@ fn response_of(data: &[u8]) -> Result<Message, AdapterError> {
                 content.push(Content::ToolCallReq {
                     call_id: call.call_id,
                     call_name: call.name,
-                    call_arguments: call.arguments,
+                    call_arguments: Some(call.arguments),
                 });
             }
             OutputItem::ImageGenerationCall(call) => {
@@ -371,7 +371,7 @@ pub(crate) fn chunk_of(event: &Event) -> Result<Option<Delta>, AdapterError> {
                         Content::ToolCallReq {
                             call_id: String::new(),
                             call_name: String::new(),
-                            call_arguments,
+                            call_arguments: Some(call_arguments),
                         },
                     ));
                 }
@@ -383,7 +383,7 @@ pub(crate) fn chunk_of(event: &Event) -> Result<Option<Delta>, AdapterError> {
                         Content::ToolCallReq {
                             call_id: call.call_id,
                             call_name: call.name,
-                            call_arguments: String::new(),
+                            call_arguments: None,
                         },
                     ));
                 }
@@ -564,7 +564,7 @@ mod tests {
                 Content::ToolCallReq {
                     call_id: "call_1".to_string(),
                     call_name: "get_weather".to_string(),
-                    call_arguments: String::new()
+                    call_arguments: None
                 }
             )]
         );
@@ -585,7 +585,7 @@ mod tests {
                 Content::ToolCallReq {
                     call_id: String::new(),
                     call_name: String::new(),
-                    call_arguments: "{\"area\":\"Shanghai\"}".to_string()
+                    call_arguments: Some("{\"area\":\"Shanghai\"}".to_string())
                 }
             )],
             "the raw arguments must be handed over; concatenation is the block layer's job"
@@ -615,7 +615,7 @@ mod tests {
             Content::ToolCallReq {
                 call_id: String::new(),
                 call_name: String::new(),
-                call_arguments: "{\"area\":\"Shanghai\"}".to_string()
+                call_arguments: Some("{\"area\":\"Shanghai\"}".to_string())
             },
             "the delta carries only its own fragment and names the block by output index"
         );
@@ -681,7 +681,8 @@ mod tests {
 
     #[test]
     fn an_assistant_turn_keeps_reasoning_text_and_tool_calls() {
-        let body = body_of(&model(), &[Message::new( Role::Assistant, vec![ Content::Reasoning { content: String::new(), signature: Some( serde_json::json!({ "id": "rs_1", "type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "需要先拿到清单"}] }) .to_string(), ), }, Content::Text { content: "先看目录".into(), }, Content::ToolCallReq { call_id: "call_1".into(), call_name: "m_fs__list_home".into(), call_arguments: "{}".into(), }, ], )], None,);
+        let body = body_of(&model(), &[Message::new( Role::Assistant, 
+            vec![ Content::Reasoning { content: String::new(), signature: Some(serde_json::json!({ "id": "rs_1", "type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "需要先拿到清单"}] }) .to_string(), ), }, Content::Text { content: "先看目录".into(), }, Content::ToolCallReq { call_id: "call_1".into(), call_name: "m_fs__list_home".into(), call_arguments: Some("{}".into()), }, ], )], None,);
         let input = body["input"].as_array().expect("input is an array");
         assert_eq!(input[0]["type"], serde_json::json!("reasoning"));
         assert_eq!(input[0]["id"], serde_json::json!("rs_1"));

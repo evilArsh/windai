@@ -119,7 +119,9 @@ impl Block {
         let Content::ToolCallReq { call_arguments, .. } = &mut self.content else {
             return false;
         };
-        call_arguments.push_str(fragment);
+        call_arguments
+            .get_or_insert_with(String::new)
+            .push_str(fragment);
         true
     }
 
@@ -208,7 +210,10 @@ impl Block {
                 call_name,
                 call_arguments,
                 ..
-            } => self.fill_call(call_id, call_name) | self.append_arguments(&call_arguments),
+            } => {
+                self.fill_call(call_id, call_name)
+                    | call_arguments.is_some_and(|arguments| self.append_arguments(&arguments))
+            }
             Content::Image { .. } | Content::File { .. } | Content::ToolCallRes { .. } => false,
         }
     }
@@ -316,7 +321,13 @@ impl BlockAbsorb {
                 call_id,
                 call_name,
                 call_arguments,
-            } => !call_id.is_empty() || !call_name.is_empty() || !call_arguments.is_empty(),
+            } => {
+                !call_id.is_empty()
+                    || !call_name.is_empty()
+                    || call_arguments
+                        .as_ref()
+                        .is_some_and(|arguments| !arguments.is_empty())
+            }
             Content::ToolCallRes { .. } => true,
         }
     }

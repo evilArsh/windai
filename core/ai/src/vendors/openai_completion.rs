@@ -112,7 +112,7 @@ impl ChatAdapter for OpenAICompletion {
                             id: call_id.clone(),
                             function: ChatCompletionMessageFunctionToolCallFunction {
                                 name: Some(call_name.clone()),
-                                arguments: Some(call_arguments.clone()),
+                                arguments: call_arguments.clone(),
                             },
                             r#type: String::from("function"),
                         },
@@ -241,10 +241,10 @@ fn response_of(data: &[u8]) -> Result<Message, AdapterError> {
                 ChatCompletionMessageToolCall::Function(tool) => (
                     tool.id,
                     tool.function.name.unwrap_or_default(),
-                    tool.function.arguments.unwrap_or_default(),
+                    tool.function.arguments,
                 ),
                 ChatCompletionMessageToolCall::Custom(tool) => {
-                    (tool.id, tool.custom.name, tool.custom.input)
+                    (tool.id, tool.custom.name, Some(tool.custom.input))
                 }
             };
             content.push(Content::ToolCallReq {
@@ -319,12 +319,7 @@ pub(crate) fn chunk_of(event: &Event) -> Result<Option<Delta>, AdapterError> {
         for chunk in delta.tool_calls.unwrap_or_default() {
             let (call_name, call_arguments) = chunk
                 .function
-                .map(|function| {
-                    (
-                        function.name.unwrap_or_default(),
-                        function.arguments.unwrap_or_default(),
-                    )
-                })
+                .map(|function| (function.name.unwrap_or_default(), function.arguments))
                 .unwrap_or_default();
             parts.push((
                 chunk.index,
@@ -502,7 +497,7 @@ mod tests {
                 vec![Content::ToolCallReq {
                     call_id: "call_1".into(),
                     call_name: "get_weather".into(),
-                    call_arguments: "{\"city\":\"SF\"}".into(),
+                    call_arguments: Some("{\"city\":\"SF\"}".into()),
                 }],
             )],
             None,
@@ -703,7 +698,7 @@ mod tests {
             &Content::ToolCallReq {
                 call_id: "call_1".to_string(),
                 call_name: "get_weather".to_string(),
-                call_arguments: String::new()
+                call_arguments: None
             }
         );
         assert_eq!(
@@ -711,7 +706,7 @@ mod tests {
             &Content::ToolCallReq {
                 call_id: String::new(),
                 call_name: String::new(),
-                call_arguments: "{\"city\":\"SF\"}".to_string()
+                call_arguments: Some("{\"city\":\"SF\"}".to_string())
             }
         );
     }
@@ -796,7 +791,7 @@ mod tests {
                 Content::ToolCallReq {
                     call_id: String::new(),
                     call_name: String::new(),
-                    call_arguments: "{\"city\"".to_string()
+                    call_arguments: Some("{\"city\"".to_string())
                 }
             )],
             "the tool index is the identity the block layer pairs by"
@@ -816,7 +811,7 @@ mod tests {
                     Content::ToolCallReq {
                         call_id: "call_1".into(),
                         call_name: "m_fs__list_home".into(),
-                        call_arguments: "{}".into(),
+                        call_arguments: Some("{}".into()),
                     },
                 ],
             )],
