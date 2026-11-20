@@ -12,6 +12,7 @@ pub enum TreeEvent {
     PhaseChanged {
         node: NodeId,
         to: Phase,
+        error: Option<String>,
     },
     Sealed {
         root: NodeId,
@@ -33,14 +34,15 @@ pub enum Event {
     },
     Enqueue {
         node: NodeId,
-        input: Vec<Content>,
+        input: Message,
     },
     Resume {
         node: NodeId,
     },
-    CancelRequest {
+    Abort {
         node: NodeId,
     },
+
     /// todo: 节点暂停, 现有Node property是否够
     Suspended {
         node: NodeId,
@@ -51,22 +53,25 @@ pub enum Event {
         job: JobId,
         result: Message,
     },
+    Aborted {
+        node: NodeId,
+        job: JobId,
+        result: Message,
+    },
     Failed {
         node: NodeId,
         job: Option<JobId>,
         error: String,
     },
+
+    Recovered {
+        node: NodeId,
+    },
+
     Partial {
         node: NodeId,
         job: JobId,
         delta: Vec<BlockDelta>,
-    },
-    Aborted {
-        node: NodeId,
-        job: JobId,
-    },
-    Recovered {
-        node: NodeId,
     },
 }
 
@@ -76,7 +81,7 @@ impl Event {
             Event::Spawn { parent, .. } => Some(*parent)?,
             Event::Enqueue { node, .. }
             | Event::Resume { node, .. }
-            | Event::CancelRequest { node, .. }
+            | Event::Abort { node, .. }
             | Event::Suspended { node, .. }
             | Event::Completed { node, .. }
             | Event::Failed { node, .. }
@@ -91,7 +96,7 @@ impl Event {
     }
 
     pub fn bypasses_entry_absorption(&self) -> bool {
-        matches!(self, Event::CancelRequest { .. } | Event::Recovered { .. })
+        matches!(self, Event::Abort { .. } | Event::Recovered { .. })
     }
 }
 

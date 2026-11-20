@@ -1,8 +1,6 @@
-// pub mod cancel;
 pub mod event;
 pub mod phase;
 pub mod reduce;
-// pub mod view;
 pub use phase::Phase;
 use std::collections::BTreeMap;
 use std::mem;
@@ -11,22 +9,11 @@ use wind_ai::{Content, Message};
 pub type NodeId = i64;
 pub type JobId = i64;
 
-// #[derive(
-//     Debug, Clone, Copy, PartialEq, Eq, strum::AsRefStr, strum::Display, Serialize, Deserialize,
-// )]
-// #[serde(rename_all = "snake_case")]
-// #[strum(serialize_all = "snake_case")]
-// pub enum TaskKind {
-//     Adapter(AdapterType),
-//     ToolCall,
-//     McpCall,
-// }
 
 pub struct Node {
     pub id: NodeId,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
-    pub route: Option<String>,
     pub phase: Phase,
     pub job: Option<JobId>,
     pub detached: bool,
@@ -34,10 +21,9 @@ pub struct Node {
     /// LLM 请求上下文
     pub contexts: Vec<Message>,
     /// 待消费列表
-    pub pending: Vec<Content>,
+    pub pending: Vec<Message>,
     /// 请求结果
     pub result: Option<Message>,
-    pub error: Option<String>,
 }
 
 pub struct Tree {
@@ -249,13 +235,13 @@ impl Tree {
         }
     }
 
-    pub(crate) fn push_pending(&mut self, id: NodeId, input: Vec<Content>) {
+    pub(crate) fn push_pending(&mut self, id: NodeId, input: Message) {
         if let Some(node) = self.node_mut(id) {
             node.pending.extend(input);
         }
     }
 
-    pub(crate) fn take_pending(&mut self, id: NodeId) -> Vec<Content> {
+    pub(crate) fn take_pending(&mut self, id: NodeId) -> Vec<Message> {
         self.node_mut(id)
             .map_or_else(Vec::new, |node| mem::take(&mut node.pending))
     }

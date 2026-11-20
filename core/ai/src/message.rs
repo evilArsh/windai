@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::fmt;
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
@@ -151,6 +152,16 @@ impl Content {
     }
 }
 
+impl fmt::Display for Content {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Content::Text { content } = self {
+            return f.write_str(content);
+        }
+        let json = serde_json::to_string(self).map_err(|_| fmt::Error)?;
+        f.write_str(&json)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Message {
     pub role: Role,
@@ -170,6 +181,21 @@ impl Message {
 
     pub fn push(&mut self, content: Content) {
         self.content.push(content);
+    }
+
+    /// 将所有 `content` 合并为一个 `vec![Content::Text(..)]` 文本数据
+    pub fn to_text_content(self, new_role: Role) -> Self {
+        let text = self
+            .content
+            .iter()
+            .map(|content| content.to_string())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Self {
+            role: new_role,
+            content: vec![Content::new_text(text)],
+            meta: self.meta,
+        }
     }
 }
 

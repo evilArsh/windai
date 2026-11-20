@@ -19,8 +19,6 @@ pub struct TaskContext {
     pub node: NodeId,
     pub job: JobId,
     pub cancel: CancellationToken,
-    // pub contexts: Option<Vec<Message>>,
-    // pub input: Vec<Content>,
 }
 
 pub struct Jobs {

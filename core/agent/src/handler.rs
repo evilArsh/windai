@@ -1,3 +1,5 @@
+use std::mem;
+
 use crate::error::{CoreError, Result};
 use crate::jobs::{Jobs, TaskContext};
 use crate::router::{Route, Router};
@@ -9,9 +11,6 @@ use wind_ai::Content;
 
 /// 事件循环最多积压的事件数
 const EVENT_CAPACITY: usize = 1024;
-
-/// 对外事件最多积压的事件数
-const NOTIFY_CAPACITY: usize = 256;
 
 #[derive(Clone)]
 pub struct AgentHandle {
@@ -47,7 +46,7 @@ impl AgentHandle {
 
     pub async fn cancel(&self, node: NodeId) -> Result<()> {
         self.event_tx
-            .send(Event::CancelRequest { node })
+            .send(Event::Abort { node })
             .await
             .map_err(|_| CoreError::Closed)
     }
@@ -171,7 +170,7 @@ impl Agent {
     }
 
     async fn launch(&mut self, node_id: NodeId) -> Vec<Event> {
-        let Some(node) = self.tree.node(node_id) else {
+        let Some(node) = self.tree.node_mut(node_id) else {
             log::error!("Launch failed, node {node_id} not found");
             return vec![];
         };
@@ -182,21 +181,15 @@ impl Agent {
                 error: format!("Launch failed, job_id of {node_id} not found"),
             }];
         };
-        let route = node.route.clone();
+        let input = mem::take(&mut node.pending);
+        let route = node.route.as_deref();
         let ctx = TaskContext {
             node: node_id,
             job: job_id,
             cancel: self.cancel.child_token(),
         };
-        let input = self.tree.take_pending(node_id);
 
-        let Some(node) = self.tree.node_mut(node_id) else {
-            return vec![];
-        };
-        match self
-            .router
-            .build(route.as_deref(), &mut node.contexts, input)
-        {
+        match self.router.build(route, &mut node.contexts, input) {
             Ok(task) => {
                 self.jobs.launch(ctx, task);
                 vec![]
@@ -212,33 +205,5 @@ impl Agent {
     }
 
     /// todo:  
-    fn notify(&self, event: TreeEvent) {
-        // match event {
-        //     TreeEvent::NodeCreated { node, parent } => self.dispatcher.notify(
-        //         &CORE_AGENT_SPAWN,
-        //         &observe_cx(self.topic_id, *node),
-        //         AgentSpawn {
-        //             instance_id: *node,
-        //             parent_id: *parent,
-        //             detached: self.tree.is_detached(*node),
-        //         },
-        //     ),
-        //     TreeEvent::PhaseChanged { node, to, detail } => {
-        //         self.dispatcher.notify(
-        //             &CORE_AGENT_STATUS,
-        //             &observe_cx(self.topic_id, *node),
-        //             AgentStatus {
-        //                 instance_id: *node,
-        //                 phase: to.as_str().to_owned(),
-        //                 detail: detail.clone(),
-        //             },
-        //         );
-        //     }
-        //     TreeEvent::Sealed { root } => self.dispatcher.notify(
-        //         &CORE_AGENT_SEALED,
-        //         &observe_cx(self.topic_id, *root),
-        //         AgentSealed { instance_id: *root },
-        //     ),
-        // }
-    }
+    fn notify(&self, _event: TreeEvent) {}
 }

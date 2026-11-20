@@ -1,4 +1,4 @@
-use super::Mode;
+use super::{Mode, ToolSchema};
 use crate::error::Result;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -14,7 +14,7 @@ pub trait Builtin: Send + Sync {
     }
 
     /// 参数 schema
-    fn parameters(&self) -> Option<Value> {
+    fn parameters(&self) -> Option<ToolSchema> {
         None
     }
 

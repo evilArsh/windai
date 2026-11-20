@@ -11,28 +11,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use wind_ai::{Adapter, Content, Message, Model, adapter_of};
 
-/// 一条 LLM 路由, 同时可作为工具声明给模型
 pub struct Route {
     pub name: String,
     pub model: Model,
-    /// 作为工具时的描述, 缺省时不声明
     pub description: Option<String>,
-    /// 作为工具时的参数 schema, 缺省时不声明
     pub input_schema: Option<Value>,
-    pub strict: Option<bool>,
-    /// 模型未指定时的调用模式
-    pub mode: Mode,
 }
 
 impl Route {
-    /// 描述与参数齐备时才成为工具
     fn spec(&self) -> Option<Spec> {
         Some(Spec {
             name: self.name.clone(),
             description: Some(self.description.clone()?),
             parameters: Some(self.input_schema.clone()?),
-            strict: self.strict,
-            mode: self.mode,
             source: Source::Route(self.name.clone()),
         })
     }
@@ -62,7 +53,7 @@ impl Router {
         if let Some(spec) = entry.spec()
             && let Err(error) = self.tools.register(spec)
         {
-            log::warn!("[router] tool {} is not declared: {error}", entry.name);
+            log::warn!("tool {} is not declared: {error}", entry.name);
         }
         self.entries.insert(entry.name.clone(), entry);
     }
@@ -75,7 +66,6 @@ impl Router {
         &self.tools
     }
 
-    /// 参数中的调用id与工具名, 参数已剥离调用模式
     fn build_tool_call(&self, input: &[Content]) -> Result<Box<dyn Task>> {
         let (call_id, call_name, arguments) = first_call(input)?;
         let spec = self
