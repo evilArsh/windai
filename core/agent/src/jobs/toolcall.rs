@@ -1,5 +1,5 @@
 use super::{Task, TaskContext};
-use crate::tool::builtin::Builtin;
+use crate::tool::Builtin;
 use crate::tree::event::Event;
 use serde_json::Value;
 use std::sync::Arc;

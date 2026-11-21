@@ -198,6 +198,7 @@ impl Agent {
         }
     }
 
-    /// todo:  
-    fn notify(&self, _event: TreeEvent) {}
+    fn notify(&self, event: TreeEvent) {
+        log::debug!("[Agent Event]\n{:?}", event);
+    }
 }
