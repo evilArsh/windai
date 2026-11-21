@@ -1,6 +1,7 @@
 use super::{
     JobId, Node, NodeId, Phase, Tree,
     event::{Effect, Event, TreeEvent},
+    has_tool_calls, has_tool_result,
 };
 use crate::tool::{self, Catalog, Mode, Source};
 use serde_json::{Value, json};
@@ -71,7 +72,7 @@ impl Tree {
                 if phase.is_terminal() {
                     if let Some(current) = self.node_mut(node) {
                         ensure_result(current, "aborted");
-                        current.take_pending();
+                        current.clear_pending();
                     }
                     return Vec::new();
                 }
@@ -323,17 +324,20 @@ impl Tree {
         error: Option<String>,
     ) -> Vec<Effect> {
         let mut parent = None;
+        let mut content = None;
         if let Some(current) = self.node_mut(node) {
             parent = current.parent;
             current.set_job(None);
             current.set_phase(phase);
             let fallback = error.clone().unwrap_or_else(|| phase.to_string());
             ensure_result(current, &fallback);
-            let dropped = current.take_pending();
-            if !dropped.is_empty() {
+            if phase.is_terminal() {
+                content = current.result.clone();
+            }
+            let dropped = current.clear_pending();
+            if dropped > 0 {
                 log::warn!(
-                    "[tree] {node} reached {phase:?} with {} pending message(s) dropped",
-                    dropped.len()
+                    "[tree] {node} reached {phase:?} with {dropped} pending message(s) dropped"
                 );
             }
         }
@@ -342,6 +346,9 @@ impl Tree {
             to: phase,
             error,
         })];
+        if let Some(content) = content {
+            effects.push(Effect::Publish(TreeEvent::Done { node, content }));
+        }
         if let Some(parent) = parent {
             effects.extend(self.resume(parent));
         }
@@ -370,19 +377,9 @@ impl Tree {
                 gathered.push(result);
             }
         }
-        gathered.sort_by_key(pending_rank);
-        // Role::User 合并为一条, 排在最后
-        let mut users = Vec::new();
         if let Some(node) = self.node_mut(node_id) {
             for message in gathered {
-                if message.role == Role::User {
-                    users.extend(message.content);
-                } else {
-                    node.push_pending(message);
-                }
-            }
-            if !users.is_empty() {
-                node.push_pending(Message::new(Role::User, users).to_text_content(Role::User));
+                node.push_pending(message);
             }
         }
         self.start_round(node_id)
@@ -410,10 +407,10 @@ impl Tree {
         };
         if current.phase.is_terminal() {
             ensure_result(current, "aborted");
-            current.take_pending();
+            current.clear_pending();
             return Vec::new();
         }
-        current.take_pending();
+        current.clear_pending();
         // 有存活任务的节点等任务上报 Event::Aborted 后落定
         if current.phase.has_live_job()
             && let Some(job) = current.job
@@ -450,36 +447,6 @@ fn ensure_result(node: &mut Node, fallback: &str) {
     }
 }
 
-fn has_tool_result(message: &Message) -> bool {
-    message.role == Role::Tool
-        && message
-            .content
-            .iter()
-            .all(|content| matches!(content, Content::ToolCallRes { .. }))
-}
-
-// fn tool_result_of(message: Message) -> Vec<Content> {
-//     if message.role == Role::Tool {
-//         message
-//             .content
-//             .into_iter()
-//             .filter_map(|content| match content {
-//                 Content::ToolCallRes { .. } => Some(content),
-//                 _ => None,
-//             })
-//             .collect()
-//     } else {
-//         vec![]
-//     }
-// }
-
-fn has_tool_calls(message: &Message) -> bool {
-    message
-        .content
-        .iter()
-        .all(|content| matches!(content, Content::ToolCallReq { .. }))
-}
-
 fn tool_calls_of(message: &Message) -> Vec<(&str, &str, Option<&str>)> {
     message
         .content
@@ -501,17 +468,4 @@ fn tool_calls_of(message: &Message) -> Vec<(&str, &str, Option<&str>)> {
 
 fn running_marker(call_id: &str) -> Value {
     json!({ "status": format!("the task {call_id} is running in the background") })
-}
-
-/// 待消费顺序: ToolCallReq, ToolCallRes, 其它, Role::User
-fn pending_rank(message: &Message) -> u8 {
-    if has_tool_calls(message) {
-        0
-    } else if has_tool_result(message) {
-        1
-    } else if message.role == Role::User {
-        3
-    } else {
-        2
-    }
 }

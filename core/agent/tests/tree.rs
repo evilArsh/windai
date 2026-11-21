@@ -351,3 +351,42 @@ fn recovered_running_node_gets_an_aborted_result() {
     assert!(tree.is_quiescent());
     assert!(sealed(&effects));
 }
+
+#[test]
+fn done_event_carries_the_final_message() {
+    let catalog = Catalog::new();
+    let mut tree = Tree::new();
+    let root = spawn(&mut tree, &catalog);
+
+    let effects = complete(&mut tree, &catalog, root);
+
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Publish(TreeEvent::Done { node, content })
+            if *node == root && content == &assistant("done")
+    )));
+}
+
+#[test]
+fn failure_does_not_emit_done() {
+    let catalog = Catalog::new();
+    let mut tree = Tree::new();
+    let root = spawn(&mut tree, &catalog);
+    let job = tree.node(root).unwrap().job.unwrap();
+
+    let effects = tree.reduce(
+        Event::Failed {
+            node: root,
+            job: Some(job),
+            error: "boom".to_string(),
+        },
+        &catalog,
+    );
+
+    assert_eq!(tree.node(root).unwrap().phase, Phase::Failed);
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Publish(TreeEvent::Done { .. })))
+    );
+}

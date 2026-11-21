@@ -5,7 +5,7 @@ use crate::jobs::llm::messages_of;
 pub use phase::Phase;
 use std::collections::BTreeMap;
 use std::mem;
-use wind_ai::{Content, Message};
+use wind_ai::{Content, Message, Role};
 pub type NodeId = i64;
 pub type JobId = i64;
 
@@ -44,7 +44,26 @@ impl Node {
     }
 
     pub(crate) fn take_pending(&mut self) -> Vec<Message> {
-        mem::take(&mut self.pending)
+        let mut messages = mem::take(&mut self.pending);
+        messages.sort_by_key(pending_rank);
+        // Role::User 合并为一条, 排在最后
+        let mut users = Vec::new();
+        messages.retain_mut(|message| {
+            if message.role == Role::User {
+                users.append(&mut message.content);
+                false
+            } else {
+                true
+            }
+        });
+        if !users.is_empty() {
+            messages.push(Message::new(Role::User, users).to_text_content(Role::User));
+        }
+        messages
+    }
+
+    pub(crate) fn clear_pending(&mut self) -> usize {
+        mem::take(&mut self.pending).len()
     }
 
     pub(crate) fn push_result(&mut self, output: Message) {
@@ -241,5 +260,103 @@ impl Tree {
     pub(crate) fn next_node_id(&mut self) -> NodeId {
         self.node_seq += 1;
         self.node_seq
+    }
+}
+
+fn has_tool_result(message: &Message) -> bool {
+    message.role == Role::Tool
+        && message
+            .content
+            .iter()
+            .all(|content| matches!(content, Content::ToolCallRes { .. }))
+}
+
+fn has_tool_calls(message: &Message) -> bool {
+    message
+        .content
+        .iter()
+        .all(|content| matches!(content, Content::ToolCallReq { .. }))
+}
+
+/// 待消费顺序: ToolCallReq, ToolCallRes, 其它, Role::User
+fn pending_rank(message: &Message) -> u8 {
+    if has_tool_calls(message) {
+        0
+    } else if has_tool_result(message) {
+        1
+    } else if message.role == Role::User {
+        3
+    } else {
+        2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node_with_pending(pending: Vec<Message>) -> Node {
+        Node {
+            id: 0,
+            parent: None,
+            children: Vec::new(),
+            route: None,
+            phase: Phase::Running,
+            job: None,
+            detached: false,
+            contexts: Vec::new(),
+            pending,
+            result: None,
+        }
+    }
+
+    fn user(text: &str) -> Message {
+        Message::new(Role::User, vec![Content::new_text(text)])
+    }
+
+    #[test]
+    fn take_pending_orders_tool_messages_before_user_input() {
+        let mut node = node_with_pending(vec![
+            user("mid-run"),
+            Message::new(
+                Role::Tool,
+                vec![Content::new_tool_result("call-1", serde_json::json!("ok"))],
+            ),
+            Message::new(
+                Role::Assistant,
+                vec![Content::ToolCallReq {
+                    call_id: "call-1".to_string(),
+                    call_name: "worker".to_string(),
+                    call_arguments: Some("{}".to_string()),
+                }],
+            ),
+        ]);
+
+        let messages = node.take_pending();
+
+        assert_eq!(messages.len(), 3);
+        assert!(has_tool_calls(&messages[0]));
+        assert!(has_tool_result(&messages[1]));
+        assert_eq!(messages[2].role, Role::User);
+        assert!(node.pending.is_empty());
+    }
+
+    #[test]
+    fn take_pending_merges_user_messages() {
+        let mut node = node_with_pending(vec![user("a"), user("b")]);
+
+        let messages = node.take_pending();
+
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, Role::User);
+        assert_eq!(messages[0].content, vec![Content::new_text("a\n\nb")]);
+    }
+
+    #[test]
+    fn clear_pending_drops_messages_without_reordering() {
+        let mut node = node_with_pending(vec![user("a"), user("b")]);
+
+        assert_eq!(node.clear_pending(), 2);
+        assert!(node.pending.is_empty());
     }
 }

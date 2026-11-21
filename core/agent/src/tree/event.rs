@@ -21,6 +21,10 @@ pub enum TreeEvent {
         node: NodeId,
         delta: Vec<BlockDelta>,
     },
+    Done {
+        node: NodeId,
+        content: Message,
+    },
 }
 
 #[derive(Debug)]
@@ -43,7 +47,6 @@ pub enum Event {
         node: NodeId,
     },
 
-    /// todo: 节点暂停, 现有Node property是否够
     Suspended {
         node: NodeId,
         job: JobId,
@@ -102,7 +105,6 @@ impl Event {
 
 #[derive(Debug)]
 pub enum Effect {
-    // Persist
     Launch { node: NodeId },
     Stop { node: NodeId, job: JobId },
     Publish(TreeEvent),
