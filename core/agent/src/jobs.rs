@@ -34,6 +34,7 @@ impl Jobs {
         }
     }
 
+    // todo: panic 兜底
     pub fn launch(&self, ctx: TaskContext, task: Box<dyn Task>) {
         let node = ctx.node;
         let job = ctx.job;
@@ -46,12 +47,7 @@ impl Jobs {
             .insert((node, job), ctx.cancel.clone());
 
         tokio::spawn(async move {
-            let cancel = ctx.cancel.clone();
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => (),
-                _ = task.run(ctx, event_tx) => (),
-            };
+            task.run(ctx, event_tx).await;
             running
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())

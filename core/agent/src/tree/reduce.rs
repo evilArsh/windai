@@ -1,5 +1,5 @@
 use super::{
-    JobId, NodeId, Phase, Tree,
+    JobId, Node, NodeId, Phase, Tree,
     event::{Effect, Event, TreeEvent},
 };
 use crate::tool::{self, Catalog, Mode, Source};
@@ -59,46 +59,27 @@ impl Tree {
                 if !current.phase.is_terminal() {
                     return Vec::new();
                 }
-                let new_phase = Phase::Running;
-                current.set_phase(new_phase);
-                let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
-                    node,
-                    to: new_phase,
-                    error: None,
-                })];
-                effects.push(Effect::Launch { node });
-                effects
+                self.start_round(node)
             }
 
             Event::Resume { node } => self.resume(node),
 
             Event::Abort { node } => {
-                let Some(current) = self.node(node) else {
+                let Some(phase) = self.node(node).map(|node| node.phase) else {
                     return Vec::new();
                 };
-                if current.phase.is_terminal() {
+                if phase.is_terminal() {
+                    if let Some(current) = self.node_mut(node) {
+                        ensure_result(current, "aborted");
+                        current.take_pending();
+                    }
                     return Vec::new();
                 }
                 let mut effects = Vec::new();
                 for id in self.subtree_post_order(node) {
-                    let Some(current) = self.node_mut(id) else {
-                        continue;
-                    };
-                    if current.phase.is_terminal() {
-                        continue;
-                    }
-                    let job = current.job;
-                    current.set_job(None);
-                    current.set_phase(Phase::Aborted);
-                    effects.push(Effect::Publish(TreeEvent::PhaseChanged {
-                        node: id,
-                        to: Phase::Aborted,
-                        error: None,
-                    }));
-                    if let Some(job) = job {
-                        effects.push(Effect::Stop { node: id, job });
-                    }
+                    effects.extend(self.abort_node(id));
                 }
+                effects.extend(self.reenter_parent_if_ready(node));
                 effects
             }
 
@@ -120,35 +101,26 @@ impl Tree {
             }
 
             Event::Completed { node, job, result } => {
-                self.completed(node, job, result, catalog, Phase::Done)
+                self.completed(node, job, result, catalog, Phase::Done, None)
             }
 
             Event::Failed { node, job, error } => {
                 let phase = Phase::Failed;
                 match job {
-                    None => {
-                        if let Some(current) = self.node_mut(node) {
-                            current.set_job(None);
-                            current.set_phase(phase);
-                        }
-                        vec![Effect::Publish(TreeEvent::PhaseChanged {
-                            node,
-                            to: phase,
-                            error: Some(error),
-                        })]
-                    }
+                    None => self.finish_terminal(node, phase, Some(error)),
                     Some(job) => self.completed(
                         node,
                         job,
-                        Message::new(Role::Assistant, vec![Content::new_text(error)]),
+                        Message::new(Role::Assistant, vec![Content::new_text(error.clone())]),
                         catalog,
                         phase,
+                        Some(error),
                     ),
                 }
             }
 
             Event::Aborted { node, job, result } => {
-                self.completed(node, job, result, catalog, Phase::Aborted)
+                self.completed(node, job, result, catalog, Phase::Aborted, None)
             }
 
             Event::Partial { node, job, delta } => {
@@ -166,7 +138,7 @@ impl Tree {
                     .node(node)
                     .is_some_and(|node| matches!(node.phase, Phase::Running) && node.job.is_none());
                 if needs_abort {
-                    self.finish_terminal(node, Phase::Aborted)
+                    self.finish_terminal(node, Phase::Aborted, None)
                 } else {
                     let effects = self.resume(node);
                     if effects.is_empty() {
@@ -183,12 +155,21 @@ impl Tree {
         &mut self,
         node: NodeId,
         job: JobId,
-        result: Message,
+        mut result: Message,
         catalog: &Catalog,
         final_phase: Phase,
+        error: Option<String>,
     ) -> Vec<Effect> {
+        if final_phase != Phase::Done
+            && result
+                .content
+                .iter()
+                .any(|content| matches!(content, Content::ToolCallReq { .. }))
+        {
+            result = result.to_text_content(Role::Assistant);
+        }
         // 返回 toolcall 表示节点运行未结束,需要继续执行工具调用
-        if has_tool_calls(&result) {
+        if final_phase == Phase::Done && has_tool_calls(&result) {
             if !self
                 .node(node)
                 .is_some_and(|current| current.accepts_report(job))
@@ -234,21 +215,13 @@ impl Tree {
             }
         } else {
             current.push_context(result.clone());
-            // todo 优化?,不存副本,设置标志位,从contexts取last
-            // 该节点的运行结果, 父节点取
             current.push_result(result);
         }
-        if !current.pending.is_empty() {
-            vec![
-                Effect::Publish(TreeEvent::PhaseChanged {
-                    node,
-                    to: Phase::Running,
-                    error: None,
-                }),
-                Effect::Launch { node },
-            ]
+        let continue_round = final_phase == Phase::Done && !current.pending.is_empty();
+        if continue_round {
+            self.start_round(node)
         } else {
-            self.finish_terminal(node, final_phase)
+            self.finish_terminal(node, final_phase, error)
         }
     }
 
@@ -343,17 +316,31 @@ impl Tree {
         ));
     }
 
-    fn finish_terminal(&mut self, node: NodeId, phase: Phase) -> Vec<Effect> {
+    fn finish_terminal(
+        &mut self,
+        node: NodeId,
+        phase: Phase,
+        error: Option<String>,
+    ) -> Vec<Effect> {
         let mut parent = None;
         if let Some(current) = self.node_mut(node) {
             parent = current.parent;
             current.set_job(None);
             current.set_phase(phase);
+            let fallback = error.clone().unwrap_or_else(|| phase.to_string());
+            ensure_result(current, &fallback);
+            let dropped = current.take_pending();
+            if !dropped.is_empty() {
+                log::warn!(
+                    "[tree] {node} reached {phase:?} with {} pending message(s) dropped",
+                    dropped.len()
+                );
+            }
         }
         let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
             node,
             to: phase,
-            error: None,
+            error,
         })];
         if let Some(parent) = parent {
             effects.extend(self.resume(parent));
@@ -386,7 +373,6 @@ impl Tree {
         gathered.sort_by_key(pending_rank);
         // Role::User 合并为一条, 排在最后
         let mut users = Vec::new();
-        let job = self.next_job_id();
         if let Some(node) = self.node_mut(node_id) {
             for message in gathered {
                 if message.role == Role::User {
@@ -398,17 +384,53 @@ impl Tree {
             if !users.is_empty() {
                 node.push_pending(Message::new(Role::User, users).to_text_content(Role::User));
             }
-            node.set_job(Some(job));
-            node.set_phase(Phase::Running);
+        }
+        self.start_round(node_id)
+    }
+
+    fn start_round(&mut self, node: NodeId) -> Vec<Effect> {
+        let job = self.next_job_id();
+        if let Some(current) = self.node_mut(node) {
+            current.set_job(Some(job));
+            current.set_phase(Phase::Running);
         }
         vec![
             Effect::Publish(TreeEvent::PhaseChanged {
-                node: node_id,
+                node,
                 to: Phase::Running,
                 error: None,
             }),
-            Effect::Launch { node: node_id },
+            Effect::Launch { node },
         ]
+    }
+
+    fn abort_node(&mut self, node: NodeId) -> Vec<Effect> {
+        let Some(current) = self.node_mut(node) else {
+            return Vec::new();
+        };
+        if current.phase.is_terminal() {
+            ensure_result(current, "aborted");
+            current.take_pending();
+            return Vec::new();
+        }
+        current.take_pending();
+        // 有存活任务的节点等任务上报 Event::Aborted 后落定
+        if current.phase.has_live_job()
+            && let Some(job) = current.job
+        {
+            return vec![Effect::Stop { node, job }];
+        }
+        current.set_job(None);
+        current.set_phase(Phase::Aborted);
+        current.push_result(Message::new(
+            Role::Assistant,
+            vec![Content::new_text("aborted")],
+        ));
+        vec![Effect::Publish(TreeEvent::PhaseChanged {
+            node,
+            to: Phase::Aborted,
+            error: None,
+        })]
     }
 
     fn reenter_parent_if_ready(&mut self, child: NodeId) -> Vec<Effect> {
@@ -416,6 +438,15 @@ impl Tree {
             return Vec::new();
         };
         self.resume(parent)
+    }
+}
+
+fn ensure_result(node: &mut Node, fallback: &str) {
+    if node.result.is_none() {
+        node.push_result(Message::new(
+            Role::Assistant,
+            vec![Content::new_text(fallback)],
+        ));
     }
 }
 

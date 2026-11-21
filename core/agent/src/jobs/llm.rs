@@ -83,10 +83,25 @@ impl LlmTask {
             let mut chunks: Pin<
                 Box<dyn Stream<Item = std::result::Result<Chunk, ProviderError>> + Send + '_>,
             > = if streaming {
-                Box::pin(adapter.once_stream(&model, self.body).await?)
+                let chunks = tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => {
+                        yield LlmEvent::Finish(absorber.finish().into());
+                        return
+                    },
+                    chunks = adapter.once_stream(&model, self.body) => chunks,
+                };
+                Box::pin(chunks?)
             } else {
-                let message = adapter.once(&model, self.body).await?;
-                Box::pin(stream::iter([Ok(Chunk::Full(message)), Ok(Chunk::Done)]))
+                let message = tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => {
+                        yield LlmEvent::Finish(absorber.finish().into());
+                        return
+                    },
+                    message = adapter.once(&model, self.body) => message,
+                };
+                Box::pin(stream::iter([Ok(Chunk::Full(message?)), Ok(Chunk::Done)]))
             };
             loop {
                 tokio::select! {
@@ -132,6 +147,7 @@ impl Task for LlmTask {
     async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
         let node = ctx.node;
         let job = ctx.job;
+        let cancel = ctx.cancel.clone();
 
         let mut events = Box::pin(self.run_inner(ctx));
         let mut result = None;
@@ -164,7 +180,12 @@ impl Task for LlmTask {
             return;
         };
         if let Some(result) = result {
-            let _ = event_tx.send(Event::Completed { node, job, result }).await;
+            let event = if cancel.is_cancelled() {
+                Event::Aborted { node, job, result }
+            } else {
+                Event::Completed { node, job, result }
+            };
+            let _ = event_tx.send(event).await;
         };
     }
 }
