@@ -24,7 +24,7 @@ impl Tree {
     fn reduce_inner(&mut self, event: Event, catalog: &Catalog) -> Vec<Effect> {
         if !event.bypasses_entry_absorption()
             && let Some(node) = event.node()
-            && self.phase(node).is_some_and(Phase::is_terminal)
+            && self.node(node).is_some_and(|node| node.phase.is_terminal())
             && !event.reopens()
         {
             return Vec::new();
@@ -42,7 +42,9 @@ impl Tree {
                     return Vec::new();
                 };
                 let job = self.next_job_id();
-                self.set_job(child_id, Some(job));
+                if let Some(node) = self.node_mut(child_id) {
+                    node.set_job(Some(job));
+                }
                 vec![
                     Effect::Publish(TreeEvent::NodeCreated {
                         node: child_id,
@@ -53,40 +55,50 @@ impl Tree {
             }
 
             Event::Enqueue { node, input } => {
-                self.push_pending(node, input);
-                if self.phase(node).is_none() {
+                let Some(current) = self.node_mut(node) else {
                     log::warn!("[tree] enqueue for unknown node ignored: {node}");
                     return Vec::new();
+                };
+                current.push_pending(input);
+                if !current.phase.is_terminal() {
+                    return Vec::new();
                 }
-                if self.phase(node).is_some_and(Phase::is_terminal) {
-                    return self.resume(node);
-                }
-                Vec::new()
+                let new_phase = Phase::Running;
+                current.set_phase(new_phase);
+                let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
+                    node,
+                    to: new_phase,
+                    error: None,
+                })];
+                effects.extend(self.resume(node));
+                effects
             }
 
             Event::Resume { node } => self.resume(node),
 
             Event::Abort { node } => {
-                let Some(node) = self.node(node) else {
+                let Some(current) = self.node(node) else {
                     return Vec::new();
                 };
-                if node.phase.is_terminal() {
+                if current.phase.is_terminal() {
                     return Vec::new();
                 }
                 let mut effects = Vec::new();
-                for id in self.subtree_post_order(node.id) {
-                    if self.phase(id).is_some_and(Phase::is_terminal) {
+                for id in self.subtree_post_order(node) {
+                    let Some(current) = self.node_mut(id) else {
+                        continue;
+                    };
+                    if current.phase.is_terminal() {
                         continue;
                     }
-                    self.set_job(id, None);
-                    self.set_phase(id, Phase::Cancelled);
+                    let job = current.job;
+                    current.set_job(None);
+                    current.set_phase(Phase::Cancelled);
                     effects.push(Effect::Publish(TreeEvent::PhaseChanged {
                         node: id,
                         to: Phase::Cancelled,
                         error: None,
                     }));
-
-                    let job = self.job_of(id);
                     if let Some(job) = job {
                         effects.push(Effect::Stop { node: id, job });
                     }
@@ -99,8 +111,10 @@ impl Tree {
                 if !self.accepts_job_report(node, job) {
                     return Vec::new();
                 }
-                self.set_job(node, None);
-                self.set_phase(node, Phase::Suspended);
+                if let Some(current) = self.node_mut(node) {
+                    current.set_job(None);
+                    current.set_phase(Phase::Suspended);
+                }
                 vec![Effect::Publish(TreeEvent::PhaseChanged {
                     node,
                     to: Phase::Suspended,
@@ -114,23 +128,26 @@ impl Tree {
 
             Event::Failed { node, job, error } => {
                 let phase = Phase::Failed;
-                let Some(job) = job else {
-                    self.set_job(node, None);
-                    self.set_phase(node, phase);
-                    vec![Effect::Publish(TreeEvent::PhaseChanged {
+                match job {
+                    None => {
+                        if let Some(current) = self.node_mut(node) {
+                            current.set_job(None);
+                            current.set_phase(phase);
+                        }
+                        vec![Effect::Publish(TreeEvent::PhaseChanged {
+                            node,
+                            to: phase,
+                            error: Some(error),
+                        })]
+                    }
+                    Some(job) => self.completed(
                         node,
-                        to: phase,
-                        error: Some(error),
-                    })];
-                    return vec![];
-                };
-                self.completed(
-                    node,
-                    job,
-                    Message::new(Role::Assistant, vec![Content::new_text(error)]),
-                    catalog,
-                    phase,
-                )
+                        job,
+                        Message::new(Role::Assistant, vec![Content::new_text(error)]),
+                        catalog,
+                        phase,
+                    ),
+                }
             }
 
             Event::Aborted { node, job, result } => {
@@ -145,19 +162,17 @@ impl Tree {
             }
 
             Event::Recovered { node } => {
-                let disposition = match self.phase(node) {
-                    Some(Phase::Running) if self.job_of(node).is_none() => Some(Phase::Aborted),
-                    _ => None,
-                };
-                match disposition {
-                    Some(phase) => self.finish_terminal(node, phase),
-                    None => {
-                        let effects = self.resume(node);
-                        if effects.is_empty() {
-                            self.reenter_parent_if_ready(node)
-                        } else {
-                            effects
-                        }
+                let needs_abort = self
+                    .node(node)
+                    .is_some_and(|node| matches!(node.phase, Phase::Running) && node.job.is_none());
+                if needs_abort {
+                    self.finish_terminal(node, Phase::Aborted)
+                } else {
+                    let effects = self.resume(node);
+                    if effects.is_empty() {
+                        self.reenter_parent_if_ready(node)
+                    } else {
+                        effects
                     }
                 }
             }
@@ -172,7 +187,7 @@ impl Tree {
         catalog: &Catalog,
         final_phase: Phase,
     ) -> Vec<Effect> {
-        if self.job_of(node) != Some(job) {
+        if !self.node(node).is_some_and(|node| node.job == Some(job)) {
             return Vec::new();
         }
         if !self.accepts_job_report(node, job) {
@@ -187,8 +202,10 @@ impl Tree {
                 effects
                     .extend(self.dispatch_tool_call(node, call_id, call_name, arguments, catalog));
             }
-            self.push_pending(node, result);
-            self.set_phase(node, phase);
+            if let Some(current) = self.node_mut(node) {
+                current.push_pending(result);
+                current.set_phase(phase);
+            }
             effects.push(Effect::Publish(TreeEvent::PhaseChanged {
                 node,
                 to: phase,
@@ -197,18 +214,22 @@ impl Tree {
 
             effects
         } else if has_tool_result(&result) {
-            if self.is_detached(node) {
-                // detached 型 tool call 结果组装为普通 Text 结果, 作为下一轮的输入
-                self.push_result(node, result.to_text_content(Role::User));
-            } else {
-                self.push_result(node, result);
+            if let Some(current) = self.node_mut(node) {
+                if current.detached {
+                    // detached 型 tool call 结果组装为普通 Text 结果, 作为下一轮的输入
+                    current.push_result(result.to_text_content(Role::User));
+                } else {
+                    current.push_result(result);
+                }
             }
             self.finish_terminal(node, final_phase)
         } else {
-            self.push_context(node, result.clone());
-            // todo 优化?,不存副本,设置标志位,从contexts取last
-            // 该节点的运行结果, 父节点取
-            self.push_result(node, result);
+            if let Some(current) = self.node_mut(node) {
+                current.push_context(result.clone());
+                // todo 优化?,不存副本,设置标志位,从contexts取last
+                // 该节点的运行结果, 父节点取
+                current.push_result(result);
+            }
             self.finish_terminal(node, final_phase)
         }
     }
@@ -286,7 +307,9 @@ impl Tree {
             return Vec::new();
         };
         let job = self.next_job_id();
-        self.set_job(child, Some(job));
+        if let Some(current) = self.node_mut(child) {
+            current.set_job(Some(job));
+        }
         vec![
             Effect::Publish(TreeEvent::NodeCreated {
                 node: child,
@@ -300,15 +323,17 @@ impl Tree {
         let Some(current) = self.node_mut(node) else {
             return;
         };
-        current.pending.push(Message::new(
+        current.push_pending(Message::new(
             Role::Tool,
             vec![Content::new_tool_result(call_id, content)],
         ));
     }
 
     fn finish_terminal(&mut self, node: NodeId, phase: Phase) -> Vec<Effect> {
-        self.set_job(node, None);
-        self.set_phase(node, phase);
+        if let Some(current) = self.node_mut(node) {
+            current.set_job(None);
+            current.set_phase(phase);
+        }
         let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
             node,
             to: phase,
@@ -319,13 +344,16 @@ impl Tree {
     }
 
     fn accepts_job_report(&self, node: NodeId, job: JobId) -> bool {
-        self.job_of(node) == Some(job) && matches!(self.phase(node), Some(Phase::Running))
+        self.node(node)
+            .is_some_and(|node| node.job == Some(job) && matches!(node.phase, Phase::Running))
     }
 
     fn start_round(&mut self, node: NodeId) -> Vec<Effect> {
         let job = self.next_job_id();
-        self.set_job(node, Some(job));
-        self.set_phase(node, Phase::Running);
+        if let Some(current) = self.node_mut(node) {
+            current.set_job(Some(job));
+            current.set_phase(Phase::Running);
+        }
         vec![
             Effect::Publish(TreeEvent::PhaseChanged {
                 node,
@@ -338,17 +366,43 @@ impl Tree {
 
     fn resume(&mut self, node_id: NodeId) -> Vec<Effect> {
         let Some(node) = self.node(node_id) else {
-            log::warn!("Resume node {node_id} not existed!");
-            return vec![];
+            log::warn!("[tree] resume unknown node ignored: {node_id}");
+            return Vec::new();
         };
-        if !self.all_children_terminal(node.id) {
+        let children = node.children.clone();
+        let ready = matches!(node.phase, Phase::Awaiting) && !node.pending.is_empty();
+        if !ready || !self.all_children_terminal(node_id) {
             return Vec::new();
         }
-        // todo: 将所有已完成的子节点的result取出,并设置成本node的pending列表,然后开启下一轮
-        // 1. 需要排序: ToolCallReq 一定排在前面, ToolCallRes 其次,其它排在后面,位置随意
-        // 2. detached 节点如果也完成了,也将result数据take并放到pending列表,否则忽略这种类型的节点数据
-        // 3. 将所有Role::User消息合并,并放到最后
-        self.start_round(node.id)
+
+        let mut gathered: Vec<Message> = Vec::new();
+        for child in children {
+            let Some(node) = self.node_mut(child) else {
+                continue;
+            };
+            if node.phase.is_terminal()
+                && let Some(result) = node.take_result()
+            {
+                gathered.push(result);
+            }
+        }
+        gathered.sort_by_key(pending_rank);
+        // Role::User 合并为一条, 排在最后
+        let mut users = Vec::new();
+        if let Some(node) = self.node_mut(node_id) {
+            for message in gathered {
+                if message.role == Role::User {
+                    users.extend(message.content);
+                } else {
+                    node.push_pending(message);
+                }
+            }
+            if !users.is_empty() {
+                node.push_pending(Message::new(Role::User, users).to_text_content(Role::User));
+            }
+        }
+
+        self.start_round(node_id)
     }
 
     fn reenter_parent_if_ready(&mut self, child: NodeId) -> Vec<Effect> {
@@ -367,20 +421,20 @@ fn has_tool_result(message: &Message) -> bool {
             .all(|content| matches!(content, Content::ToolCallRes { .. }))
 }
 
-fn tool_result_of(message: Message) -> Vec<Content> {
-    if message.role == Role::Tool {
-        message
-            .content
-            .into_iter()
-            .filter_map(|content| match content {
-                Content::ToolCallRes { .. } => Some(content),
-                _ => None,
-            })
-            .collect()
-    } else {
-        vec![]
-    }
-}
+// fn tool_result_of(message: Message) -> Vec<Content> {
+//     if message.role == Role::Tool {
+//         message
+//             .content
+//             .into_iter()
+//             .filter_map(|content| match content {
+//                 Content::ToolCallRes { .. } => Some(content),
+//                 _ => None,
+//             })
+//             .collect()
+//     } else {
+//         vec![]
+//     }
+// }
 
 fn has_tool_calls(message: &Message) -> bool {
     message
@@ -410,4 +464,17 @@ fn tool_calls_of(message: &Message) -> Vec<(&str, &str, Option<&str>)> {
 
 fn running_marker(call_id: &str) -> Value {
     json!({ "status": format!("the task {call_id} is running in the background") })
+}
+
+/// 待消费顺序: ToolCallReq, ToolCallRes, 其它, Role::User
+fn pending_rank(message: &Message) -> u8 {
+    if has_tool_calls(message) {
+        0
+    } else if has_tool_result(message) {
+        1
+    } else if message.role == Role::User {
+        3
+    } else {
+        2
+    }
 }

@@ -1,5 +1,3 @@
-use std::mem;
-
 use crate::error::{CoreError, Result};
 use crate::jobs::{Jobs, TaskContext};
 use crate::router::{Route, Router};
@@ -177,7 +175,7 @@ impl Agent {
                 error: format!("Launch failed, job_id of {node_id} not found"),
             }];
         };
-        let input = mem::take(&mut node.pending);
+        let input = node.take_pending();
         let route = node.route.as_deref();
         let ctx = TaskContext {
             node: node_id,

@@ -16,6 +16,7 @@ pub struct Node {
     pub route: Option<String>,
     pub phase: Phase,
     pub job: Option<JobId>,
+    /// 后台节点
     pub detached: bool,
 
     /// LLM 请求上下文
@@ -24,6 +25,35 @@ pub struct Node {
     pub pending: Vec<Message>,
     /// 请求结果
     pub result: Option<Message>,
+}
+impl Node {
+    pub(crate) fn set_phase(&mut self, phase: Phase) {
+        self.phase = phase;
+    }
+
+    pub(crate) fn set_job(&mut self, job: Option<JobId>) {
+        self.job = job;
+    }
+
+    pub(crate) fn push_context(&mut self, message: Message) {
+        self.contexts.push(message);
+    }
+
+    pub(crate) fn push_pending(&mut self, input: Message) {
+        self.pending.push(input);
+    }
+
+    pub(crate) fn take_pending(&mut self) -> Vec<Message> {
+        mem::take(&mut self.pending)
+    }
+
+    pub(crate) fn push_result(&mut self, output: Message) {
+        self.result = Some(output);
+    }
+
+    pub(crate) fn take_result(&mut self) -> Option<Message> {
+        self.result.take()
+    }
 }
 
 pub struct Tree {
@@ -62,14 +92,6 @@ impl Tree {
         self.nodes.get_mut(&id)
     }
 
-    pub fn phase(&self, id: NodeId) -> Option<&Phase> {
-        self.node(id).map(|node| &node.phase)
-    }
-
-    pub fn job_of(&self, id: NodeId) -> Option<JobId> {
-        self.node(id).and_then(|node| node.job)
-    }
-
     pub fn root(&self) -> Option<NodeId> {
         self.root
     }
@@ -84,11 +106,6 @@ impl Tree {
             .all(|node| node.phase.is_terminal() && node.pending.is_empty())
     }
 
-    /// 后台节点
-    pub fn is_detached(&self, id: NodeId) -> bool {
-        self.node(id).is_some_and(|node| node.detached)
-    }
-
     /// 后台节点以外的全部同步子节点
     pub fn barrier_children(&self, id: NodeId) -> Vec<NodeId> {
         let Some(node) = self.node(id) else {
@@ -97,16 +114,15 @@ impl Tree {
         node.children
             .iter()
             .copied()
-            .filter(|child| !self.is_detached(*child))
+            .filter(|child| self.node(*child).is_none_or(|node| !node.detached))
             .collect()
     }
 
     pub fn all_children_terminal(&self, id: NodeId) -> bool {
-        let barrier = self.barrier_children(id);
-        !barrier.is_empty()
-            && barrier
-                .iter()
-                .all(|child| self.phase(*child).is_none_or(Phase::is_terminal))
+        self.barrier_children(id).iter().all(|child| {
+            self.node(*child)
+                .is_none_or(|node| node.phase.is_terminal())
+        })
     }
 
     pub fn subtree_post_order(&self, root: NodeId) -> Vec<NodeId> {
@@ -205,18 +221,6 @@ impl Tree {
         }
     }
 
-    pub(crate) fn set_phase(&mut self, id: NodeId, phase: Phase) {
-        if let Some(node) = self.node_mut(id) {
-            node.phase = phase;
-        }
-    }
-
-    pub(crate) fn set_job(&mut self, id: NodeId, job: Option<JobId>) {
-        if let Some(node) = self.node_mut(id) {
-            node.job = job;
-        }
-    }
-
     pub(crate) fn next_job_id(&mut self) -> JobId {
         self.job_seq += 1;
         self.job_seq
@@ -225,40 +229,5 @@ impl Tree {
     pub(crate) fn next_node_id(&mut self) -> NodeId {
         self.node_seq += 1;
         self.node_seq
-    }
-
-    pub(crate) fn push_context(&mut self, id: NodeId, message: Message) {
-        if let Some(node) = self.node_mut(id) {
-            node.contexts.push(message);
-        }
-    }
-
-    pub(crate) fn push_pending(&mut self, id: NodeId, input: Message) {
-        if let Some(node) = self.node_mut(id) {
-            node.pending.push(input);
-        }
-    }
-
-    pub(crate) fn take_pending(&mut self, id: NodeId) -> Vec<Message> {
-        self.node_mut(id)
-            .map_or_else(Vec::new, |node| mem::take(&mut node.pending))
-    }
-
-    pub(crate) fn clear_pending(&mut self, id: NodeId) {
-        if let Some(node) = self.node_mut(id) {
-            node.pending.clear();
-        }
-    }
-
-    pub(crate) fn push_result(&mut self, id: NodeId, output: Message) {
-        if let Some(node) = self.node_mut(id) {
-            node.result = Some(output);
-        }
-    }
-
-    pub(crate) fn clear_result(&mut self, id: NodeId) {
-        if let Some(node) = self.node_mut(id) {
-            node.result = None;
-        }
     }
 }
