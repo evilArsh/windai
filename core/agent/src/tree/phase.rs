@@ -47,4 +47,8 @@ impl Phase {
     pub fn has_live_job(&self) -> bool {
         matches!(self, Phase::Running)
     }
+
+    pub fn accepts_job_report(&self) -> bool {
+        matches!(self, Phase::Running)
+    }
 }

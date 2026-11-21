@@ -54,6 +54,10 @@ impl Node {
     pub(crate) fn take_result(&mut self) -> Option<Message> {
         self.result.take()
     }
+
+    pub(crate) fn accepts_report(&self, job: JobId) -> bool {
+        self.job == Some(job) && self.phase.accepts_job_report()
+    }
 }
 
 pub struct Tree {

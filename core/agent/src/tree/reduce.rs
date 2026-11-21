@@ -108,7 +108,10 @@ impl Tree {
 
             // todo
             Event::Suspended { node, job } => {
-                if !self.accepts_job_report(node, job) {
+                if !self
+                    .node(node)
+                    .is_some_and(|current| current.accepts_report(job))
+                {
                     return Vec::new();
                 }
                 if let Some(current) = self.node_mut(node) {
@@ -155,7 +158,10 @@ impl Tree {
             }
 
             Event::Partial { node, job, delta } => {
-                if !self.accepts_job_report(node, job) {
+                if !self
+                    .node(node)
+                    .is_some_and(|current| current.accepts_report(job))
+                {
                     return Vec::new();
                 }
                 vec![Effect::Publish(TreeEvent::Partial { node, delta })]
@@ -187,33 +193,39 @@ impl Tree {
         catalog: &Catalog,
         final_phase: Phase,
     ) -> Vec<Effect> {
-        if !self.node(node).is_some_and(|node| node.job == Some(job)) {
-            return Vec::new();
-        }
-        if !self.accepts_job_report(node, job) {
+        if !self
+            .node(node)
+            .is_some_and(|current| current.accepts_report(job))
+        {
             return Vec::new();
         }
         // 返回 toolcall 表示节点运行未结束,需要继续执行工具调用
         if has_tool_calls(&result) {
-            let mut effects = Vec::new();
-            let phase = Phase::Awaiting;
             let tool_calls = tool_calls_of(&result);
+            let mut effects = Vec::new();
             for (call_id, call_name, arguments) in tool_calls {
                 effects
                     .extend(self.dispatch_tool_call(node, call_id, call_name, arguments, catalog));
             }
+            let spawned = !effects.is_empty();
             if let Some(current) = self.node_mut(node) {
                 current.push_pending(result);
-                current.set_phase(phase);
+                current.set_phase(Phase::Awaiting);
             }
-            effects.push(Effect::Publish(TreeEvent::PhaseChanged {
-                node,
-                to: phase,
-                error: None,
-            }));
-
-            effects
-        } else if has_tool_result(&result) {
+            if !spawned {
+                return self.resume(node);
+            }
+            effects.insert(
+                0,
+                Effect::Publish(TreeEvent::PhaseChanged {
+                    node,
+                    to: Phase::Awaiting,
+                    error: None,
+                }),
+            );
+            return effects;
+        }
+        if has_tool_result(&result) {
             if let Some(current) = self.node_mut(node) {
                 if current.detached {
                     // detached 型 tool call 结果组装为普通 Text 结果, 作为下一轮的输入
@@ -222,16 +234,15 @@ impl Tree {
                     current.push_result(result);
                 }
             }
-            self.finish_terminal(node, final_phase)
-        } else {
-            if let Some(current) = self.node_mut(node) {
-                current.push_context(result.clone());
-                // todo 优化?,不存副本,设置标志位,从contexts取last
-                // 该节点的运行结果, 父节点取
-                current.push_result(result);
-            }
-            self.finish_terminal(node, final_phase)
+            return self.finish_terminal(node, final_phase);
         }
+        if let Some(current) = self.node_mut(node) {
+            current.push_context(result.clone());
+            // todo 优化?,不存副本,设置标志位,从contexts取last
+            // 该节点的运行结果, 父节点取
+            current.push_result(result);
+        }
+        self.finish_terminal(node, final_phase)
     }
 
     fn dispatch_tool_call(
@@ -341,11 +352,6 @@ impl Tree {
         })];
         effects.extend(self.reenter_parent_if_ready(node));
         effects
-    }
-
-    fn accepts_job_report(&self, node: NodeId, job: JobId) -> bool {
-        self.node(node)
-            .is_some_and(|node| node.job == Some(job) && matches!(node.phase, Phase::Running))
     }
 
     fn start_round(&mut self, node: NodeId) -> Vec<Effect> {
