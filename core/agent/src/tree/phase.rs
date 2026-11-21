@@ -28,7 +28,6 @@ pub enum Phase {
     Awaiting,
     Done,
     Failed,
-    Cancelled,
     Aborted,
 }
 
@@ -38,10 +37,7 @@ impl Phase {
     }
 
     pub fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            Phase::Done | Phase::Failed | Phase::Cancelled | Phase::Aborted
-        )
+        matches!(self, Phase::Done | Phase::Failed | Phase::Aborted)
     }
 
     pub fn has_live_job(&self) -> bool {

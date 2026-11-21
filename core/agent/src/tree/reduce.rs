@@ -66,7 +66,7 @@ impl Tree {
                     to: new_phase,
                     error: None,
                 })];
-                effects.extend(self.resume(node));
+                effects.push(Effect::Launch { node });
                 effects
             }
 
@@ -89,10 +89,10 @@ impl Tree {
                     }
                     let job = current.job;
                     current.set_job(None);
-                    current.set_phase(Phase::Cancelled);
+                    current.set_phase(Phase::Aborted);
                     effects.push(Effect::Publish(TreeEvent::PhaseChanged {
                         node: id,
-                        to: Phase::Cancelled,
+                        to: Phase::Aborted,
                         error: None,
                     }));
                     if let Some(job) = job {
@@ -219,28 +219,37 @@ impl Tree {
             );
             return effects;
         }
-        {
-            let Some(current) = self.node_mut(node) else {
-                return Vec::new();
-            };
-            if !current.accepts_report(job) {
-                return Vec::new();
-            }
-            if has_tool_result(&result) {
-                if current.detached {
-                    // detached 型 tool call 结果组装为普通 Text 结果, 作为下一轮的输入
-                    current.push_result(result.to_text_content(Role::User));
-                } else {
-                    current.push_result(result);
-                }
+        let Some(current) = self.node_mut(node) else {
+            return Vec::new();
+        };
+        if !current.accepts_report(job) {
+            return Vec::new();
+        }
+        if has_tool_result(&result) {
+            if current.detached {
+                // detached 型 tool call 结果组装为普通 Text 结果, 作为下一轮的输入
+                current.push_result(result.to_text_content(Role::User));
             } else {
-                current.push_context(result.clone());
-                // todo 优化?,不存副本,设置标志位,从contexts取last
-                // 该节点的运行结果, 父节点取
                 current.push_result(result);
             }
+        } else {
+            current.push_context(result.clone());
+            // todo 优化?,不存副本,设置标志位,从contexts取last
+            // 该节点的运行结果, 父节点取
+            current.push_result(result);
         }
-        self.finish_terminal(node, final_phase)
+        if !current.pending.is_empty() {
+            vec![
+                Effect::Publish(TreeEvent::PhaseChanged {
+                    node,
+                    to: Phase::Running,
+                    error: None,
+                }),
+                Effect::Launch { node },
+            ]
+        } else {
+            self.finish_terminal(node, final_phase)
+        }
     }
 
     fn dispatch_tool_call(
