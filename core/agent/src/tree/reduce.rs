@@ -41,10 +41,6 @@ impl Tree {
                 else {
                     return Vec::new();
                 };
-                let job = self.next_job_id();
-                if let Some(node) = self.node_mut(child_id) {
-                    node.set_job(Some(job));
-                }
                 vec![
                     Effect::Publish(TreeEvent::NodeCreated {
                         node: child_id,
@@ -108,16 +104,14 @@ impl Tree {
 
             // todo
             Event::Suspended { node, job } => {
-                if !self
-                    .node(node)
-                    .is_some_and(|current| current.accepts_report(job))
-                {
+                let Some(current) = self.node_mut(node) else {
+                    return Vec::new();
+                };
+                if !current.accepts_report(job) {
                     return Vec::new();
                 }
-                if let Some(current) = self.node_mut(node) {
-                    current.set_job(None);
-                    current.set_phase(Phase::Suspended);
-                }
+                current.set_job(None);
+                current.set_phase(Phase::Suspended);
                 vec![Effect::Publish(TreeEvent::PhaseChanged {
                     node,
                     to: Phase::Suspended,
@@ -193,14 +187,14 @@ impl Tree {
         catalog: &Catalog,
         final_phase: Phase,
     ) -> Vec<Effect> {
-        if !self
-            .node(node)
-            .is_some_and(|current| current.accepts_report(job))
-        {
-            return Vec::new();
-        }
         // 返回 toolcall 表示节点运行未结束,需要继续执行工具调用
         if has_tool_calls(&result) {
+            if !self
+                .node(node)
+                .is_some_and(|current| current.accepts_report(job))
+            {
+                return Vec::new();
+            }
             let tool_calls = tool_calls_of(&result);
             let mut effects = Vec::new();
             for (call_id, call_name, arguments) in tool_calls {
@@ -225,22 +219,26 @@ impl Tree {
             );
             return effects;
         }
-        if has_tool_result(&result) {
-            if let Some(current) = self.node_mut(node) {
+        {
+            let Some(current) = self.node_mut(node) else {
+                return Vec::new();
+            };
+            if !current.accepts_report(job) {
+                return Vec::new();
+            }
+            if has_tool_result(&result) {
                 if current.detached {
                     // detached 型 tool call 结果组装为普通 Text 结果, 作为下一轮的输入
                     current.push_result(result.to_text_content(Role::User));
                 } else {
                     current.push_result(result);
                 }
+            } else {
+                current.push_context(result.clone());
+                // todo 优化?,不存副本,设置标志位,从contexts取last
+                // 该节点的运行结果, 父节点取
+                current.push_result(result);
             }
-            return self.finish_terminal(node, final_phase);
-        }
-        if let Some(current) = self.node_mut(node) {
-            current.push_context(result.clone());
-            // todo 优化?,不存副本,设置标志位,从contexts取last
-            // 该节点的运行结果, 父节点取
-            current.push_result(result);
         }
         self.finish_terminal(node, final_phase)
     }
@@ -317,10 +315,6 @@ impl Tree {
         ) else {
             return Vec::new();
         };
-        let job = self.next_job_id();
-        if let Some(current) = self.node_mut(child) {
-            current.set_job(Some(job));
-        }
         vec![
             Effect::Publish(TreeEvent::NodeCreated {
                 node: child,
@@ -341,7 +335,9 @@ impl Tree {
     }
 
     fn finish_terminal(&mut self, node: NodeId, phase: Phase) -> Vec<Effect> {
+        let mut parent = None;
         if let Some(current) = self.node_mut(node) {
+            parent = current.parent;
             current.set_job(None);
             current.set_phase(phase);
         }
@@ -350,24 +346,10 @@ impl Tree {
             to: phase,
             error: None,
         })];
-        effects.extend(self.reenter_parent_if_ready(node));
-        effects
-    }
-
-    fn start_round(&mut self, node: NodeId) -> Vec<Effect> {
-        let job = self.next_job_id();
-        if let Some(current) = self.node_mut(node) {
-            current.set_job(Some(job));
-            current.set_phase(Phase::Running);
+        if let Some(parent) = parent {
+            effects.extend(self.resume(parent));
         }
-        vec![
-            Effect::Publish(TreeEvent::PhaseChanged {
-                node,
-                to: Phase::Running,
-                error: None,
-            }),
-            Effect::Launch { node },
-        ]
+        effects
     }
 
     fn resume(&mut self, node_id: NodeId) -> Vec<Effect> {
@@ -377,7 +359,7 @@ impl Tree {
         };
         let children = node.children.clone();
         let ready = matches!(node.phase, Phase::Awaiting) && !node.pending.is_empty();
-        if !ready || !self.all_children_terminal(node_id) {
+        if !ready || !self.children_all_terminal(&children) {
             return Vec::new();
         }
 
@@ -395,6 +377,7 @@ impl Tree {
         gathered.sort_by_key(pending_rank);
         // Role::User 合并为一条, 排在最后
         let mut users = Vec::new();
+        let job = self.next_job_id();
         if let Some(node) = self.node_mut(node_id) {
             for message in gathered {
                 if message.role == Role::User {
@@ -406,9 +389,17 @@ impl Tree {
             if !users.is_empty() {
                 node.push_pending(Message::new(Role::User, users).to_text_content(Role::User));
             }
+            node.set_job(Some(job));
+            node.set_phase(Phase::Running);
         }
-
-        self.start_round(node_id)
+        vec![
+            Effect::Publish(TreeEvent::PhaseChanged {
+                node: node_id,
+                to: Phase::Running,
+                error: None,
+            }),
+            Effect::Launch { node: node_id },
+        ]
     }
 
     fn reenter_parent_if_ready(&mut self, child: NodeId) -> Vec<Effect> {

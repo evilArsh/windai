@@ -123,9 +123,16 @@ impl Tree {
     }
 
     pub fn all_children_terminal(&self, id: NodeId) -> bool {
-        self.barrier_children(id).iter().all(|child| {
+        let Some(node) = self.node(id) else {
+            return true;
+        };
+        self.children_all_terminal(&node.children)
+    }
+
+    fn children_all_terminal(&self, children: &[NodeId]) -> bool {
+        children.iter().all(|child| {
             self.node(*child)
-                .is_none_or(|node| node.phase.is_terminal())
+                .is_none_or(|node| node.detached || node.phase.is_terminal())
         })
     }
 
@@ -163,6 +170,7 @@ impl Tree {
             return None;
         }
         let node_id = self.next_node_id();
+        let job = self.next_job_id();
         self.nodes.insert(
             node_id,
             Node {
@@ -171,7 +179,7 @@ impl Tree {
                 route,
                 children: Vec::new(),
                 phase,
-                job: None,
+                job: Some(job),
                 detached,
                 pending: pending.map(messages_of).unwrap_or_default(),
                 contexts: contexts.unwrap_or_default(),
