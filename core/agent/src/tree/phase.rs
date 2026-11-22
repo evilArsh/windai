@@ -40,11 +40,7 @@ impl Phase {
         matches!(self, Phase::Done | Phase::Failed | Phase::Aborted)
     }
 
-    pub fn has_live_job(&self) -> bool {
-        matches!(self, Phase::Running)
-    }
-
-    pub fn accepts_job_report(&self) -> bool {
-        matches!(self, Phase::Running)
+    pub fn is_aborted(&self) -> bool {
+        matches!(self, Phase::Aborted)
     }
 }

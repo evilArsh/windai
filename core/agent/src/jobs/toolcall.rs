@@ -29,46 +29,29 @@ impl Task for ToolCallTask {
     async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
         let node = ctx.node;
         let job = ctx.job;
-        let cancel = ctx.cancel.clone();
         let Self {
             call_id,
             builtin,
             arguments,
         } = *self;
-        let event = tokio::select! {
-            biased;
-            () = cancel.cancelled() => Event::Aborted {
+
+        let event = match builtin.call(arguments).await {
+            Ok(value) => Event::Completed {
                 node,
                 job,
-                result: Message::new(
-                    Role::Tool,
-                    vec![Content::new_tool_result(
-                        call_id,
-                        Value::String("aborted".to_string()),
-                    )],
-                ),
+                result: Message::new(Role::Tool, vec![Content::new_tool_result(call_id, value)]),
             },
-            outcome = builtin.call(arguments) => match outcome {
-                Ok(value) => Event::Completed {
+            Err(error) => {
+                log::error!(
+                    "[ToolCallTask] tool {} failed on node {node} job {job}: {error}",
+                    builtin.name()
+                );
+                Event::Failed {
                     node,
-                    job,
-                    result: Message::new(
-                        Role::Tool,
-                        vec![Content::new_tool_result(call_id, value)],
-                    ),
-                },
-                Err(error) => {
-                    log::error!(
-                        "[ToolCallTask] tool {} failed on node {node} job {job}: {error}",
-                        builtin.name()
-                    );
-                    Event::Failed {
-                        node,
-                        job: Some(job),
-                        error: error.to_string(),
-                    }
+                    job: Some(job),
+                    error: error.to_string(),
                 }
-            },
+            }
         };
         let _ = event_tx.send(event).await;
     }

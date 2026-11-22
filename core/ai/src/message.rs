@@ -197,6 +197,15 @@ impl Message {
             meta: self.meta,
         }
     }
+
+    /// 将所有 `content` 合并为纯文本数据
+    pub fn to_text(self) -> String {
+        self.content
+            .iter()
+            .map(|content| content.to_string())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]

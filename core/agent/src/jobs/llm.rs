@@ -47,12 +47,10 @@ pub struct LlmTask {
 impl LlmTask {
     pub fn new(
         adapter: Chat,
-        contexts: &mut Vec<Message>,
-        input: Vec<Message>,
+        contexts: &[Message],
         model: Model,
         tools: Vec<Tools>,
     ) -> Result<Self> {
-        contexts.extend(input);
         let body = adapter.body(
             &model,
             contexts,
@@ -147,8 +145,6 @@ impl Task for LlmTask {
     async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
         let node = ctx.node;
         let job = ctx.job;
-        let cancel = ctx.cancel.clone();
-
         let mut events = Box::pin(self.run_inner(ctx));
         let mut result = None;
         let mut error = None;
@@ -180,12 +176,7 @@ impl Task for LlmTask {
             return;
         };
         if let Some(result) = result {
-            let event = if cancel.is_cancelled() {
-                Event::Aborted { node, job, result }
-            } else {
-                Event::Completed { node, job, result }
-            };
-            let _ = event_tx.send(event).await;
+            let _ = event_tx.send(Event::Completed { node, job, result }).await;
         };
     }
 }

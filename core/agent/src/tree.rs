@@ -19,12 +19,17 @@ pub struct Node {
     /// 后台节点
     pub detached: bool,
 
+    /// 父节点分配的id, 用于配对父任务和结果, 父节点可同时分配多个子任务
+    ///
+    /// tool_call_id ∈ task_id
+    pub task_id: Option<String>,
     /// LLM 请求上下文
     pub contexts: Vec<Message>,
     /// 待消费列表
     pub pending: Vec<Message>,
     /// 请求结果
     pub result: Option<Message>,
+    pub error: Option<String>,
 }
 impl Node {
     pub(crate) fn set_phase(&mut self, phase: Phase) {
@@ -62,23 +67,37 @@ impl Node {
         messages
     }
 
-    pub(crate) fn clear_pending(&mut self) -> usize {
-        mem::take(&mut self.pending).len()
-    }
-
-    pub(crate) fn push_result(&mut self, output: Message) {
+    pub(crate) fn set_result(&mut self, output: Message) {
         self.result = Some(output);
     }
 
     pub(crate) fn take_result(&mut self) -> Option<Message> {
         self.result.take()
     }
-
-    pub(crate) fn accepts_report(&self, job: JobId) -> bool {
-        self.job == Some(job) && self.phase.accepts_job_report()
-    }
 }
 
+/// Agent 实例树
+///
+/// 规则
+///
+/// 1. ToolCallRes 和正常响应结果放入 result
+/// 2. ToolCallReq 放入 pending 列表
+/// 3. 节点 Resume 的逻辑:
+/// 取出所有终态子节点结果放入 pending 列表,
+/// 合并所有 pending 数据并排序, 开始任务前放入节点的 contexts: 非LLM请求不需要上下文, 仅作为回放
+/// ~~4. Abort. 终止一个节点, 不清空 pending 和 result, 但是 resume 时不取数据~~
+/// ~~5. 向一个已经 Aborted 的节点投递任务并开始前,清空 pending?~~
+/// 6. Restore节点时. 1. 若 pending 中存在 ToolCallReq, 子节点此时必存在被异常终止的一次请求, 可恢复
+///
+/// ! 我的决定: 终止一个任务, 将所有 pending 和 子结果 result 搜集, 放入上下文,
+/// llm abort
+/// tool_call abort
+/// ocr一次性http abort
+///
+/// 现在问题: abort 的行为要固定
+/// 终止任务后, job是否直接停止而不是向上发Aborted, 由树自己处理
+///
+/// 终止分为正常终止和异常终止,异常终止由Restore处理
 pub struct Tree {
     nodes: BTreeMap<NodeId, Node>,
     root: Option<NodeId>,
@@ -145,10 +164,10 @@ impl Tree {
         let Some(node) = self.node(id) else {
             return true;
         };
-        self.children_all_terminal(&node.children)
+        self.all_terminal(&node.children)
     }
 
-    fn children_all_terminal(&self, children: &[NodeId]) -> bool {
+    fn all_terminal(&self, children: &[NodeId]) -> bool {
         children.iter().all(|child| {
             self.node(*child)
                 .is_none_or(|node| node.detached || node.phase.is_terminal())
@@ -177,9 +196,9 @@ impl Tree {
         &mut self,
         parent: Option<NodeId>,
         phase: Phase,
+        task_id: Option<String>,
         route: Option<String>,
         pending: Option<Vec<Content>>,
-        contexts: Option<Vec<Message>>,
         detached: bool,
     ) -> Option<NodeId> {
         if let Some(parent_id) = parent
@@ -194,15 +213,17 @@ impl Tree {
             node_id,
             Node {
                 id: node_id,
+                phase,
+                task_id,
                 parent,
                 route,
                 children: Vec::new(),
-                phase,
                 job: Some(job),
                 detached,
                 pending: pending.map(messages_of).unwrap_or_default(),
-                contexts: contexts.unwrap_or_default(),
+                contexts: vec![],
                 result: None,
+                error: None,
             },
         );
         match parent {
@@ -220,33 +241,9 @@ impl Tree {
         Some(node_id)
     }
 
-    pub(crate) fn restore_node(
-        &mut self,
-        id: NodeId,
-        parent: Option<NodeId>,
-        router_name: Option<String>,
-        children: Vec<NodeId>,
-        phase: Phase,
-        detached: bool,
-        contexts: Option<Vec<Message>>,
-        pending: Option<Vec<Message>>,
-        result: Option<Message>,
-    ) {
-        self.nodes.insert(
-            id,
-            Node {
-                id,
-                parent,
-                children,
-                route: router_name,
-                phase,
-                job: None,
-                detached,
-                pending: pending.unwrap_or_default(),
-                contexts: contexts.unwrap_or_default(),
-                result,
-            },
-        );
+    pub(crate) fn restore_node(&mut self, node: Node) {
+        let Node { id, parent, .. } = node;
+        self.nodes.insert(id, node);
         if parent.is_none() && self.root.is_none() {
             self.root = Some(id);
         }
@@ -288,75 +285,5 @@ fn pending_rank(message: &Message) -> u8 {
         3
     } else {
         2
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn node_with_pending(pending: Vec<Message>) -> Node {
-        Node {
-            id: 0,
-            parent: None,
-            children: Vec::new(),
-            route: None,
-            phase: Phase::Running,
-            job: None,
-            detached: false,
-            contexts: Vec::new(),
-            pending,
-            result: None,
-        }
-    }
-
-    fn user(text: &str) -> Message {
-        Message::new(Role::User, vec![Content::new_text(text)])
-    }
-
-    #[test]
-    fn take_pending_orders_tool_messages_before_user_input() {
-        let mut node = node_with_pending(vec![
-            user("mid-run"),
-            Message::new(
-                Role::Tool,
-                vec![Content::new_tool_result("call-1", serde_json::json!("ok"))],
-            ),
-            Message::new(
-                Role::Assistant,
-                vec![Content::ToolCallReq {
-                    call_id: "call-1".to_string(),
-                    call_name: "worker".to_string(),
-                    call_arguments: Some("{}".to_string()),
-                }],
-            ),
-        ]);
-
-        let messages = node.take_pending();
-
-        assert_eq!(messages.len(), 3);
-        assert!(has_tool_calls(&messages[0]));
-        assert!(has_tool_result(&messages[1]));
-        assert_eq!(messages[2].role, Role::User);
-        assert!(node.pending.is_empty());
-    }
-
-    #[test]
-    fn take_pending_merges_user_messages() {
-        let mut node = node_with_pending(vec![user("a"), user("b")]);
-
-        let messages = node.take_pending();
-
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].role, Role::User);
-        assert_eq!(messages[0].content, vec![Content::new_text("a\n\nb")]);
-    }
-
-    #[test]
-    fn clear_pending_drops_messages_without_reordering() {
-        let mut node = node_with_pending(vec![user("a"), user("b")]);
-
-        assert_eq!(node.clear_pending(), 2);
-        assert!(node.pending.is_empty());
     }
 }

@@ -47,7 +47,12 @@ impl Jobs {
             .insert((node, job), ctx.cancel.clone());
 
         tokio::spawn(async move {
-            task.run(ctx, event_tx).await;
+            let cancel = ctx.cancel.clone();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => (),
+                _ = task.run(ctx, event_tx) => (),
+            };
             running
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())

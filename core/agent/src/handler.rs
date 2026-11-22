@@ -5,7 +5,7 @@ use crate::tree::event::{Effect, Event, TreeEvent};
 use crate::tree::{Node, NodeId, Tree};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use wind_ai::{Content, Message};
+use wind_ai::Message;
 
 /// 事件循环最多积压的事件数
 const EVENT_CAPACITY: usize = 1024;
@@ -17,25 +17,7 @@ pub struct AgentHandle {
 }
 
 impl AgentHandle {
-    /// spawn LLM
-    pub async fn spawn(
-        &self,
-        parent: Option<NodeId>,
-        input: Vec<Content>,
-        detached: bool,
-    ) -> Result<()> {
-        self.event_tx
-            .send(Event::Spawn {
-                route: None,
-                parent,
-                input,
-                detached,
-            })
-            .await
-            .map_err(|_| CoreError::Closed)
-    }
-
-    pub async fn enqueue(&self, node: NodeId, input: Message) -> Result<()> {
+    pub async fn enqueue(&self, node: Option<NodeId>, input: Message) -> Result<()> {
         self.event_tx
             .send(Event::Enqueue { node, input })
             .await
@@ -84,17 +66,7 @@ impl Agent {
 
         if let Some(nodes) = options.restored {
             for node in nodes {
-                tree.restore_node(
-                    node.id,
-                    node.parent,
-                    node.route,
-                    node.children,
-                    node.phase,
-                    node.detached,
-                    Some(node.contexts),
-                    Some(node.pending),
-                    node.result,
-                );
+                tree.restore_node(node);
             }
         }
 
@@ -183,7 +155,10 @@ impl Agent {
             cancel: self.cancel.child_token(),
         };
 
-        match self.router.build(route, &mut node.contexts, input) {
+        // input 消息进入上下文.
+        // input 消息包含 Content::ToolCallReq, Content::ToolCallRes
+        node.contexts.extend(input.clone());
+        match self.router.build(route, &node.contexts, input) {
             Ok(task) => {
                 self.jobs.launch(ctx, task);
                 vec![]

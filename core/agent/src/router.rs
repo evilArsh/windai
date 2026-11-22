@@ -108,7 +108,7 @@ impl Router {
     pub fn build(
         &self,
         name: Option<&str>,
-        contexts: &mut Vec<Message>,
+        contexts: &[Message],
         input: Vec<Message>,
     ) -> Result<Box<dyn Task>> {
         if input.is_empty() {
@@ -127,6 +127,7 @@ impl Router {
                     .ok_or_else(|| CoreError::Internal(format!("unknown entry: {name}")))?;
                 (entry, adapter_of(entry.model.adapter))
             }
+            // 默认情况,随机取一个 LLM 路由
             None => self
                 .entries
                 .values()
@@ -142,7 +143,6 @@ impl Router {
             Adapter::Chat(chat) => Ok(Box::new(LlmTask::new(
                 chat,
                 contexts,
-                input,
                 entry.model.clone(),
                 tools,
             )?)),
@@ -159,6 +159,7 @@ impl Router {
                         extra
                     );
                 }
+                // todo: 接入更多ocr
                 Ok(Box::new(DsOcrTask::new(ocr, content, entry.model.clone())))
             }
         }
