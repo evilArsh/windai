@@ -76,28 +76,6 @@ impl Node {
     }
 }
 
-/// Agent 实例树
-///
-/// 规则
-///
-/// 1. ToolCallRes 和正常响应结果放入 result
-/// 2. ToolCallReq 放入 pending 列表
-/// 3. 节点 Resume 的逻辑:
-/// 取出所有终态子节点结果放入 pending 列表,
-/// 合并所有 pending 数据并排序, 开始任务前放入节点的 contexts: 非LLM请求不需要上下文, 仅作为回放
-/// ~~4. Abort. 终止一个节点, 不清空 pending 和 result, 但是 resume 时不取数据~~
-/// ~~5. 向一个已经 Aborted 的节点投递任务并开始前,清空 pending?~~
-/// 6. Restore节点时. 1. 若 pending 中存在 ToolCallReq, 子节点此时必存在被异常终止的一次请求, 可恢复
-///
-/// ! 我的决定: 终止一个任务, 将所有 pending 和 子结果 result 搜集, 放入上下文,
-/// llm abort
-/// tool_call abort
-/// ocr一次性http abort
-///
-/// 现在问题: abort 的行为要固定
-/// 终止任务后, job是否直接停止而不是向上发Aborted, 由树自己处理
-///
-/// 终止分为正常终止和异常终止,异常终止由Restore处理
 pub struct Tree {
     nodes: BTreeMap<NodeId, Node>,
     root: Option<NodeId>,

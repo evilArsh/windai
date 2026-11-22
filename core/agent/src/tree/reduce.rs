@@ -3,8 +3,9 @@ use super::{
     event::{Effect, Event, TreeEvent},
     has_tool_calls, has_tool_result,
 };
-use crate::tool::{self, Catalog, Mode, Source};
+use crate::tool::{self, Catalog, Mode, ROUTE_MCP_CALL, ROUTE_TOOL_CALL, Source};
 use serde_json::{Value, json};
+use std::mem;
 use wind_ai::{Content, Message, Role};
 
 impl Tree {
@@ -58,7 +59,6 @@ impl Tree {
 
             Event::Resume { node } => self.resume(node),
 
-            // todo
             Event::Abort { node } => {
                 let Some(phase) = self.node(node).map(|node| node.phase) else {
                     return Vec::new();
@@ -75,7 +75,7 @@ impl Tree {
             }
 
             // todo
-            Event::Suspended { node, job } => {
+            Event::Suspended { node, job: _ } => {
                 let Some(current) = self.node_mut(node) else {
                     return Vec::new();
                 };
@@ -112,11 +112,11 @@ impl Tree {
                         current.error = Some(error.clone());
                         current.set_job(None);
                         current.set_phase(phase);
-                        return vec![Effect::Publish(TreeEvent::PhaseChanged {
+                        vec![Effect::Publish(TreeEvent::PhaseChanged {
                             node,
                             to: phase,
                             error: Some(error),
-                        })];
+                        })]
                     }
                     Some(_) => {
                         let result = match &current.task_id {
@@ -141,7 +141,7 @@ impl Tree {
                 vec![Effect::Publish(TreeEvent::Partial { node, delta })]
             }
 
-            Event::Recovered { node } => {
+            Event::Recovered { node: _ } => {
                 todo!()
                 // let needs_abort = self
                 //     .node(node)
@@ -387,17 +387,100 @@ impl Tree {
         ]
     }
 
+    /// 中止节点
+    ///
+    /// 为未配对的 ToolCallReq 补 "aborted" 结果, 再将这些 ToolCallReq 与 ToolCallRes 按请求在前的顺序移入 contexts,
+    ///
+    /// 其余 pending 留在原地; tool/mcp 路由且带 task_id 时以 Tool 结果回报该 task_id, 否则回报 Assistant "aborted";
+    ///
+    /// 根节点没有父节点消费, 不写 result
     fn abort_node(&mut self, node: NodeId) -> Vec<Effect> {
-        // 1. 如果pending中有 ToolCallReq, 则构造对应的ToolCallRes放入pending,再构造一个Assistant消息放入result,
-        // 然后将pending中的 ToolCallReq,ToolCallRes消息,和result中的消息复制一份,放入上下文contexts,注意:pending中其它类型消息不动,原来构造的result消息不动,提供给父节点的 
-        // 2. 判断route: 非builtin,mcp型路由,都构造Assistant消息, 没有route视为llm型.
-        //  否则判断task_id, 没有时视为根节点,构造Assistant消息, 否则构造Tool, 将构造的消息放入result,并复制一份到上下文,注意root不需要放入到result,因为没有父节点会消费他
-
-        vec![Effect::Publish(TreeEvent::PhaseChanged {
+        let Some(current) = self.node(node) else {
+            return Vec::new();
+        };
+        if current.phase.is_terminal() {
+            return Vec::new();
+        }
+        let children = current.children.clone();
+        let mut gathered = Vec::new();
+        for child in children {
+            if let Some(child) = self.node_mut(child)
+                && child.phase.is_terminal()
+                && let Some(result) = child.take_result()
+            {
+                gathered.push(result);
+            }
+        }
+        let Some(current) = self.node_mut(node) else {
+            return Vec::new();
+        };
+        current.pending.extend(gathered);
+        let call_ids: Vec<String> = current
+            .pending
+            .iter()
+            .flat_map(tool_calls_of)
+            .map(|(call_id, _, _)| call_id.to_string())
+            .collect();
+        let has_pending_calls = !call_ids.is_empty();
+        for call_id in call_ids {
+            let has_result = current.pending.iter().any(|message| {
+                message.content.iter().any(|content| {
+                    matches!(content, Content::ToolCallRes { call_id: id, .. } if id == &call_id)
+                })
+            });
+            if !has_result {
+                current.push_pending(Message::new(
+                    Role::Tool,
+                    vec![Content::new_tool_result(call_id, json!("aborted"))],
+                ));
+            }
+        }
+        let (mut tool_messages, pending): (Vec<_>, Vec<_>) = mem::take(&mut current.pending)
+            .into_iter()
+            .partition(|message| {
+                message.content.iter().any(|content| {
+                    matches!(
+                        content,
+                        Content::ToolCallReq { .. } | Content::ToolCallRes { .. }
+                    )
+                })
+            });
+        tool_messages.sort_by_key(|message| tool_calls_of(message).is_empty());
+        current.pending = pending;
+        current.contexts.extend(tool_messages);
+        let result = if !has_pending_calls
+            && matches!(
+                current.route.as_deref(),
+                Some(ROUTE_TOOL_CALL | ROUTE_MCP_CALL)
+            )
+            && let Some(task_id) = &current.task_id
+        {
+            Message::new(
+                Role::Tool,
+                vec![Content::new_tool_result(task_id, json!("aborted"))],
+            )
+        } else {
+            Message::new(Role::Assistant, vec![Content::new_text("aborted")])
+        };
+        current.push_context(result.clone());
+        current.result = current.parent.map(|_| {
+            if current.detached {
+                result.to_text_content(Role::User)
+            } else {
+                result
+            }
+        });
+        current.error = None;
+        current.set_phase(Phase::Aborted);
+        let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
             node,
             to: Phase::Aborted,
             error: None,
-        })]
+        })];
+        if let Some(job) = current.job.take() {
+            effects.push(Effect::Stop { node, job });
+        }
+        effects
     }
 
     fn reenter_parent_if_ready(&mut self, child: NodeId) -> Vec<Effect> {
@@ -429,4 +512,198 @@ fn tool_calls_of(message: &Message) -> Vec<(&str, &str, Option<&str>)> {
 
 fn running_marker(call_id: &str) -> Value {
     json!({ "status": format!("the task {call_id} is running in the background") })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abort_stops_job_and_keeps_unrelated_pending() {
+        let mut tree = Tree::new();
+        let root = tree
+            .insert_node(None, Phase::Running, None, None, None, false)
+            .unwrap();
+        let input = Message::new(Role::User, vec![Content::new_text("next request")]);
+        let notice = Message::new(Role::Assistant, vec![Content::new_text("notice")]);
+        let current = tree.node_mut(root).unwrap();
+        let job = current.job.unwrap();
+        current.push_pending(input.clone());
+        current.push_pending(notice.clone());
+        current.error = Some("previous failure".to_string());
+
+        let effects = tree.abort_node(root);
+
+        assert!(matches!(effects.as_slice(), [
+            Effect::Stop { node, job: stopped },
+            Effect::Publish(TreeEvent::PhaseChanged { node: changed, to: Phase::Aborted, error: None }),
+        ] if *node == root && *changed == root && *stopped == job));
+        let current = tree.node(root).unwrap();
+        assert_eq!(current.phase, Phase::Aborted);
+        assert_eq!(current.job, None);
+        assert_eq!(current.error, None);
+        assert_eq!(current.pending, vec![input, notice]);
+        assert!(current.result.is_none());
+        assert_eq!(current.contexts.len(), 1);
+        assert_eq!(current.contexts[0].role, Role::Assistant);
+        assert!(
+            matches!(current.contexts[0].content.as_slice(), [Content::Text { content }] if !content.is_empty())
+        );
+        assert!(tree.abort_node(root).is_empty());
+        assert_eq!(tree.node(root).unwrap().contexts.len(), 1);
+    }
+
+    #[test]
+    fn abort_result_uses_route_and_task_id() {
+        for (route, task_id, role) in [
+            (None, Some("task"), Role::Assistant),
+            (Some("ocr"), Some("task"), Role::Assistant),
+            (Some(ROUTE_TOOL_CALL), Some("task"), Role::Tool),
+            (Some(ROUTE_MCP_CALL), Some("task"), Role::Tool),
+            (Some(ROUTE_TOOL_CALL), None, Role::Assistant),
+            (Some(ROUTE_MCP_CALL), None, Role::Assistant),
+        ] {
+            let mut tree = Tree::new();
+            let root = tree
+                .insert_node(None, Phase::Awaiting, None, None, None, false)
+                .unwrap();
+            let child = tree
+                .insert_node(
+                    Some(root),
+                    Phase::Suspended,
+                    task_id.map(str::to_string),
+                    route.map(str::to_string),
+                    None,
+                    false,
+                )
+                .unwrap();
+            tree.node_mut(child).unwrap().job = None;
+
+            let effects = tree.abort_node(child);
+
+            assert_eq!(effects.len(), 1);
+            let current = tree.node(child).unwrap();
+            let result = current.result.as_ref().unwrap();
+            assert_eq!(result.role, role);
+            assert_eq!(current.contexts, vec![result.clone()]);
+            if role == Role::Tool {
+                assert!(
+                    matches!(result.content.as_slice(), [Content::ToolCallRes { call_id, .. }] if call_id == "task")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn abort_closes_pending_calls_without_replacing_existing_results() {
+        let mut tree = Tree::new();
+        let root = tree
+            .insert_node(None, Phase::Awaiting, None, None, None, false)
+            .unwrap();
+        let mut calls = Message::new(
+            Role::Assistant,
+            ["done", "waiting"]
+                .into_iter()
+                .map(|id| Content::ToolCallReq {
+                    call_id: id.to_string(),
+                    call_name: "tool".to_string(),
+                    call_arguments: None,
+                })
+                .collect(),
+        );
+        calls.content.insert(0, Content::new_text("calling tools"));
+        let mut done = Message::new(
+            Role::Tool,
+            vec![Content::new_tool_result("done", json!(42))],
+        );
+        done.push(Content::new_text("completed"));
+        let input = Message::new(Role::User, vec![Content::new_text("next")]);
+        tree.node_mut(root).unwrap().pending = vec![input.clone(), done.clone(), calls.clone()];
+
+        tree.abort_node(root);
+
+        let current = tree.node(root).unwrap();
+        assert_eq!(current.pending, vec![input]);
+        assert_eq!(current.contexts.len(), 4);
+        assert_eq!(current.contexts[0], calls);
+        assert_eq!(current.contexts[1], done);
+        assert!(
+            matches!(current.contexts[2].content.as_slice(), [Content::ToolCallRes { call_id, .. }] if call_id == "waiting")
+        );
+        assert_eq!(current.contexts[3].role, Role::Assistant);
+        assert!(current.result.is_none());
+    }
+
+    #[test]
+    fn abort_subtree_collects_child_results_and_stops_background_jobs() {
+        let mut tree = Tree::new();
+        let root = tree
+            .insert_node(None, Phase::Awaiting, None, None, None, false)
+            .unwrap();
+        let child = tree
+            .insert_node(
+                Some(root),
+                Phase::Done,
+                Some("done".to_string()),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let done = Message::new(
+            Role::Tool,
+            vec![Content::new_tool_result("done", json!(42))],
+        );
+        tree.node_mut(child).unwrap().result = Some(done.clone());
+        let background = tree
+            .insert_node(
+                Some(root),
+                Phase::Running,
+                Some("background".to_string()),
+                Some(ROUTE_MCP_CALL.to_string()),
+                None,
+                true,
+            )
+            .unwrap();
+        tree.push_pending_call_res(root, "background", running_marker("background"));
+
+        let effects = tree.reduce(Event::Abort { node: root }, &Catalog::default());
+
+        assert_eq!(tree.node(child).unwrap().phase, Phase::Done);
+        assert!(tree.node(child).unwrap().result.is_none());
+        assert_eq!(tree.node(background).unwrap().phase, Phase::Aborted);
+        assert!(tree.node(root).unwrap().contexts.contains(&done));
+        let stops: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Stop { node, .. } => Some(*node),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stops, vec![background, root]);
+        let current = tree.node(root).unwrap();
+        assert_eq!(current.pending.len(), 1);
+        assert_eq!(current.pending[0].role, Role::User);
+        assert_eq!(current.contexts.iter().flat_map(|message| &message.content).filter(|content| {
+            matches!(content, Content::ToolCallRes { call_id, .. } if call_id == "background")
+        }).count(), 1);
+    }
+
+    #[test]
+    fn abort_ignores_missing_and_terminal_nodes() {
+        let mut tree = Tree::new();
+        assert!(tree.abort_node(99).is_empty());
+        for phase in [Phase::Done, Phase::Failed, Phase::Aborted] {
+            let node = tree
+                .insert_node(None, phase, None, None, None, false)
+                .unwrap();
+            let result = Message::new(Role::Assistant, vec![Content::new_text("finished")]);
+            tree.node_mut(node).unwrap().result = Some(result.clone());
+            assert!(tree.abort_node(node).is_empty());
+            let current = tree.node(node).unwrap();
+            assert_eq!(current.phase, phase);
+            assert_eq!(current.result.as_ref(), Some(&result));
+            assert!(current.contexts.is_empty());
+        }
+    }
 }
