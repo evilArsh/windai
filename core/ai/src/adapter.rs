@@ -6,7 +6,7 @@ use super::model::Model;
 use super::tool::Tools;
 use super::vendors::deepseek_ocr::DeepSeekOcr;
 use super::vendors::openai_completion::{self, OpenAICompletion};
-use super::vendors::openai_responses::{self, OpenAIResponse};
+use super::vendors::openai_responses::{self, OpenAIResponses};
 use futures::Stream;
 use futures::StreamExt;
 use futures::future::ready;
@@ -36,9 +36,9 @@ pub enum AdapterType {
     #[strum(serialize = "openai_completion")]
     OpenAICompletion,
 
-    #[serde(rename = "openai_response")]
-    #[strum(serialize = "openai_response")]
-    OpenAIResponse,
+    #[serde(rename = "openai_responses")]
+    #[strum(serialize = "openai_responses")]
+    OpenAIResponses,
 
     #[serde(rename = "deepseek_ocr")]
     #[strum(serialize = "deepseek_ocr")]
@@ -178,7 +178,7 @@ fn chunk_of_event<E: Display>(
 
 pub enum Chat {
     Completion(OpenAICompletion),
-    Response(OpenAIResponse),
+    Response(OpenAIResponses),
 }
 
 impl ChatAdapter for Chat {
@@ -285,7 +285,7 @@ pub enum Adapter {
 pub fn adapter_of(kind: AdapterType) -> Adapter {
     match kind {
         AdapterType::OpenAICompletion => Adapter::Chat(Chat::Completion(OpenAICompletion)),
-        AdapterType::OpenAIResponse => Adapter::Chat(Chat::Response(OpenAIResponse)),
+        AdapterType::OpenAIResponses => Adapter::Chat(Chat::Response(OpenAIResponses)),
         AdapterType::DeepSeekOcr => Adapter::Ocr(Ocr::DeepSeek(DeepSeekOcr)),
     }
 }
@@ -318,7 +318,7 @@ mod tests {
         );
         assert_eq!(
             "openai_response".parse::<AdapterType>().expect("parse"),
-            AdapterType::OpenAIResponse
+            AdapterType::OpenAIResponses
         );
         assert_eq!(
             "deepseek_ocr".parse::<AdapterType>().expect("parse"),
@@ -343,7 +343,7 @@ mod tests {
             "/chat/completions"
         );
         assert_eq!(
-            adapter_of(AdapterType::OpenAIResponse)
+            adapter_of(AdapterType::OpenAIResponses)
                 .into_chat()
                 .expect("chat")
                 .default_endpoint(),

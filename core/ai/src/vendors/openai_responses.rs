@@ -192,9 +192,9 @@ fn input_file(data: &str, filename: Option<&str>) -> InputContent {
     })
 }
 
-pub struct OpenAIResponse;
+pub struct OpenAIResponses;
 
-impl ChatAdapter for OpenAIResponse {
+impl ChatAdapter for OpenAIResponses {
     fn default_endpoint(&self) -> &'static str {
         "/responses"
     }
@@ -430,7 +430,7 @@ fn usage_from(usage: TokenUsage) -> Usage {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenAIResponse, chunk_of, response_of};
+    use super::{OpenAIResponses, chunk_of, response_of};
     use crate::adapter::{AdapterType, ChatAdapter};
     use crate::eventsource::Event;
     use crate::message::Delta;
@@ -442,7 +442,7 @@ mod tests {
     fn model() -> Model {
         Model::new(
             "gpt-5.4",
-            AdapterType::OpenAIResponse,
+            AdapterType::OpenAIResponses,
             "https://api.openai.com",
             "sk-test",
         )
@@ -465,7 +465,7 @@ mod tests {
     }
 
     fn body_of(model: &Model, contexts: &[Message], tools: Option<&[Tools]>) -> serde_json::Value {
-        OpenAIResponse
+        OpenAIResponses
             .body(model, contexts, tools)
             .expect("construct")
     }
@@ -766,7 +766,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_source_refuses_the_request() {
-        let error = OpenAIResponse
+        let error = OpenAIResponses
             .body(
                 &model(),
                 &[Message::new(
