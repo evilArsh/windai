@@ -524,7 +524,9 @@ sequenceDiagram
 | -------------------- | -------------------------------------------------------- |
 | `Launch { node }`    | 读取当前 job 和输入副本，通过 Router 构建任务并交给 Jobs |
 | `Stop { node, job }` | 取消对应运行实例                                         |
-| `Publish(TreeEvent)` | 发布节点、终态内容、状态、增量或静止通知；当前实现写入日志 |
+| `Publish(TreeEvent)` | 发布节点、终态内容、状态、增量或静止通知；广播并写入日志     |
+
+`AgentHandle::subscribe` 返回 `broadcast::Receiver<TreeEvent>`，每个订阅者各自收到一份广播副本。落后超过容量的订阅者收到 `Lagged`，最旧的事件被丢弃。
 
 `Tree::is_quiescent` 要求所有节点同时满足：
 

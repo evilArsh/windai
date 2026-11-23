@@ -3,20 +3,29 @@ use crate::jobs::{Jobs, TaskContext};
 use crate::router::{Route, Router};
 use crate::tree::event::{Effect, Event, TreeEvent};
 use crate::tree::{Node, NodeId, Tree};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use wind_ai::Message;
 
 /// 事件循环最多积压的事件数
 const EVENT_CAPACITY: usize = 1024;
 
+/// 订阅者最多滞留的事件数
+const SUBSCRIBER_CAPACITY: usize = 256;
+
 #[derive(Clone)]
 pub struct AgentHandle {
     event_tx: mpsc::Sender<Event>,
+    // 对外事件广播给订阅者
+    tree_tx: broadcast::Sender<TreeEvent>,
     cancel: CancellationToken,
 }
 
 impl AgentHandle {
+    pub fn subscribe(&self) -> broadcast::Receiver<TreeEvent> {
+        self.tree_tx.subscribe()
+    }
+
     pub async fn enqueue(&self, node: Option<NodeId>, input: Message) -> Result<()> {
         self.event_tx
             .send(Event::Enqueue { node, input })
@@ -49,6 +58,7 @@ pub struct AgentOptions {
 pub struct Agent {
     tree: Tree,
     event_rx: mpsc::Receiver<Event>,
+    tree_tx: broadcast::Sender<TreeEvent>,
     cancel: CancellationToken,
     jobs: Jobs,
     router: Router,
@@ -57,8 +67,10 @@ impl Agent {
     pub fn new(options: AgentOptions) -> (Self, AgentHandle) {
         let router = Router::new(options.entries);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CAPACITY);
+        let (tree_tx, _) = broadcast::channel(SUBSCRIBER_CAPACITY);
         let handle = AgentHandle {
             event_tx: event_tx.clone(),
+            tree_tx: tree_tx.clone(),
             cancel: options.cancel.clone(),
         };
         let mut tree = Tree::new();
@@ -73,6 +85,7 @@ impl Agent {
         let agent = Self {
             tree,
             event_rx,
+            tree_tx,
             cancel: options.cancel,
             jobs,
             router,
@@ -175,7 +188,7 @@ impl Agent {
     }
 
     fn notify(&self, event: TreeEvent) {
-        log::debug!("[Agent] {:?}", event);
+        let _ = self.tree_tx.send(event);
     }
 }
 
@@ -183,6 +196,27 @@ impl Agent {
 mod tests {
     use super::*;
     use wind_ai::{Content, Role};
+
+    #[tokio::test]
+    async fn a_subscriber_receives_the_published_events() {
+        let (mut agent, handle) = Agent::new(AgentOptions {
+            cancel: CancellationToken::new(),
+            restored: None,
+            entries: Vec::new(),
+        });
+        let mut events = handle.subscribe();
+        agent
+            .apply(Event::Enqueue {
+                node: None,
+                input: Message::new(Role::User, vec![Content::new_text("hi")]),
+            })
+            .await;
+        assert!(matches!(
+            events.try_recv(),
+            Ok(TreeEvent::NodeCreated { parent: None, .. })
+        ));
+        assert!(events.try_recv().is_ok());
+    }
 
     #[tokio::test]
     async fn launch_preserves_active_input_until_completion_even_when_build_fails() {

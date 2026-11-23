@@ -1,0 +1,45 @@
+//! 一次真实请求把 Tree 从入队推到静止
+//!
+//! ```bash
+//! cargo test -p wind-agent --test llm_flow -- --include-ignored --nocapture
+//! ```
+//!
+//! 提供商参数取自仓库根目录的 .env, 事件直接打印到标准输出
+
+use std::time::Duration;
+use tokio::time::timeout;
+use wind_agent::tree::event::TreeEvent;
+
+#[path = "common/lib.rs"]
+mod common;
+
+/// 一句话就能回答的任务, 读日志时可以核对
+const TASK: &str = "用一句话回答: 2+2 等于几";
+
+/// 一次往返的最长等待时间
+const FLOW_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[ignore = "need .env"]
+#[tokio::test]
+async fn a_real_llm_flow_test() {
+    common::init();
+    let handle = common::start(common::ds_llm_flow_route());
+    let mut events = handle.subscribe();
+
+    handle
+        .enqueue(None, common::user(TASK))
+        .await
+        .expect("enqueue the user task");
+
+    timeout(FLOW_TIMEOUT, async {
+        loop {
+            let event = events.recv().await.expect("receive an event");
+            println!("{event:?}");
+            if matches!(event, TreeEvent::Sealed { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the flow reaches quiescence before the timeout");
+}

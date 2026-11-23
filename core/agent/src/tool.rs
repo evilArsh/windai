@@ -42,17 +42,17 @@ pub trait ToolCaller: Send + Sync {
     async fn call(&self, arguments: Value) -> Result<Value>;
 }
 
-/// LLM 返回的统一 tool_call 结构
+/// Arguments of one tool call
 #[derive(Debug, Default, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ToolArg {
-    /// Whether the task runs inline or in the background.
+    /// Wait for the result (sync) or keep going and read the result later (background).
     pub mode: Option<Mode>,
     pub params: Option<Value>,
-    /// Whether to fork the parent agent context into the task.
+    /// Run the task on its own copy of the current conversation.
     pub fork: Option<bool>,
 }
 
-/// Tool execution mode.
+/// How the tool call runs
 #[derive(
     Debug,
     Clone,
@@ -67,6 +67,7 @@ pub struct ToolArg {
     schemars::JsonSchema,
 )]
 #[strum(serialize_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum Mode {
     /// Execute the tool call synchronously.
     #[default]
@@ -98,7 +99,7 @@ pub fn arguments_schema(input: Option<Schema>, mode: bool, fork: bool) -> Schema
                 Some(input) => Value::from(input),
                 None => json!({
                     "type": "string",
-                    "description": "task input text",
+                    "description": "The task this tool should carry out, as text.",
                 }),
             },
         );

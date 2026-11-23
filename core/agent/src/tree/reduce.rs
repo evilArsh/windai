@@ -702,7 +702,7 @@ mod tests {
         let root = tree.root().unwrap();
         let mut request = call("background");
         if let Content::ToolCallReq { call_arguments, .. } = &mut request.content[0] {
-            *call_arguments = Some("{\"mode\":\"Background\",\"params\":42}".into());
+            *call_arguments = Some("{\"mode\":\"background\",\"params\":42}".into());
         }
         finish(&mut tree, root, request);
         let child = tree.node(root).unwrap().children[0];
