@@ -1,41 +1,48 @@
+use std::sync::Arc;
+
 use super::{Task, TaskContext};
+use crate::tool::ToolCaller;
 use crate::tree::event::Event;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
 /// 外部 MCP 工具调用, 连接尚未接入
-pub struct McpCallTask {
+pub struct McpCallJob {
     pub call_id: String,
-    pub server: String,
-    pub tool: String,
+    pub caller: Arc<dyn ToolCaller>,
     /// 工具参数
     pub arguments: Value,
 }
 
-impl McpCallTask {
-    pub fn new(call_id: String, server: String, tool: String, arguments: Value) -> Self {
+impl McpCallJob {
+    pub fn new(call_id: String, caller: Arc<dyn ToolCaller>, arguments: Value) -> Self {
         Self {
             call_id,
-            server,
-            tool,
+            caller,
             arguments,
         }
     }
 }
 
 #[async_trait::async_trait]
-impl Task for McpCallTask {
+impl Task for McpCallJob {
     async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
+        log::debug!(
+            "[MCP Call]\ncall_id: {:?}, name: {:?}, arguments: {:?}",
+            self.call_id,
+            self.caller.name(),
+            self.arguments
+        );
+
         log::warn!(
-            "[McpCallTask] server {} is not connected, tool {} of call {} is dropped",
-            self.server,
-            self.tool,
+            "[McpCallTask] tool {} is not connected, call {} is dropped",
+            self.caller.name(),
             self.call_id
         );
         let event = Event::Failed {
             node: ctx.node,
             job: Some(ctx.job),
-            error: format!("mcp server is not connected: {}", self.server),
+            error: format!("mcp server is not connected: {}", self.caller.name()),
         };
         let _ = event_tx.send(event).await;
     }

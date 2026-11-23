@@ -1,5 +1,5 @@
 use super::{Task, TaskContext};
-use crate::tool::Builtin;
+use crate::tool::ToolCaller;
 use crate::tree::event::Event;
 use serde_json::Value;
 use std::sync::Arc;
@@ -7,35 +7,43 @@ use tokio::sync::mpsc;
 use wind_ai::{Content, Message, Role};
 
 /// 进程内工具调用
-pub struct ToolCallTask {
+pub struct ToolCallJob {
     pub call_id: String,
-    pub builtin: Arc<dyn Builtin>,
+    pub caller: Arc<dyn ToolCaller>,
     /// 工具参数
     pub arguments: Value,
 }
 
-impl ToolCallTask {
-    pub fn new(call_id: String, builtin: Arc<dyn Builtin>, arguments: Value) -> Self {
+impl ToolCallJob {
+    pub fn new(call_id: String, caller: Arc<dyn ToolCaller>, arguments: Value) -> Self {
         Self {
             call_id,
-            builtin,
+            caller,
             arguments,
         }
     }
 }
 
 #[async_trait::async_trait]
-impl Task for ToolCallTask {
+impl Task for ToolCallJob {
     async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
         let node = ctx.node;
         let job = ctx.job;
+
+        log::debug!(
+            "[Tool Call]\ncall_id: {:?}, name: {:?}, arguments: {:?}",
+            self.caller.name(),
+            self.call_id,
+            self.arguments
+        );
+
         let Self {
             call_id,
-            builtin,
+            caller,
             arguments,
         } = *self;
 
-        let event = match builtin.call(arguments).await {
+        let event = match caller.call(arguments).await {
             Ok(value) => Event::Completed {
                 node,
                 job,
@@ -44,7 +52,7 @@ impl Task for ToolCallTask {
             Err(error) => {
                 log::error!(
                     "[ToolCallTask] tool {} failed on node {node} job {job}: {error}",
-                    builtin.name()
+                    caller.name()
                 );
                 Event::Failed {
                     node,

@@ -80,7 +80,11 @@ pub(crate) trait OcrAdapter: Send + Sync {
 }
 
 fn url(endpoint: &str, model: &Model) -> Result<String, ProviderError> {
-    let path = model.endpoint.as_deref().unwrap_or(endpoint);
+    let path = model
+        .endpoint
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(endpoint);
     Ok(client::endpoint_url(&model.base_url, path)?)
 }
 

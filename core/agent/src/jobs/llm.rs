@@ -76,6 +76,7 @@ impl LlmTask {
         let mut pending = Vec::new();
         let mut flush = interval(FLUSH_INTERVAL);
         flush.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        log::debug!("[LLM job body]\n{:?}", self.body);
 
         try_stream! {
             let mut chunks: Pin<

@@ -1,21 +1,35 @@
-use super::tool::{Catalog, Source, Spec};
+use super::tool::{Catalog, Source, Spec, arguments_schema};
 use crate::error::{CoreError, Result};
 use crate::jobs::Task;
 use crate::jobs::dsocr::DsOcrTask;
 use crate::jobs::llm::LlmTask;
-use crate::jobs::mcpcall::McpCallTask;
-use crate::jobs::toolcall::ToolCallTask;
+use crate::jobs::mcpcall::McpCallJob;
+use crate::jobs::toolcall::ToolCallJob;
 use crate::tool::{ROUTE_MCP_CALL, ROUTE_TOOL_CALL};
+use schemars::Schema;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Arc;
 use wind_ai::{Adapter, Content, Message, Model, adapter_of};
 
 pub struct Route {
     pub name: String,
     pub model: Model,
     pub description: Option<String>,
-    pub input_schema: Option<Value>,
+    pub input_schema: Option<Schema>,
+
+    /// 是否开启路由运行模式
+    ///
+    /// 开启后, 该路由的任务可以被智能选择以 `Mode::Sync` 或者 `Mode::Background` 模式运行
+    ///
+    /// 如果不开启, 任务将默认以 `Mode::Sync` 执行
+    pub mode: bool,
+
+    /// 开启 fork 功能
+    ///
+    /// 开启后, 该路由的任务可以被智能选择以 `Mode::Sync` 或者 `Mode::Background` 模式运行
+    ///
+    /// 如果不开启, 任务运行时不会 fork 父 Agent 上下文
+    pub fork: bool,
 }
 
 impl Route {
@@ -23,9 +37,13 @@ impl Route {
         Some(Spec {
             name: self.name.clone(),
             description: Some(self.description.clone()?),
-            parameters: Some(serde_json::from_value(self.input_schema.clone()?).ok()?),
+            parameters: Some(self.parameters()),
             source: Source::Route(self.name.clone()),
         })
+    }
+
+    fn parameters(&self) -> Schema {
+        arguments_schema(self.input_schema.clone(), self.mode, self.fork)
     }
 }
 
@@ -66,39 +84,34 @@ impl Router {
         &self.tools
     }
 
-    fn build_tool_call(&self, input: &[Message]) -> Result<Box<dyn Task>> {
-        let (call_id, call_name, arguments) = first_call(input)?;
-        let spec = self
+    fn build_tool_call(&self, input: &[Message]) -> Option<Result<Box<dyn Task>>> {
+        let (call_id, call_name, arguments) = match first_call(input) {
+            Ok(res) => res,
+            Err(err) => return Some(Err(err)),
+        };
+        let spec = match self
             .tools
             .get(&call_name)
-            .ok_or_else(|| CoreError::Internal(format!("unknown tool: {call_name}")))?;
-        let Source::Builtin(builtin) = &spec.source else {
-            return Err(CoreError::Internal(format!(
-                "tool {call_name} is not a builtin"
-            )));
+            .ok_or_else(|| CoreError::Internal(format!("unknown tool: {call_name}")))
+        {
+            Ok(res) => res,
+            Err(err) => return Some(Err(err)),
         };
-        Ok(Box::new(ToolCallTask::new(
-            call_id,
-            Arc::clone(builtin),
-            arguments,
-        )))
-    }
 
-    fn build_mcp_call(&self, input: &[Message]) -> Result<Box<dyn Task>> {
-        let (call_id, call_name, arguments) = first_call(input)?;
-        let spec = self
-            .tools
-            .get(&call_name)
-            .ok_or_else(|| CoreError::Internal(format!("unknown tool: {call_name}")))?;
-        let Source::Mcp { server, tool } = &spec.source else {
-            return Err(CoreError::Internal(format!("tool {call_name} is not mcp")));
-        };
-        Ok(Box::new(McpCallTask::new(
-            call_id,
-            server.clone(),
-            tool.clone(),
-            arguments,
-        )))
+        match &spec.source {
+            Source::ToolCall(caller) => Some(Ok(Box::new(ToolCallJob::new(
+                call_id,
+                caller.clone(),
+                arguments,
+            )))),
+            // todo: mcp registry inject
+            Source::McpCall(caller) => Some(Ok(Box::new(McpCallJob::new(
+                call_id,
+                caller.clone(),
+                arguments,
+            )))),
+            Source::Route(_) => None,
+        }
     }
 
     /// todo:
@@ -107,19 +120,22 @@ impl Router {
     /// 3. mod (prompts,tools,skills,mcp,) hook
     pub fn build(
         &self,
-        name: Option<&str>,
+        route_name: Option<&str>,
         contexts: &[Message],
         input: Vec<Message>,
     ) -> Result<Box<dyn Task>> {
         if input.is_empty() {
             return Err(CoreError::Internal("input content is empty".to_string()));
         }
-        match name {
-            Some(ROUTE_TOOL_CALL) => return self.build_tool_call(&input),
-            Some(ROUTE_MCP_CALL) => return self.build_mcp_call(&input),
+        match route_name {
+            Some(ROUTE_TOOL_CALL | ROUTE_MCP_CALL)
+                if let Some(res) = self.build_tool_call(&input) =>
+            {
+                return res;
+            }
             _ => {}
         }
-        let (entry, adapter) = match name {
+        let (entry, adapter) = match route_name {
             Some(name) => {
                 let entry = self
                     .entries

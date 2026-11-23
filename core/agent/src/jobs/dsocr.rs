@@ -25,6 +25,7 @@ impl Task for DsOcrTask {
     async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
         let node = ctx.node;
         let job = ctx.job;
+        log::debug!("[DS Ocr]\nmodel: {:?}, input: {:?}", self.model, self.input,);
         let Self {
             adapter,
             model,

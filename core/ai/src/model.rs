@@ -1,7 +1,8 @@
 use crate::adapter::AdapterType;
 use serde_json::{Map, Value};
+use std::fmt;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Model {
     pub name: String,
     pub adapter: AdapterType,
@@ -28,4 +29,35 @@ impl Model {
             config: None,
         }
     }
+}
+
+impl fmt::Debug for Model {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Model")
+            .field("name", &self.name)
+            .field("adapter", &self.adapter)
+            .field("base_url", &self.base_url)
+            .field("api_key", &mask(&self.api_key))
+            .field("endpoint", &self.endpoint)
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl fmt::Display for Model {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} [{}] {} key={}",
+            self.name,
+            self.adapter,
+            self.base_url,
+            mask(&self.api_key)
+        )
+    }
+}
+
+/// api_key 的等长掩码
+fn mask(key: &str) -> String {
+    "*".repeat(key.chars().count())
 }

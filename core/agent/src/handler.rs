@@ -175,7 +175,7 @@ impl Agent {
     }
 
     fn notify(&self, event: TreeEvent) {
-        log::debug!("[Agent Event]\n{:?}", event);
+        log::debug!("[Agent] {:?}", event);
     }
 }
 

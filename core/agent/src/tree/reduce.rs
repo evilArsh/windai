@@ -252,7 +252,7 @@ impl Tree {
                 route.clone(),
                 vec![Content::new_text(args_str.unwrap_or_default())],
             ),
-            Source::Builtin(_) => (
+            Source::ToolCall(_) => (
                 tool::ROUTE_TOOL_CALL.to_string(),
                 vec![Content::ToolCallReq {
                     call_id: call_id.to_string(),
@@ -260,7 +260,7 @@ impl Tree {
                     call_arguments: args_str,
                 }],
             ),
-            Source::Mcp { .. } => (
+            Source::McpCall(_) => (
                 tool::ROUTE_MCP_CALL.to_string(),
                 vec![Content::ToolCallReq {
                     call_id: call_id.to_string(),
@@ -270,7 +270,7 @@ impl Tree {
             ),
         };
 
-        if mode == Mode::Background {
+        if mode.is_background() {
             self.push_pending_call_res(node, call_id, running_marker(call_id));
         }
         self.spawn(
@@ -278,7 +278,7 @@ impl Tree {
             Some(route),
             Some(call_id.to_string()),
             input,
-            mode == Mode::Background,
+            mode.is_background(),
         )
     }
 
@@ -536,7 +536,22 @@ fn running_marker(call_id: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool::Spec;
+    use crate::error::Result;
+    use crate::tool::{Spec, ToolCaller};
+    use std::sync::Arc;
+
+    struct Echo;
+
+    #[async_trait::async_trait]
+    impl ToolCaller for Echo {
+        fn name(&self) -> &str {
+            "tool"
+        }
+
+        async fn call(&self, arguments: Value) -> Result<Value> {
+            Ok(arguments)
+        }
+    }
 
     fn text(value: &str) -> Message {
         Message::new(Role::User, vec![Content::new_text(value)])
@@ -559,17 +574,7 @@ mod tests {
 
     fn catalog() -> Catalog {
         let mut catalog = Catalog::new();
-        catalog
-            .register(Spec {
-                name: "tool".into(),
-                description: None,
-                parameters: None,
-                source: Source::Mcp {
-                    server: "test".into(),
-                    tool: "echo".into(),
-                },
-            })
-            .unwrap();
+        catalog.register(Spec::mcp(Arc::new(Echo))).unwrap();
         catalog
     }
 

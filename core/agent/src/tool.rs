@@ -1,8 +1,9 @@
 use crate::error::CoreError;
 use crate::error::Result;
 use async_trait::async_trait;
+use schemars::{Schema, schema_for};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use wind_ai::{FunctionTool, Tools};
@@ -12,9 +13,9 @@ pub const ROUTE_MCP_CALL: &str = "wind_mcp_call";
 
 const NAME_MAX: usize = 64;
 
-/// 进程内工具
+/// 进程内/MCP工具
 #[async_trait]
-pub trait Builtin: Send + Sync {
+pub trait ToolCaller: Send + Sync {
     /// 工具名, 与路由名同一命名空间
     fn name(&self) -> &str;
 
@@ -23,50 +24,34 @@ pub trait Builtin: Send + Sync {
     }
 
     /// 参数 schema
-    fn parameters(&self) -> Option<ToolSchema> {
+    fn parameters(&self) -> Option<Schema> {
         None
     }
 
-    fn mode(&self) -> Mode {
-        Mode::Sync
+    /// 是否允许智能选择运行模式
+    fn mode(&self) -> bool {
+        true
+    }
+
+    /// 是否允许 fork 父 Agent 上下文
+    fn fork(&self) -> bool {
+        false
     }
 
     /// 返回值成为工具结果内容
     async fn call(&self, arguments: Value) -> Result<Value>;
 }
-/// todo:
-/// 外部 MCP 服务暴露的一个工具
-pub struct McpTool {
-    pub server: String,
-    pub name: String,
-    pub description: Option<String>,
-    pub parameters: Option<ToolSchema>,
-}
 
-impl McpTool {
-    /// 发送给模型的工具名
-    pub fn exposed_name(&self) -> String {
-        format!("{}__{}", self.server, self.name)
-    }
-}
-
-/// tool_call schema
+/// LLM 返回的统一 tool_call 结构
 #[derive(Debug, Default, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ToolSchema {
-    /// Tool running mode.
-    ///
-    /// If not specified, the tool supports any mode, and execution
-    /// falls back to `Mode::Sync` by default.
+pub struct ToolArg {
+    /// Whether the task runs inline or in the background.
     pub mode: Option<Mode>,
-
-    /// Concrete execution parameters for the tool.
     pub params: Option<Value>,
-
-    /// Whether to fork the parent agent's context.
-    ///
-    /// Defaults to `false` (no fork) when not specified.
+    /// Whether to fork the parent agent context into the task.
     pub fork: Option<bool>,
 }
+
 /// Tool execution mode.
 #[derive(
     Debug,
@@ -90,42 +75,79 @@ pub enum Mode {
     Background,
 }
 
+impl Mode {
+    pub fn is_sync(&self) -> bool {
+        matches!(self, Mode::Sync)
+    }
+
+    pub fn is_background(&self) -> bool {
+        matches!(self, Mode::Background)
+    }
+}
+
+/// tool_call 参数 schema: params 携带输入 schema, mode/fork 按开关保留
+pub fn arguments_schema(input: Option<Schema>, mode: bool, fork: bool) -> Schema {
+    let mut schema = schema_for!(ToolArg);
+    if let Some(properties) = schema
+        .pointer_mut("/properties")
+        .and_then(Value::as_object_mut)
+    {
+        properties.insert(
+            "params".to_string(),
+            match input {
+                Some(input) => Value::from(input),
+                None => json!({
+                    "type": "string",
+                    "description": "task input text",
+                }),
+            },
+        );
+        if !mode {
+            properties.remove("mode");
+        }
+        if !fork {
+            properties.remove("fork");
+        }
+    }
+    schema.insert("required".to_string(), json!(["params"]));
+    schema
+}
+
 pub enum Source {
     /// 模型能力路由
     Route(String),
     /// 进程内工具
-    Builtin(Arc<dyn Builtin>),
+    ToolCall(Arc<dyn ToolCaller>),
     /// 外部 MCP 服务工具
-    Mcp { server: String, tool: String },
+    McpCall(Arc<dyn ToolCaller>),
 }
 
 pub struct Spec {
     pub name: String,
     pub description: Option<String>,
-    pub parameters: Option<ToolSchema>,
+    pub parameters: Option<Schema>,
     pub source: Source,
 }
 
 impl Spec {
-    pub fn builtin(builtin: Arc<dyn Builtin>) -> Self {
-        let name = builtin.name().to_string();
-        Self {
-            name,
-            description: builtin.description().map(str::to_string),
-            parameters: builtin.parameters(),
-            source: Source::Builtin(builtin),
-        }
+    pub fn builtin(caller: Arc<dyn ToolCaller>) -> Self {
+        Self::of(Source::ToolCall(Arc::clone(&caller)), caller.as_ref())
     }
 
-    pub fn mcp(tool: McpTool) -> Self {
+    pub fn mcp(caller: Arc<dyn ToolCaller>) -> Self {
+        Self::of(Source::McpCall(Arc::clone(&caller)), caller.as_ref())
+    }
+
+    fn of(source: Source, caller: &dyn ToolCaller) -> Self {
         Self {
-            name: tool.exposed_name(),
-            description: tool.description,
-            parameters: tool.parameters,
-            source: Source::Mcp {
-                server: tool.server,
-                tool: tool.name,
-            },
+            name: caller.name().to_string(),
+            description: caller.description().map(str::to_string),
+            parameters: Some(arguments_schema(
+                caller.parameters(),
+                caller.mode(),
+                caller.fork(),
+            )),
+            source,
         }
     }
 
@@ -141,7 +163,7 @@ impl Spec {
     }
 }
 
-pub fn parse_arguments(arguments: Option<&str>) -> Result<ToolSchema> {
+pub fn parse_arguments(arguments: Option<&str>) -> Result<ToolArg> {
     let arguments =
         arguments.ok_or_else(|| CoreError::Internal("Missing tool call arguments".to_string()))?;
 
