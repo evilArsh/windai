@@ -241,11 +241,13 @@ fn response_of(data: &[u8]) -> Result<Message, AdapterError> {
                 ChatCompletionMessageToolCall::Function(tool) => (
                     tool.id,
                     tool.function.name.unwrap_or_default(),
-                    tool.function.arguments,
+                    arguments_of(tool.function.arguments),
                 ),
-                ChatCompletionMessageToolCall::Custom(tool) => {
-                    (tool.id, tool.custom.name, Some(tool.custom.input))
-                }
+                ChatCompletionMessageToolCall::Custom(tool) => (
+                    tool.id,
+                    tool.custom.name,
+                    arguments_of(Some(tool.custom.input)),
+                ),
             };
             content.push(Content::ToolCallReq {
                 call_id,
@@ -319,7 +321,12 @@ pub(crate) fn chunk_of(event: &Event) -> Result<Option<Delta>, AdapterError> {
         for chunk in delta.tool_calls.unwrap_or_default() {
             let (call_name, call_arguments) = chunk
                 .function
-                .map(|function| (function.name.unwrap_or_default(), function.arguments))
+                .map(|function| {
+                    (
+                        function.name.unwrap_or_default(),
+                        arguments_of(function.arguments),
+                    )
+                })
                 .unwrap_or_default();
             parts.push((
                 chunk.index,
@@ -409,6 +416,11 @@ fn content_of(mut parts: Vec<ContentObject>) -> Option<WireContent> {
         return Some(WireContent::Text(parts.remove(0).text.unwrap_or_default()));
     }
     Some(WireContent::Objects(parts))
+}
+
+/// 空串表示参数尚未产出
+fn arguments_of(arguments: Option<String>) -> Option<String> {
+    arguments.filter(|arguments| !arguments.is_empty())
 }
 
 fn transform_tools(tools: Option<&[Tools]>) -> Option<Vec<ChatCompletionTool>> {

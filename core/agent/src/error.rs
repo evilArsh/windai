@@ -1,4 +1,3 @@
-use std::any::Any;
 use wind_ai::AdapterError;
 use wind_ai::ProviderError;
 // use wind_event::dispatch::BusError;
@@ -77,11 +76,3 @@ impl From<serde_json::Error> for CoreError {
 // }
 
 pub type Result<T> = std::result::Result<T, CoreError>;
-
-pub(crate) fn panic_text(payload: &(dyn Any + Send)) -> &str {
-    payload
-        .downcast_ref::<&'static str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("non-string panic payload")
-}

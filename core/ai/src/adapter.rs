@@ -321,7 +321,7 @@ mod tests {
             AdapterType::OpenAICompletion
         );
         assert_eq!(
-            "openai_response".parse::<AdapterType>().expect("parse"),
+            "openai_responses".parse::<AdapterType>().expect("parse"),
             AdapterType::OpenAIResponses
         );
         assert_eq!(
