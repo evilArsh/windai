@@ -10,9 +10,6 @@ use crate::model::Model;
 use reqwest::multipart::{Form, Part};
 use serde_json::Value;
 
-/// 无图 Word、PowerPoint 能直接提取文字的后缀
-const DIRECT_TEXT: [&str; 4] = ["doc", "docx", "ppt", "pptx"];
-
 pub struct DeepSeekOcr;
 
 impl OcrAdapter for DeepSeekOcr {
@@ -20,13 +17,12 @@ impl OcrAdapter for DeepSeekOcr {
         "/v1/tools/ocr"
     }
 
-    async fn body(&self, _model: &Model, content: &[Content]) -> Result<Body, AdapterError> {
+    async fn body(&self, model: &Model, content: &[Content]) -> Result<Body, AdapterError> {
         let file = local_of(content).await?;
-        let purpose = purpose_of(&file.name);
         Ok(Body::Multipart(
             Form::new()
                 .part("file", Part::bytes(file.bytes).file_name(file.name))
-                .text("purpose", purpose.to_string()),
+                .text("purpose", purpose_of(model).to_string()),
         ))
     }
 
@@ -115,24 +111,24 @@ async fn local_of(content: &[Content]) -> Result<FileBytes, AdapterError> {
     }
 }
 
-/// 无图 Word、PowerPoint 直接提取文字，其余文件逐页识别
-fn purpose_of(name: &str) -> DsOcrPurpose {
-    let suffix = std::path::Path::new(name)
-        .extension()
-        .and_then(|suffix| suffix.to_str())
-        .map(str::to_lowercase);
-    match suffix.as_deref() {
-        Some(suffix) if DIRECT_TEXT.contains(&suffix) => DsOcrPurpose::TextRecognition,
-        _ => DsOcrPurpose::RichLayoutRecognition,
-    }
+/// config 的 `purpose` 改选逐页布局识别，缺省只取文字
+fn purpose_of(model: &Model) -> DsOcrPurpose {
+    model
+        .config
+        .as_ref()
+        .and_then(|config| config.get("purpose"))
+        .and_then(Value::as_str)
+        .and_then(|purpose| purpose.parse().ok())
+        .unwrap_or(DsOcrPurpose::TextRecognition)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{DeepSeekOcr, local_of, purpose_of, response_of};
-    use crate::adapter::OcrAdapter;
+    use crate::adapter::{AdapterType, OcrAdapter};
     use crate::error::AdapterError;
     use crate::message::{Content, Role};
+    use crate::model::Model;
     use crate::vendors::schema::deepseek_ocr::{DsOcrPage, DsOcrPurpose};
 
     const RESULT: &str = "\n\n\n{\"id\":\"ocr-1\",\"object\":\"ocr.result\",\"created\":1735689600,\"purpose\":\"text_recognition\",\"page_count\":2,\"pages\":[{\"index\":0,\"text\":\"first\",\"finish_reason\":\"stop\"},{\"index\":1,\"text\":\"second\",\"finish_reason\":\"length\"}],\"usage\":{\"input_tokens\":120,\"output_tokens\":30,\"total_tokens\":150}}";
@@ -190,15 +186,26 @@ mod tests {
         assert!(error.to_string().contains("OCR did not finish in time"));
     }
 
+    fn config_of(purpose: &str) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::Map::from_iter([("purpose".to_string(), serde_json::json!(purpose))])
+    }
+
     #[test]
-    fn the_purpose_follows_the_suffix() {
-        assert_eq!(purpose_of("report.docx"), DsOcrPurpose::TextRecognition);
-        assert_eq!(purpose_of("report.doc"), DsOcrPurpose::TextRecognition);
-        assert_eq!(purpose_of("deck.PPTX"), DsOcrPurpose::TextRecognition);
-        assert_eq!(purpose_of("deck.ppt"), DsOcrPurpose::TextRecognition);
-        assert_eq!(purpose_of("scan.pdf"), DsOcrPurpose::RichLayoutRecognition);
-        assert_eq!(purpose_of("scan.png"), DsOcrPurpose::RichLayoutRecognition);
-        assert_eq!(purpose_of("notes"), DsOcrPurpose::RichLayoutRecognition);
+    fn the_purpose_follows_the_config_and_defaults_to_text() {
+        let model = Model::new("ocr", AdapterType::DeepSeekOcr, "http://localhost", "");
+        assert_eq!(purpose_of(&model), DsOcrPurpose::TextRecognition);
+
+        let configured = Model {
+            config: Some(config_of("rich_layout_recognition")),
+            ..model.clone()
+        };
+        assert_eq!(purpose_of(&configured), DsOcrPurpose::RichLayoutRecognition);
+
+        let unknown = Model {
+            config: Some(config_of("nope")),
+            ..model
+        };
+        assert_eq!(purpose_of(&unknown), DsOcrPurpose::TextRecognition);
     }
 
     #[tokio::test]

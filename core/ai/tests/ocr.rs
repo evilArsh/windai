@@ -63,8 +63,8 @@ async fn the_form_carries_the_purpose_and_the_file() {
     );
     let body = String::from_utf8_lossy(&seen[0].body);
     assert!(
-        body.contains("name=\"purpose\"") && body.contains("rich_layout_recognition"),
-        "the purpose rides along as a form field"
+        body.contains("name=\"purpose\"") && body.contains("text_recognition"),
+        "the default purpose only asks for text"
     );
     assert!(
         body.contains("filename=\"scan.png\""),
@@ -91,7 +91,28 @@ async fn the_form_carries_the_purpose_and_the_file() {
 }
 
 #[tokio::test]
-async fn a_word_document_is_read_without_laying_it_out_page_by_page() {
+async fn a_configured_purpose_switches_the_recognition_to_layouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(200, RESULT).await;
+    let model = Model {
+        config: Some(serde_json::Map::from_iter([(
+            "purpose".to_string(),
+            serde_json::json!("rich_layout_recognition"),
+        )])),
+        ..model(&server, None, "")
+    };
+
+    adapter()
+        .once(&model, &[scan(dir.path())])
+        .await
+        .expect("identify the file");
+
+    let body = String::from_utf8_lossy(&server.seen()[0].body).into_owned();
+    assert!(body.contains("rich_layout_recognition"));
+}
+
+#[tokio::test]
+async fn a_word_document_keeps_its_name_and_the_default_purpose() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("report.docx");
     std::fs::write(&path, b"PK\x03\x04").unwrap();
@@ -106,10 +127,7 @@ async fn a_word_document_is_read_without_laying_it_out_page_by_page() {
         .expect("identify the file");
 
     let body = String::from_utf8_lossy(&server.seen()[0].body).into_owned();
-    assert!(
-        body.contains("text_recognition"),
-        "无图 word 直接提取文字，不需要逐页识别"
-    );
+    assert!(body.contains("text_recognition"));
     assert!(body.contains("filename=\"report.docx\""));
 }
 

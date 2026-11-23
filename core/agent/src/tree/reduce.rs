@@ -626,7 +626,7 @@ mod tests {
         let root = tree.root().unwrap();
         let arguments = json!({"params": [
             {"kind": "text", "content": "first"},
-            {"kind": "image", "content": "https://example.com/image.png"},
+            {"kind": "image", "content": "QUJD"},
             {"kind": "reasoning", "content": "thinking", "signature": "sig"},
             {"kind": "file", "source": "/scan.pdf"},
             {"kind": "tool_call_req", "call_id": "nested", "call_name": "tool", "call_arguments": "{}"},
@@ -660,7 +660,7 @@ mod tests {
             .cloned()
             .collect();
         let expected = vec![
-            Content::new_image("https://example.com/image.png"),
+            Content::new_image("QUJD"),
             Content::new_file_source("/scan.pdf"),
             Content::new_audio("AA==", "wav"),
         ];

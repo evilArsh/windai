@@ -58,14 +58,14 @@ pub enum Content {
         /// Plain text.
         content: String,
     },
-    /// Image data.
+    /// Image content; base64 data only, no local path or URL.
     Image {
         /// Base64-encoded image data.
         content: String,
     },
-    /// File content.
+    /// File content; `content` for base64 data, `source` for an absolute local path or an HTTP(S) URL.
     File {
-        /// Local absolute path or HTTP(S) URL. At most 100 MiB per file.
+        /// Absolute local path or HTTP(S) URL. At most 100 MiB per file.
         source: Option<String>,
         /// Inline base64-encoded file data.
         content: Option<String>,
@@ -73,10 +73,8 @@ pub enum Content {
         #[serde(flatten)]
         extra: Option<Map<String, Value>>,
     },
-    /// Audio content.
+    /// Audio content; base64 data only, no local path or URL.
     Audio {
-        /// Local absolute path to the audio file.
-        source: Option<String>,
         /// Base64-encoded audio data without the data header.
         content: String,
         /// Audio format, such as wav or mp3.
@@ -142,21 +140,8 @@ impl Content {
     #[inline]
     pub fn new_audio(content: impl Into<String>, format: impl Into<String>) -> Self {
         Self::Audio {
-            source: None,
             content: content.into(),
             format: Some(format.into()),
-            transcript: None,
-            extra: None,
-        }
-    }
-
-    /// 由本地路径在请求构造时读取
-    #[inline]
-    pub fn new_audio_source(source: impl Into<String>) -> Self {
-        Self::Audio {
-            source: Some(source.into()),
-            content: String::new(),
-            format: None,
             transcript: None,
             extra: None,
         }
