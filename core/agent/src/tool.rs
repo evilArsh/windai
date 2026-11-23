@@ -137,7 +137,6 @@ impl Spec {
                 .parameters
                 .as_ref()
                 .and_then(|schema| serde_json::to_value(schema).ok()),
-            strict: Some(true),
         })
     }
 }

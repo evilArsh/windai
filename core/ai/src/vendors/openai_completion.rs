@@ -422,7 +422,7 @@ fn transform_tools(tools: Option<&[Tools]>) -> Option<Vec<ChatCompletionTool>> {
                         name: func_tool.name.clone(),
                         description: func_tool.description.clone(),
                         parameters: func_tool.parameters.clone(),
-                        strict: func_tool.strict,
+                        strict: Some(true),
                     },
                 }),
             })
@@ -543,7 +543,6 @@ mod tests {
             name: "get_weather".into(),
             description: Some("look up the weather".into()),
             parameters: Some(serde_json::json!({ "type": "object" })),
-            strict: Some(true),
         })];
         let body = body_of(&model(), &[], Some(&tools));
         assert_eq!(body["tools"][0]["type"], serde_json::json!("function"));
