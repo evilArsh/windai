@@ -77,17 +77,10 @@ impl ChatAdapter for OpenAICompletion {
                     Content::Text { content } => parts.push(text_object(content)),
                     Content::Image { content } => parts.push(image_object(content)),
                     Content::Audio {
-                        content,
-                        format,
-                        source,
-                        ..
+                        content, format, ..
                     } => {
                         if !content.is_empty() {
                             parts.push(audio_object(content, format));
-                        } else if let Some(source) = source {
-                            let file = FileContent::read_sync(source)?;
-                            let format = format.clone().or_else(|| format_of(source));
-                            parts.push(audio_object(&file.base64, &format));
                         }
                     }
                     Content::File {
@@ -215,7 +208,6 @@ fn response_of(data: &[u8]) -> Result<Message, AdapterError> {
                 transcript,
                 data.filter(|data| !data.is_empty())
                     .map(|content| Content::Audio {
-                        source: None,
                         content,
                         format: None,
                         transcript: None,
@@ -309,7 +301,6 @@ pub(crate) fn chunk_of(event: &Event) -> Result<Option<Delta>, AdapterError> {
                 parts.push((
                     index,
                     Content::Audio {
-                        source: None,
                         content,
                         format: None,
                         transcript: audio.transcript,
@@ -400,13 +391,6 @@ fn file_object(content: &str, filename: Option<&str>) -> ContentObject {
     }
 }
 
-fn format_of(path: &str) -> Option<String> {
-    std::path::Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_lowercase)
-}
-
 /// 单段文本不带数组，多段内容保留顺序
 fn content_of(mut parts: Vec<ContentObject>) -> Option<WireContent> {
     if parts.is_empty() {
@@ -434,7 +418,7 @@ fn transform_tools(tools: Option<&[Tools]>) -> Option<Vec<ChatCompletionTool>> {
                         name: func_tool.name.clone(),
                         description: func_tool.description.clone(),
                         parameters: func_tool.parameters.clone(),
-                        strict: Some(true),
+                        strict: None,
                     },
                 }),
             })
@@ -757,7 +741,6 @@ mod tests {
         assert_eq!(
             fragment_of(&delta, 0),
             &Content::Audio {
-                source: None,
                 content: "QUJD".to_string(),
                 format: None,
                 transcript: None,
@@ -889,18 +872,12 @@ mod tests {
     }
 
     #[test]
-    fn an_audio_source_takes_its_format_from_the_suffix() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("clip.WAV");
-        std::fs::write(&path, b"RIFF").expect("write");
-
+    fn a_base64_audio_keeps_its_data_and_format() {
         let body = body_of(
             &model(),
             &[Message::new(
                 Role::User,
-                vec![Content::new_audio_source(
-                    path.to_str().expect("utf-8 path"),
-                )],
+                vec![Content::new_audio("UklGRg==", "wav")],
             )],
             None,
         );

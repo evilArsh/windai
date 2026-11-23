@@ -40,7 +40,7 @@ async fn the_form_carries_the_purpose_and_the_file() {
     let request = scan(dir.path());
 
     let message = adapter
-        .once(&model(&server, None, "sk-test"), &request)
+        .once(&model(&server, None, "sk-test"), &[request])
         .await
         .expect("identify the file");
 
@@ -100,7 +100,7 @@ async fn a_word_document_is_read_without_laying_it_out_page_by_page() {
     let _ = adapter()
         .once(
             &model(&server, None, ""),
-            &Content::new_file_source(path.to_str().unwrap()),
+            &[Content::new_file_source(path.to_str().unwrap())],
         )
         .await
         .expect("identify the file");
@@ -114,6 +114,31 @@ async fn a_word_document_is_read_without_laying_it_out_page_by_page() {
 }
 
 #[tokio::test]
+async fn a_network_file_is_downloaded_and_uploaded_with_its_name_and_purpose() {
+    let download = Server::start(200, "PK-network-file").await;
+    let ocr = Server::start(200, RESULT).await;
+    adapter()
+        .once(
+            &model(&ocr, None, "sk-test"),
+            &[
+                Content::new_text("read the document"),
+                Content::new_file_source(format!("{}/report.docx?token=test", download.base_url())),
+                Content::new_file_source("unused.pdf"),
+            ],
+        )
+        .await
+        .unwrap();
+    let downloaded = download.seen();
+    assert_eq!(downloaded[0].path, "/report.docx?token=test");
+    assert_eq!(downloaded[0].authorization, None);
+    let uploaded = ocr.seen();
+    let body = String::from_utf8_lossy(&uploaded[0].body);
+    assert!(body.contains("filename=\"report.docx\""));
+    assert!(body.contains("text_recognition"));
+    assert!(body.contains("PK-network-file"));
+}
+
+#[tokio::test]
 async fn a_custom_endpoint_overrides_the_adapters_path() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(200, RESULT).await;
@@ -121,7 +146,7 @@ async fn a_custom_endpoint_overrides_the_adapters_path() {
     let request = scan(dir.path());
 
     let _ = adapter
-        .once(&model(&server, Some("/v1/ocr"), ""), &request)
+        .once(&model(&server, Some("/v1/ocr"), ""), &[request])
         .await
         .expect("identify the file");
     assert_eq!(server.seen()[0].path, "/v1/ocr");
@@ -135,7 +160,7 @@ async fn an_error_object_in_a_200_is_refused_rather_than_read_as_a_result() {
     let request = scan(dir.path());
 
     let error = adapter
-        .once(&model(&server, None, ""), &request)
+        .once(&model(&server, None, ""), &[request])
         .await
         .expect_err("refuse the error body");
     assert!(
@@ -153,7 +178,7 @@ async fn a_rejected_upload_surfaces_the_status_and_the_body() {
     let request = scan(dir.path());
 
     let error = adapter
-        .once(&model(&server, None, ""), &request)
+        .once(&model(&server, None, ""), &[request])
         .await
         .expect_err("surface the status");
     match error {

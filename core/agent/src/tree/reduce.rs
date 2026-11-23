@@ -246,18 +246,46 @@ impl Tree {
             }
         };
         let mode = args.mode.unwrap_or(Mode::Sync);
-        let args_str = args.params.map(|p| p.to_string());
         let (route, input) = match &spec.source {
-            Source::Route(route) => (
-                route.clone(),
-                vec![Content::new_text(args_str.unwrap_or_default())],
-            ),
+            Source::Route(route) => {
+                let contents = match serde_json::from_value::<Vec<Content>>(
+                    args.params.unwrap_or(Value::Null),
+                ) {
+                    Ok(contents) => contents,
+                    Err(error) => {
+                        self.push_pending_call_res(
+                            node,
+                            call_id,
+                            Value::String(format!("invalid route params: {error}")),
+                        );
+                        return Vec::new();
+                    }
+                };
+                let mut input = Vec::new();
+                let mut texts = Vec::new();
+                let mut text_index = None;
+                for content in contents {
+                    match content {
+                        Content::Image { .. } | Content::File { .. } | Content::Audio { .. } => {
+                            input.push(content);
+                        }
+                        other => {
+                            text_index.get_or_insert(input.len());
+                            texts.push(other.to_string());
+                        }
+                    }
+                }
+                if let Some(index) = text_index {
+                    input.insert(index, Content::new_text(texts.join("\n\n")));
+                }
+                (route.clone(), input)
+            }
             Source::ToolCall(_) => (
                 tool::ROUTE_TOOL_CALL.to_string(),
                 vec![Content::ToolCallReq {
                     call_id: call_id.to_string(),
                     call_name: call_name.to_string(),
-                    call_arguments: args_str,
+                    call_arguments: args.params.map(|p| p.to_string()),
                 }],
             ),
             Source::McpCall(_) => (
@@ -265,7 +293,7 @@ impl Tree {
                 vec![Content::ToolCallReq {
                     call_id: call_id.to_string(),
                     call_name: call_name.to_string(),
-                    call_arguments: args_str,
+                    call_arguments: args.params.map(|p| p.to_string()),
                 }],
             ),
         };
@@ -576,6 +604,140 @@ mod tests {
         let mut catalog = Catalog::new();
         catalog.register(Spec::mcp(Arc::new(Echo))).unwrap();
         catalog
+    }
+
+    fn route_catalog() -> Catalog {
+        let mut catalog = Catalog::new();
+        catalog
+            .register(Spec {
+                name: "route".into(),
+                description: None,
+                parameters: None,
+                source: Source::Route("route".into()),
+            })
+            .unwrap();
+        catalog
+    }
+
+    #[test]
+    fn route_input_preserves_media_and_merges_text_and_whole_structured_blocks() {
+        let mut tree = Tree::new();
+        enqueue(&mut tree, None, text("question"));
+        let root = tree.root().unwrap();
+        let arguments = json!({"params": [
+            {"kind": "text", "content": "first"},
+            {"kind": "image", "content": "https://example.com/image.png"},
+            {"kind": "reasoning", "content": "thinking", "signature": "sig"},
+            {"kind": "file", "source": "/scan.pdf"},
+            {"kind": "tool_call_req", "call_id": "nested", "call_name": "tool", "call_arguments": "{}"},
+            {"kind": "audio", "content": "AA==", "format": "wav"},
+            {"kind": "tool_call_res", "call_id": "nested", "content": {"ok": true}},
+            {"kind": "text", "content": "last"}
+        ]}).to_string();
+        tree.dispatch_tool_call(root, "call", "route", Some(&arguments), &route_catalog());
+        let child = tree.node(tree.node(root).unwrap().children[0]).unwrap();
+        let input = &child.task_pending[0].content;
+        assert_eq!(input.len(), 4);
+        let texts: Vec<_> = input
+            .iter()
+            .filter_map(|item| match item {
+                Content::Text { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![concat!(
+                "first\n\n",
+                "{\"kind\":\"reasoning\",\"content\":\"thinking\",\"signature\":\"sig\"}\n\n",
+                "{\"kind\":\"tool_call_req\",\"call_id\":\"nested\",\"call_name\":\"tool\",\"call_arguments\":\"{}\"}\n\n",
+                "{\"kind\":\"tool_call_res\",\"call_id\":\"nested\",\"content\":{\"ok\":true}}\n\nlast"
+            )]
+        );
+        let media: Vec<_> = input
+            .iter()
+            .filter(|item| !matches!(item, Content::Text { .. }))
+            .cloned()
+            .collect();
+        let expected = vec![
+            Content::new_image("https://example.com/image.png"),
+            Content::new_file_source("/scan.pdf"),
+            Content::new_audio("AA==", "wav"),
+        ];
+        assert_eq!(
+            serde_json::to_value(media).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn tool_and_mcp_params_keep_their_json_shape() {
+        for mcp in [false, true] {
+            let mut catalog = Catalog::new();
+            let caller = Arc::new(Echo);
+            catalog
+                .register(if mcp {
+                    Spec::mcp(caller)
+                } else {
+                    Spec::builtin(caller)
+                })
+                .unwrap();
+            for params in [
+                json!(42),
+                json!({"file": "scan.pdf"}),
+                json!([1, 2]),
+                Value::Null,
+            ] {
+                let mut tree = Tree::new();
+                enqueue(&mut tree, None, text("question"));
+                let root = tree.root().unwrap();
+                let args = json!({"params": params}).to_string();
+                tree.dispatch_tool_call(root, "call", "tool", Some(&args), &catalog);
+                let child = tree.node(tree.node(root).unwrap().children[0]).unwrap();
+                assert_eq!(
+                    child.route.as_deref(),
+                    Some(if mcp {
+                        tool::ROUTE_MCP_CALL
+                    } else {
+                        tool::ROUTE_TOOL_CALL
+                    })
+                );
+                let Content::ToolCallReq { call_arguments, .. } = &child.task_pending[0].content[0]
+                else {
+                    panic!("expected a tool call");
+                };
+                let actual = call_arguments
+                    .as_deref()
+                    .map(|args| serde_json::from_str::<Value>(args).unwrap())
+                    .unwrap_or(Value::Null);
+                assert_eq!(actual, params);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_route_params_return_a_tool_error_without_spawning() {
+        for arguments in [
+            "{}",
+            r#"{"params":null}"#,
+            r#"{"params":42}"#,
+            r#"{"params":"text"}"#,
+            r#"{"params":[{"kind":"unknown"}]}"#,
+            r#"{"params":[{"kind":"text"}]}"#,
+        ] {
+            let mut tree = Tree::new();
+            enqueue(&mut tree, None, text("question"));
+            let root = tree.root().unwrap();
+            let effects =
+                tree.dispatch_tool_call(root, "call", "route", Some(arguments), &route_catalog());
+            assert!(effects.is_empty(), "{arguments}");
+            let parent = tree.node(root).unwrap();
+            assert!(parent.children.is_empty());
+            assert!(
+                matches!(parent.task_pending.last().unwrap().content.as_slice(),
+                [Content::ToolCallRes { call_id, content: Value::String(error) }] if call_id == "call" && error.contains("params"))
+            );
+        }
     }
 
     fn enqueue(tree: &mut Tree, node: Option<NodeId>, input: Message) {

@@ -1,3 +1,4 @@
+use super::client;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use mime_guess::mime;
@@ -69,6 +70,42 @@ pub struct FileBytes {
 }
 
 impl FileBytes {
+    pub async fn read_network(url: &str) -> Result<Self, FileError> {
+        let mut response = client::get()
+            .map_err(FileError::Network)?
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?;
+        if let Some(size) = response.content_length()
+            && size > MAX_FILE_SIZE
+        {
+            return Err(FileError::TooLarge {
+                size,
+                limit: MAX_FILE_SIZE,
+            });
+        }
+        let name = response
+            .url()
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("download")
+            .to_string();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            let size = bytes.len() as u64 + chunk.len() as u64;
+            if size > MAX_FILE_SIZE {
+                return Err(FileError::TooLarge {
+                    size,
+                    limit: MAX_FILE_SIZE,
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(Self { name, bytes })
+    }
+
     /// 同步读取，供同步的请求构造使用
     pub fn read_sync(path: impl AsRef<Path>) -> Result<Self, FileError> {
         let load = load_sync(path.as_ref())?;
@@ -143,6 +180,10 @@ fn kind_of(mime: &Mime) -> FileKind {
 
 #[derive(Debug, Error)]
 pub enum FileError {
+    #[error("network client failed: {0}")]
+    Network(String),
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
     #[error("path is not absolute: {}", .0.display())]
     NotAbsolute(PathBuf),
     #[error("path is a symlink: {}", .0.display())]
@@ -160,6 +201,86 @@ pub enum FileError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn serve(head: &str, bytes: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/scan.pdf?token=test",
+            listener.local_addr().unwrap()
+        );
+        let head = head.to_string();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            socket.read(&mut request).await.unwrap();
+            socket.write_all(head.as_bytes()).await.unwrap();
+            let _ = socket.write_all(&bytes).await;
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn network_reads_raw_bytes_and_filename_without_query() {
+        let url = serve(
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n",
+            b"%PDF".to_vec(),
+        )
+        .await;
+        let file = FileBytes::read_network(&url).await.unwrap();
+        assert_eq!(file.name, "scan.pdf");
+        assert_eq!(file.bytes, b"%PDF");
+    }
+
+    #[tokio::test]
+    async fn network_rejects_http_errors() {
+        let url = serve(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            vec![],
+        )
+        .await;
+        assert!(
+            FileBytes::read_network(&url)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("404")
+        );
+    }
+
+    #[tokio::test]
+    async fn network_rejects_declared_size_over_limit_before_reading_body() {
+        let url = serve(
+            "HTTP/1.1 200 OK\r\nContent-Length: 104857601\r\n\r\n",
+            vec![],
+        )
+        .await;
+        assert!(matches!(
+            FileBytes::read_network(&url).await,
+            Err(FileError::TooLarge {
+                size: 104857601,
+                limit: 104857600
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn network_enforces_limit_without_content_length() {
+        for size in [104857600, 104857601] {
+            let url = serve(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
+                vec![b'x'; size],
+            )
+            .await;
+            let result = FileBytes::read_network(&url).await;
+            if size == 104857600 {
+                assert_eq!(result.unwrap().bytes.len(), size);
+            } else {
+                assert!(matches!(result, Err(FileError::TooLarge { .. })));
+            }
+        }
+    }
 
     fn write(dir: &Path, name: &str, content: &[u8]) -> PathBuf {
         let path = dir.join(name);

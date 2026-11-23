@@ -169,7 +169,9 @@ impl Agent {
         };
 
         // input 消息进入上下文.
-        // input 消息包含 Content::ToolCallReq, Content::ToolCallRes
+        // input 消息类型
+        // 1. llm 请求 [Content::ToolCallReq, Content::ToolCallRes]
+        // 2. 独立的 [Content::ToolCallReq], 一次只能有一次工具调用,Tree必须确保独立分发给多个子节点
         let mut contexts = node.contexts.clone();
         contexts.extend(input.clone());
         match self.router.build(route, &contexts, input) {

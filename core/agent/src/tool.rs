@@ -24,7 +24,7 @@ pub trait ToolCaller: Send + Sync {
     }
 
     /// 参数 schema
-    fn parameters(&self) -> Option<Schema> {
+    fn parameters(&self) -> Option<Value> {
         None
     }
 
@@ -87,7 +87,7 @@ impl Mode {
 }
 
 /// tool_call 参数 schema: params 携带输入 schema, mode/fork 按开关保留
-pub fn arguments_schema(input: Option<Schema>, mode: bool, fork: bool) -> Schema {
+pub fn arguments_schema(input: Option<Value>, mode: bool, fork: bool) -> Schema {
     let mut schema = schema_for!(ToolArg);
     if let Some(properties) = schema
         .pointer_mut("/properties")
@@ -96,7 +96,7 @@ pub fn arguments_schema(input: Option<Schema>, mode: bool, fork: bool) -> Schema
         properties.insert(
             "params".to_string(),
             match input {
-                Some(input) => Value::from(input),
+                Some(input) => input,
                 None => json!({
                     "type": "string",
                     "description": "The task this tool should carry out, as text.",
@@ -120,6 +120,7 @@ pub enum Source {
     /// 进程内工具
     ToolCall(Arc<dyn ToolCaller>),
     /// 外部 MCP 服务工具
+    /// (name,description,parameters)
     McpCall(Arc<dyn ToolCaller>),
 }
 

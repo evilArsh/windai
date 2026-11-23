@@ -20,8 +20,8 @@ impl OcrAdapter for DeepSeekOcr {
         "/v1/tools/ocr"
     }
 
-    fn body(&self, _model: &Model, content: &Content) -> Result<Body, AdapterError> {
-        let file = local_of(content)?;
+    async fn body(&self, _model: &Model, content: &[Content]) -> Result<Body, AdapterError> {
+        let file = local_of(content).await?;
         let purpose = purpose_of(&file.name);
         Ok(Body::Multipart(
             Form::new()
@@ -90,17 +90,29 @@ fn page_of(page: DsOcrResultPage) -> DsOcrPage {
     }
 }
 
-fn local_of(content: &Content) -> Result<FileBytes, AdapterError> {
-    let Content::File {
+async fn local_of(content: &[Content]) -> Result<FileBytes, AdapterError> {
+    let Some(Content::File {
         source: Some(source),
         ..
-    } = content
+    }) = content
+        .iter()
+        .find(|content| matches!(content, Content::File { .. }))
     else {
         return Err(AdapterError::Unsupported(
-            "ocr reads a file from a local source".to_owned(),
+            "ocr requires the first file to have a local path or HTTP(S) source".to_owned(),
         ));
     };
-    FileBytes::read_sync(source).map_err(AdapterError::from)
+    if source
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || source
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        Ok(FileBytes::read_network(source).await?)
+    } else {
+        Ok(FileBytes::read_sync(source)?)
+    }
 }
 
 /// 无图 Word、PowerPoint 直接提取文字，其余文件逐页识别
@@ -189,10 +201,47 @@ mod tests {
         assert_eq!(purpose_of("notes"), DsOcrPurpose::RichLayoutRecognition);
     }
 
-    #[test]
-    fn content_without_a_source_is_refused() {
-        let error = local_of(&Content::new_file("JVBERg==", None)).expect_err("refuse the content");
+    #[tokio::test]
+    async fn content_without_a_source_is_refused() {
+        let error = local_of(&[Content::new_file("JVBERg==", None)])
+            .await
+            .expect_err("refuse the content");
 
         assert!(matches!(error, AdapterError::Unsupported(_)));
+    }
+
+    #[tokio::test]
+    async fn only_the_first_file_is_read_and_other_content_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("first.pdf");
+        std::fs::write(&path, b"%PDF").unwrap();
+        let file = local_of(&[
+            Content::new_text("read this"),
+            Content::new_image("https://example.com/ignored.png"),
+            Content::new_file_source(path.to_str().unwrap()),
+            Content::new_file_source(dir.path().join("missing.pdf").to_str().unwrap()),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(file.name, "first.pdf");
+        assert_eq!(file.bytes, b"%PDF");
+    }
+
+    #[tokio::test]
+    async fn a_first_file_without_source_is_not_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("second.pdf");
+        std::fs::write(&path, b"%PDF").unwrap();
+        let error = local_of(&[
+            Content::new_file("JVBERg==", None),
+            Content::new_file_source(path.to_str().unwrap()),
+        ])
+        .await
+        .unwrap_err();
+        assert!(matches!(error, AdapterError::Unsupported(_)));
+        assert!(matches!(
+            local_of(&[Content::new_text("no files")]).await,
+            Err(AdapterError::Unsupported(_))
+        ));
     }
 }

@@ -7,11 +7,11 @@ use wind_ai::{Content, Model, Ocr};
 pub struct DsOcrTask {
     pub adapter: Ocr,
     pub model: Model,
-    pub input: Content,
+    pub input: Vec<Content>,
 }
 
 impl DsOcrTask {
-    pub fn new(adapter: Ocr, input: Content, model: Model) -> Self {
+    pub fn new(adapter: Ocr, input: Vec<Content>, model: Model) -> Self {
         Self {
             adapter,
             model,
@@ -25,7 +25,7 @@ impl Task for DsOcrTask {
     async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
         let node = ctx.node;
         let job = ctx.job;
-        log::debug!("[DS Ocr]\nmodel: {:?}, input: {:?}", self.model, self.input,);
+        log::debug!("[DS Ocr]\nmodel: {:?}, input: {:?}", self.model, self.input);
         let Self {
             adapter,
             model,

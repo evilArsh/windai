@@ -39,49 +39,68 @@ pub enum Role {
     Developer,
 }
 
+/// A message content block; the `kind` tag selects the variant.
 #[derive(
     Debug, Clone, PartialEq, Serialize, Deserialize, strum::AsRefStr, schemars::JsonSchema,
 )]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum Content {
+    /// Model reasoning.
     Reasoning {
+        /// Reasoning text.
         content: String,
+        /// Provider-issued reasoning signature; omitted when absent.
         signature: Option<String>,
     },
+    /// Plain text data.
     Text {
+        /// Plain text.
         content: String,
     },
+    /// Image data.
     Image {
+        /// Base64-encoded image data.
         content: String,
     },
+    /// File content.
     File {
-        /// 文件本地路径
+        /// Local absolute path or HTTP(S) URL. At most 100 MiB per file.
         source: Option<String>,
-        /// 文件数据 base64
+        /// Inline base64-encoded file data.
         content: Option<String>,
-        /// 额外内容
+        /// Extra properties placed directly on this object, not nested under an `extra` field.
         #[serde(flatten)]
         extra: Option<Map<String, Value>>,
     },
+    /// Audio content.
     Audio {
-        /// 文件本地路径
+        /// Local absolute path to the audio file.
         source: Option<String>,
-        /// 文件数据 base64
+        /// Base64-encoded audio data without the data header.
         content: String,
+        /// Audio format, such as wav or mp3.
         format: Option<String>,
+        /// Transcript of the audio.
         transcript: Option<String>,
-        /// 额外内容
+        /// Extra properties placed directly on this object, not nested under an `extra` field.
         #[serde(flatten)]
         extra: Option<Map<String, Value>>,
     },
+    /// Tool call request.
     ToolCallReq {
+        /// Call identifier; matches `call_id` of the corresponding tool result.
         call_id: String,
+        /// Name of the tool being called.
         call_name: String,
+        /// JSON-encoded argument string.
         call_arguments: Option<String>,
     },
+    /// Tool call result.
     ToolCallRes {
+        /// Call identifier of the corresponding tool request.
         call_id: String,
+        /// Tool result as a JSON value.
         content: Value,
     },
 }

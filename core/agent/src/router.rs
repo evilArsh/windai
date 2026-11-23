@@ -6,7 +6,7 @@ use crate::jobs::llm::LlmTask;
 use crate::jobs::mcpcall::McpCallJob;
 use crate::jobs::toolcall::ToolCallJob;
 use crate::tool::{ROUTE_MCP_CALL, ROUTE_TOOL_CALL};
-use schemars::Schema;
+use schemars::{Schema, generate::SchemaSettings};
 use serde_json::Value;
 use std::collections::HashMap;
 use wind_ai::{Adapter, Content, Message, Model, adapter_of};
@@ -15,8 +15,6 @@ pub struct Route {
     pub name: String,
     pub model: Model,
     pub description: Option<String>,
-    pub input_schema: Option<Schema>,
-
     /// 是否开启路由运行模式
     ///
     /// 开启后, 该路由的任务可以被智能选择以 `Mode::Sync` 或者 `Mode::Background` 模式运行
@@ -43,7 +41,11 @@ impl Route {
     }
 
     fn parameters(&self) -> Schema {
-        arguments_schema(self.input_schema.clone(), self.mode, self.fork)
+        let input = SchemaSettings::default()
+            .with(|settings| settings.inline_subschemas = true)
+            .into_generator()
+            .into_root_schema_for::<Vec<Content>>();
+        arguments_schema(Some(input.into()), self.mode, self.fork)
     }
 }
 
@@ -163,20 +165,12 @@ impl Router {
                 tools,
             )?)),
             Adapter::Ocr(ocr) => {
-                let mut inputs = input.into_iter().flat_map(|message| message.content);
-                let content = inputs
-                    .next()
-                    .ok_or_else(|| CoreError::Internal("input content is empty".to_string()))?;
-                let extra = inputs.count();
-                if extra > 0 {
-                    log::warn!(
-                        "[router] entry {} takes one input, dropping {} extra",
-                        entry.name,
-                        extra
-                    );
-                }
+                let inputs = input
+                    .into_iter()
+                    .flat_map(|message| message.content)
+                    .collect();
                 // todo: 接入更多ocr
-                Ok(Box::new(DsOcrTask::new(ocr, content, entry.model.clone())))
+                Ok(Box::new(DsOcrTask::new(ocr, inputs, entry.model.clone())))
             }
         }
     }
@@ -205,4 +199,43 @@ fn first_call(input: &[Message]) -> Result<(String, String, Value)> {
         _ => Value::Null,
     };
     Ok((call_id.clone(), call_name.clone(), arguments))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wind_ai::AdapterType;
+
+    #[test]
+    fn route_declaration_requires_content_array_and_respects_mode_and_fork() {
+        for enabled in [false, true] {
+            let route = Route {
+                name: "ocr".into(),
+                model: Model::new("ocr", AdapterType::DeepSeekOcr, "http://localhost", ""),
+                description: Some("Read a document".into()),
+                mode: enabled,
+                fork: enabled,
+            };
+            let declaration = serde_json::to_value(route.spec().unwrap().declaration()).unwrap();
+            let schema = &declaration["parameters"];
+            assert_eq!(schema["required"], json!(["params"]));
+            assert_eq!(schema["properties"]["params"]["type"], "array");
+            let items = &schema["properties"]["params"]["items"];
+            let variants = items["oneOf"].as_array().unwrap();
+            assert_eq!(variants.len(), 7);
+            assert!(
+                items["description"]
+                    .as_str()
+                    .is_some_and(|description| !description.is_empty())
+            );
+            assert!(
+                variants
+                    .iter()
+                    .any(|variant| variant["properties"]["kind"]["const"] == "file")
+            );
+            assert_eq!(schema["properties"].get("mode").is_some(), enabled);
+            assert_eq!(schema["properties"].get("fork").is_some(), enabled);
+        }
+    }
 }

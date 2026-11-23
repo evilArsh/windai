@@ -164,15 +164,8 @@ fn input_content(ctx: &Message) -> Result<Vec<InputContent>, AdapterError> {
                     contents.push(input_file(&file.data_url(), Some(&file.name)));
                 }
             }
-            Content::Audio {
-                content, source, ..
-            } => {
-                if !content.is_empty() {
-                    contents.push(input_file(content, None));
-                } else if let Some(source) = source {
-                    let file = FileContent::read_sync(source)?;
-                    contents.push(input_file(&file.data_url(), Some(&file.name)));
-                }
+            Content::Audio { content, .. } if !content.is_empty() => {
+                contents.push(input_file(content, None));
             }
             _ => {}
         }

@@ -75,7 +75,11 @@ pub(crate) trait ChatAdapter: Send + Sync {
 
 pub(crate) trait OcrAdapter: Send + Sync {
     fn default_endpoint(&self) -> &'static str;
-    fn body(&self, model: &Model, content: &Content) -> Result<Body, AdapterError>;
+    fn body(
+        &self,
+        model: &Model,
+        content: &[Content],
+    ) -> impl Future<Output = Result<Body, AdapterError>> + Send;
     fn response(&self) -> ResponseFn;
 }
 
@@ -154,11 +158,11 @@ pub(crate) async fn once_chat_stream<A: ChatAdapter + ?Sized>(
 pub(crate) async fn once_ocr<A: OcrAdapter + ?Sized>(
     adapter: &A,
     model: &Model,
-    content: &Content,
+    content: &[Content],
 ) -> Result<Message, ProviderError> {
     let url = url(adapter.default_endpoint(), model)?;
     let request = client::post(&url, &model.api_key)?.header(header::ACCEPT, "application/json");
-    let request = match adapter.body(model, content)? {
+    let request = match adapter.body(model, content).await? {
         Body::Json(value) => request.json(&value),
         Body::Multipart(form) => request.multipart(form),
     };
@@ -258,9 +262,9 @@ impl OcrAdapter for Ocr {
         }
     }
 
-    fn body(&self, model: &Model, content: &Content) -> Result<Body, AdapterError> {
+    async fn body(&self, model: &Model, content: &[Content]) -> Result<Body, AdapterError> {
         match self {
-            Self::DeepSeek(adapter) => adapter.body(model, content),
+            Self::DeepSeek(adapter) => adapter.body(model, content).await,
         }
     }
 
@@ -276,7 +280,7 @@ impl Ocr {
         OcrAdapter::default_endpoint(self)
     }
 
-    pub async fn once(&self, model: &Model, content: &Content) -> Result<Message, ProviderError> {
+    pub async fn once(&self, model: &Model, content: &[Content]) -> Result<Message, ProviderError> {
         once_ocr(self, model, content).await
     }
 }
