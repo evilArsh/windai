@@ -58,7 +58,7 @@ impl Node {
         // Role::User 合并为一条, 排在最后
         let mut users = Vec::new();
         messages.retain_mut(|message| {
-            if message.role == Role::User && !has_tool_calls(message) {
+            if message.role == Role::User {
                 users.append(&mut message.content);
                 false
             } else {
@@ -287,12 +287,14 @@ fn has_tool_result(message: &Message) -> bool {
             .all(|content| matches!(content, Content::ToolCallRes { .. }))
 }
 
+/// 拥有 ToolCallReq
+///
+/// 推理的响应 [Reasoning, ToolCallReq, ToolCallReq]
 fn has_tool_calls(message: &Message) -> bool {
-    !message.content.is_empty()
-        && message
-            .content
-            .iter()
-            .all(|content| matches!(content, Content::ToolCallReq { .. }))
+    message
+        .content
+        .iter()
+        .any(|content| matches!(content, Content::ToolCallReq { .. }))
 }
 
 /// 待消费顺序: ToolCallReq, ToolCallRes, 其它, Role::User

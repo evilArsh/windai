@@ -652,6 +652,25 @@ mod tests {
     }
 
     #[test]
+    fn a_reasoning_part_does_not_hide_the_tool_calls() {
+        let mut tree = Tree::new();
+        enqueue(&mut tree, None, text("question"));
+        let root = tree.root().unwrap();
+        let mut mixed = call("first");
+        mixed.content.insert(
+            0,
+            Content::Reasoning {
+                content: "think".to_string(),
+                signature: None,
+            },
+        );
+        finish(&mut tree, root, mixed);
+        let node = tree.node(root).unwrap();
+        assert_eq!(node.phase, Phase::Awaiting);
+        assert_eq!(node.children.len(), 1);
+    }
+
+    #[test]
     fn unclaimed_result_blocks_new_work_until_parent_takes_it() {
         let mut tree = Tree::new();
         let parent = tree
