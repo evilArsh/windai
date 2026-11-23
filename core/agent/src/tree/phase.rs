@@ -36,8 +36,28 @@ impl Phase {
         self.as_ref()
     }
 
+    pub fn is_running(&self) -> bool {
+        matches!(self, Phase::Running)
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        matches!(self, Phase::Suspended)
+    }
+
+    pub fn is_awaiting(&self) -> bool {
+        matches!(self, Phase::Awaiting)
+    }
+
+    pub fn is_done(&self) -> bool {
+        matches!(self, Phase::Done)
+    }
+
+    pub fn is_failed(&self) -> bool {
+        matches!(self, Phase::Failed)
+    }
+
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Phase::Done | Phase::Failed | Phase::Aborted)
+        self.is_done() || self.is_failed() || self.is_aborted()
     }
 
     pub fn is_aborted(&self) -> bool {

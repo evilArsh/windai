@@ -136,7 +136,7 @@ impl Agent {
     }
 
     async fn launch(&mut self, node_id: NodeId) -> Vec<Event> {
-        let Some(node) = self.tree.node_mut(node_id) else {
+        let Some(node) = self.tree.node(node_id) else {
             log::error!("Launch failed, node {node_id} not found");
             return vec![];
         };
@@ -147,7 +147,7 @@ impl Agent {
                 error: format!("Launch failed, job_id of {node_id} not found"),
             }];
         };
-        let input = node.take_pending();
+        let input = node.task_pending.clone();
         let route = node.route.as_deref();
         let ctx = TaskContext {
             node: node_id,
@@ -157,8 +157,9 @@ impl Agent {
 
         // input 消息进入上下文.
         // input 消息包含 Content::ToolCallReq, Content::ToolCallRes
-        node.contexts.extend(input.clone());
-        match self.router.build(route, &node.contexts, input) {
+        let mut contexts = node.contexts.clone();
+        contexts.extend(input.clone());
+        match self.router.build(route, &contexts, input) {
             Ok(task) => {
                 self.jobs.launch(ctx, task);
                 vec![]
@@ -175,5 +176,42 @@ impl Agent {
 
     fn notify(&self, event: TreeEvent) {
         log::debug!("[Agent Event]\n{:?}", event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wind_ai::{Content, Role};
+
+    #[tokio::test]
+    async fn launch_preserves_active_input_until_completion_even_when_build_fails() {
+        let (mut agent, _) = Agent::new(AgentOptions {
+            cancel: CancellationToken::new(),
+            restored: None,
+            entries: Vec::new(),
+        });
+        let input = Message::new(Role::User, vec![Content::new_file_source("input.pdf")]);
+        agent.tree.reduce(
+            Event::Enqueue {
+                node: None,
+                input: input.clone(),
+            },
+            agent.router.catalog(),
+        );
+        let root = agent.tree.root().unwrap();
+        let events = agent.launch(root).await;
+        assert_eq!(events.len(), 1);
+        let node = agent.tree.node(root).unwrap();
+        assert!(node.contexts.is_empty());
+        assert_eq!(node.task_pending, vec![input.clone()]);
+        assert!(node.pending.is_empty());
+        for event in events {
+            agent.apply(event).await;
+        }
+        let node = agent.tree.node(root).unwrap();
+        assert!(node.task_pending.is_empty());
+        assert_eq!(node.contexts[0], input);
+        assert_eq!(node.contexts.len(), 2);
     }
 }

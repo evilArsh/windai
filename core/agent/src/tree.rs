@@ -23,12 +23,16 @@ pub struct Node {
     ///
     /// tool_call_id ∈ task_id
     pub task_id: Option<String>,
+    /// 在途消费列表
+    pub task_pending: Vec<Message>,
     /// LLM 请求上下文
     pub contexts: Vec<Message>,
     /// 待消费列表
     pub pending: Vec<Message>,
     /// 请求结果
     pub result: Option<Message>,
+    /// 子节点结果只会被父节点取一次
+    pub delivered: bool,
     pub error: Option<String>,
 }
 impl Node {
@@ -54,7 +58,7 @@ impl Node {
         // Role::User 合并为一条, 排在最后
         let mut users = Vec::new();
         messages.retain_mut(|message| {
-            if message.role == Role::User {
+            if message.role == Role::User && !has_tool_calls(message) {
                 users.append(&mut message.content);
                 false
             } else {
@@ -62,7 +66,7 @@ impl Node {
             }
         });
         if !users.is_empty() {
-            messages.push(Message::new(Role::User, users).to_text_content(Role::User));
+            messages.push(Message::new(Role::User, users));
         }
         messages
     }
@@ -72,7 +76,32 @@ impl Node {
     }
 
     pub(crate) fn take_result(&mut self) -> Option<Message> {
-        self.result.take()
+        if self.delivered {
+            return None;
+        }
+        let result = self.result.take()?;
+        self.delivered = true;
+        Some(result)
+    }
+
+    pub(crate) fn finish_job(&mut self, output: Message, phase: Phase, error: Option<String>) {
+        self.contexts.append(&mut self.task_pending);
+        self.push_context(output.clone());
+        if !self.delivered && self.parent.is_some() {
+            self.set_result(if has_tool_result(&output) {
+                output
+            } else if let Some(task_id) = &self.task_id {
+                Message::new(
+                    Role::Tool,
+                    vec![Content::new_tool_result(task_id, output.to_text().into())],
+                )
+            } else {
+                output
+            });
+        }
+        self.phase = phase;
+        self.job = None;
+        self.error = error;
     }
 }
 
@@ -122,8 +151,12 @@ impl Tree {
 
     /// 树安静
     pub fn is_quiescent(&self) -> bool {
-        self.nodes()
-            .all(|node| node.phase.is_terminal() && node.pending.is_empty())
+        self.nodes().all(|node| {
+            node.phase.is_terminal()
+                && node.pending.is_empty()
+                && node.task_pending.is_empty()
+                && node.result.is_none()
+        })
     }
 
     /// 后台节点以外的全部同步子节点
@@ -134,7 +167,10 @@ impl Tree {
         node.children
             .iter()
             .copied()
-            .filter(|child| self.node(*child).is_none_or(|node| !node.detached))
+            .filter(|child| {
+                self.node(*child)
+                    .is_none_or(|node| !node.detached && !node.delivered)
+            })
             .collect()
     }
 
@@ -148,7 +184,7 @@ impl Tree {
     fn all_terminal(&self, children: &[NodeId]) -> bool {
         children.iter().all(|child| {
             self.node(*child)
-                .is_none_or(|node| node.detached || node.phase.is_terminal())
+                .is_none_or(|node| node.detached || node.delivered || node.phase.is_terminal())
         })
     }
 
@@ -186,7 +222,6 @@ impl Tree {
             return None;
         }
         let node_id = self.next_node_id();
-        let job = self.next_job_id();
         self.nodes.insert(
             node_id,
             Node {
@@ -196,11 +231,13 @@ impl Tree {
                 parent,
                 route,
                 children: Vec::new(),
-                job: Some(job),
+                job: None,
                 detached,
+                task_pending: vec![],
                 pending: pending.map(messages_of).unwrap_or_default(),
                 contexts: vec![],
                 result: None,
+                delivered: parent.is_none(),
                 error: None,
             },
         );
@@ -219,8 +256,11 @@ impl Tree {
         Some(node_id)
     }
 
-    pub(crate) fn restore_node(&mut self, node: Node) {
+    pub(crate) fn restore_node(&mut self, mut node: Node) {
         let Node { id, parent, .. } = node;
+        self.node_seq = self.node_seq.max(id);
+        self.job_seq = self.job_seq.max(node.job.unwrap_or_default());
+        node.job = None;
         self.nodes.insert(id, node);
         if parent.is_none() && self.root.is_none() {
             self.root = Some(id);
@@ -240,6 +280,7 @@ impl Tree {
 
 fn has_tool_result(message: &Message) -> bool {
     message.role == Role::Tool
+        && !message.content.is_empty()
         && message
             .content
             .iter()
@@ -247,10 +288,11 @@ fn has_tool_result(message: &Message) -> bool {
 }
 
 fn has_tool_calls(message: &Message) -> bool {
-    message
-        .content
-        .iter()
-        .all(|content| matches!(content, Content::ToolCallReq { .. }))
+    !message.content.is_empty()
+        && message
+            .content
+            .iter()
+            .all(|content| matches!(content, Content::ToolCallReq { .. }))
 }
 
 /// 待消费顺序: ToolCallReq, ToolCallRes, 其它, Role::User

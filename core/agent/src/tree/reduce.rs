@@ -1,25 +1,22 @@
 use super::{
-    NodeId, Phase, Tree,
+    JobId, NodeId, Phase, Tree,
     event::{Effect, Event, TreeEvent},
-    has_tool_calls, has_tool_result,
+    has_tool_calls,
 };
 use crate::tool::{self, Catalog, Mode, ROUTE_MCP_CALL, ROUTE_TOOL_CALL, Source};
 use serde_json::{Value, json};
-use std::mem;
 use wind_ai::{Content, Message, Role};
 
 impl Tree {
     pub fn reduce(&mut self, event: Event, catalog: &Catalog) -> Vec<Effect> {
         let before = self.is_quiescent();
         let mut effects = self.reduce_inner(event, catalog);
-
         if !before
             && self.is_quiescent()
             && let Some(root) = self.root()
         {
             effects.push(Effect::Publish(TreeEvent::Sealed { root }));
         }
-
         effects
     }
 
@@ -53,11 +50,26 @@ impl Tree {
                 if !current.phase.is_terminal() {
                     return effects;
                 }
-                effects.extend(self.start_round(node));
+                effects.extend(self.resume(node));
                 effects
             }
 
-            Event::Resume { node } => self.resume(node),
+            Event::Resume { node } => {
+                if let Some(current) = self.node_mut(node)
+                    && current.phase.is_suspended()
+                {
+                    current.phase = if current.task_pending.iter().any(has_tool_calls)
+                        && !matches!(
+                            current.route.as_deref(),
+                            Some(ROUTE_TOOL_CALL | ROUTE_MCP_CALL)
+                        ) {
+                        Phase::Awaiting
+                    } else {
+                        Phase::Done
+                    };
+                }
+                self.resume(node)
+            }
 
             Event::Abort { node } => {
                 let Some(phase) = self.node(node).map(|node| node.phase) else {
@@ -74,8 +86,10 @@ impl Tree {
                 effects
             }
 
-            // todo
-            Event::Suspended { node, job: _ } => {
+            Event::Suspended { node, job } => {
+                if !self.accepts_job(node, job) {
+                    return Vec::new();
+                }
                 let Some(current) = self.node_mut(node) else {
                     return Vec::new();
                 };
@@ -88,76 +102,75 @@ impl Tree {
                 })]
             }
 
-            Event::Completed { node, result, .. } => {
-                if let Some(node) = self.node(node)
-                    && node.phase.is_aborted()
-                {
+            Event::Completed { node, job, result } => {
+                if !self.accepts_job(node, job) {
                     return vec![];
                 }
                 self.completed(node, result, catalog, Phase::Done, None)
             }
 
             Event::Failed { node, job, error } => {
-                if let Some(node) = self.node(node)
-                    && node.phase.is_aborted()
-                {
+                if job.is_some_and(|job| !self.accepts_job(node, job)) {
                     return vec![];
                 }
                 let phase = Phase::Failed;
-                let Some(current) = self.node_mut(node) else {
+                let Some(current) = self.node(node) else {
                     return vec![];
                 };
-                match job {
-                    None => {
-                        current.error = Some(error.clone());
-                        current.set_job(None);
-                        current.set_phase(phase);
-                        vec![Effect::Publish(TreeEvent::PhaseChanged {
-                            node,
-                            to: phase,
-                            error: Some(error),
-                        })]
-                    }
-                    Some(_) => {
-                        let result = match &current.task_id {
-                            Some(task_id) => Message::new(
-                                Role::Tool,
-                                vec![Content::new_tool_result(
-                                    task_id,
-                                    Value::String(error.clone()),
-                                )],
-                            ),
-                            None => Message::new(
-                                Role::Assistant,
-                                vec![Content::new_text(error.clone())],
-                            ),
-                        };
-                        self.completed(node, result, catalog, phase, Some(error))
-                    }
+                if !current.phase.is_running() {
+                    return Vec::new();
+                }
+                let result = match &current.task_id {
+                    Some(task_id) => Message::new(
+                        Role::Tool,
+                        vec![Content::new_tool_result(
+                            task_id,
+                            Value::String(error.clone()),
+                        )],
+                    ),
+                    None => Message::new(Role::Assistant, vec![Content::new_text(error.clone())]),
+                };
+                self.completed(node, result, catalog, phase, Some(error))
+            }
+
+            Event::Partial { node, job, delta } => {
+                if self.accepts_job(node, job) {
+                    vec![Effect::Publish(TreeEvent::Partial { node, delta })]
+                } else {
+                    Vec::new()
                 }
             }
 
-            Event::Partial { node, delta, .. } => {
-                vec![Effect::Publish(TreeEvent::Partial { node, delta })]
-            }
-
-            Event::Recovered { node: _ } => {
-                todo!()
-                // let needs_abort = self
-                //     .node(node)
-                //     .is_some_and(|node| matches!(node.phase, Phase::Running) && node.job.is_none());
-                // if needs_abort {
-                //     self.finish_terminal(node, Phase::Aborted, None)
-                // } else {
-                //     let effects = self.resume(node);
-                //     if effects.is_empty() {
-                //         self.reenter_parent_if_ready(node)
-                //     } else {
-                //         effects
-                //     }
-                // }
+            Event::Recovered { node } => {
+                let Some(current) = self.node(node) else {
+                    return Vec::new();
+                };
+                if current.job.is_some() || current.phase.is_suspended() {
+                    return Vec::new();
+                }
+                if current.phase.is_running() {
+                    if current.task_pending.is_empty() {
+                        return self.reduce_inner(
+                            Event::Failed {
+                                node,
+                                job: None,
+                                error: "recovered job input is missing".into(),
+                            },
+                            catalog,
+                        );
+                    }
+                    return self.start_round(node);
+                }
+                let mut effects = self.reenter_parent_if_ready(node);
+                effects.extend(self.resume(node));
+                effects
             }
         }
+    }
+
+    fn accepts_job(&self, node: NodeId, job: JobId) -> bool {
+        self.node(node)
+            .is_some_and(|node| node.phase.is_running() && node.job == Some(job))
     }
 
     fn completed(
@@ -168,74 +181,37 @@ impl Tree {
         final_phase: Phase,
         error: Option<String>,
     ) -> Vec<Effect> {
-        if self.node(node).is_none() {
-            return vec![];
-        }
-
-        // 返回 toolcall 表示节点运行未结束,需要继续执行工具调用
-        if has_tool_calls(&result) {
-            let tool_calls = tool_calls_of(&result);
-            let mut effects = Vec::new();
-            for (call_id, call_name, arguments) in tool_calls {
-                effects
-                    .extend(self.dispatch_tool_call(node, call_id, call_name, arguments, catalog));
-            }
-            if let Some(current) = self.node_mut(node) {
-                current.push_pending(result);
-                current.set_phase(Phase::Awaiting);
-            }
-            if effects.is_empty() {
-                return self.resume(node);
-            }
-            effects.push(Effect::Publish(TreeEvent::PhaseChanged {
-                node,
-                to: Phase::Awaiting,
-                error: None,
-            }));
-            return effects;
-        }
         let Some(current) = self.node_mut(node) else {
             return Vec::new();
         };
-        current.push_context(result.clone());
-        // builtin tool call res
-        if has_tool_result(&result) {
-            if current.detached {
-                // detached 型 tool call 结果组装为普通 Text 结果, 作为下一轮的输入
-                current.set_result(result.to_text_content(Role::User));
-            } else {
-                current.set_result(result);
-            }
-        }
-        // non-builtin tool: other route(llm ...), 手动组装
-        else {
-            if current.detached {
-                current.set_result(result.to_text_content(Role::User));
-            } else {
-                if let Some(task_id) = current.task_id.as_ref() {
-                    current.set_result(Message::new(
-                        Role::Tool,
-                        vec![Content::new_tool_result(
-                            task_id,
-                            Value::String(result.to_text()),
-                        )],
-                    ));
-                } else {
-                    // root node
-                }
-            }
-        }
-        if !current.pending.is_empty() {
-            self.start_round(node)
-        } else {
-            let mut eff = vec![Effect::Publish(TreeEvent::PhaseChanged {
+        // 返回 toolcall 表示节点运行未结束,需要继续执行工具调用
+        if final_phase.is_done() && has_tool_calls(&result) {
+            current.contexts.append(&mut current.task_pending);
+            current.task_pending.push(result.clone());
+            current.set_job(None);
+            current.set_phase(Phase::Awaiting);
+            current.error = None;
+            let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
                 node,
-                to: final_phase,
-                error,
+                to: Phase::Awaiting,
+                error: None,
             })];
-            eff.extend(self.reenter_parent_if_ready(node));
-            eff
+            for (call_id, call_name, arguments) in tool_calls_of(&result) {
+                effects
+                    .extend(self.dispatch_tool_call(node, call_id, call_name, arguments, catalog));
+            }
+            effects.extend(self.resume(node));
+            return effects;
         }
+        current.finish_job(result, final_phase, error.clone());
+        let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
+            node,
+            to: final_phase,
+            error,
+        })];
+        effects.extend(self.reenter_parent_if_ready(node));
+        effects.extend(self.resume(node));
+        effects
     }
 
     fn dispatch_tool_call(
@@ -317,65 +293,114 @@ impl Tree {
         ) else {
             return Vec::new();
         };
-        vec![
-            Effect::Publish(TreeEvent::NodeCreated {
-                node: child,
-                parent: Some(parent),
-            }),
-            Effect::Launch { node: child },
-        ]
+        let mut effects = vec![Effect::Publish(TreeEvent::NodeCreated {
+            node: child,
+            parent: Some(parent),
+        })];
+        effects.extend(self.start_round(child));
+        effects
     }
 
     fn push_pending_call_res(&mut self, node: NodeId, call_id: &str, content: Value) {
         let Some(current) = self.node_mut(node) else {
             return;
         };
-        current.push_pending(Message::new(
+        current.task_pending.push(Message::new(
             Role::Tool,
             vec![Content::new_tool_result(call_id, content)],
         ));
     }
 
-    fn resume(&mut self, node_id: NodeId) -> Vec<Effect> {
-        let Some(node) = self.node(node_id) else {
-            log::warn!("[tree] resume unknown node ignored: {node_id}");
+    fn resume(&mut self, node: NodeId) -> Vec<Effect> {
+        let Some(current) = self.node(node) else {
             return Vec::new();
         };
-        if !node.phase.is_terminal() {
+        if current.phase.is_suspended() {
             return Vec::new();
         }
-        if !self.all_children_terminal(node_id) {
-            return vec![];
+        let mut effects = self.collect_results(node);
+        let Some(current) = self.node(node) else {
+            return effects;
+        };
+        if current.phase.is_running() || current.result.is_some() {
+            return effects;
         }
-        let is_pending_ready = node.pending.is_empty();
-        let children = node.children.clone();
-        let mut gathered: Vec<Message> = Vec::new();
+        if current.phase.is_awaiting() {
+            let ready = current
+                .task_pending
+                .iter()
+                .flat_map(tool_calls_of)
+                .all(|(id, _, _)| {
+                    current.task_pending.iter().flat_map(|message| &message.content).any(|content| {
+                    matches!(content, Content::ToolCallRes { call_id, .. } if call_id == id)
+                })
+                });
+            if !ready || !self.all_children_terminal(node) {
+                return effects;
+            }
+        }
+        effects.extend(self.start_round(node));
+        effects
+    }
+
+    fn collect_results(&mut self, parent: NodeId) -> Vec<Effect> {
+        let Some(current) = self.node(parent) else {
+            return Vec::new();
+        };
+        let children = current.children.clone();
+        let mut effects = Vec::new();
         for child in children {
-            let Some(node) = self.node_mut(child) else {
+            let Some(current) = self.node(child) else {
                 continue;
             };
-            if node.phase.is_terminal()
-                && let Some(result) = node.take_result()
+            if current.delivered || !current.phase.is_terminal() || current.result.is_none() {
+                continue;
+            }
+            let detached = current.detached;
+            let matches_call = self.node(parent).is_some_and(|parent| {
+                parent.phase.is_awaiting()
+                    && parent
+                        .task_pending
+                        .iter()
+                        .flat_map(tool_calls_of)
+                        .any(|(id, _, _)| current.task_id.as_deref() == Some(id))
+            });
+            if !detached && !matches_call {
+                continue;
+            }
+            let result = self.node_mut(child).and_then(|child| child.take_result());
+            if let Some(result) = result
+                && let Some(parent) = self.node_mut(parent)
             {
-                gathered.push(result);
+                if detached {
+                    parent.push_pending(result.to_text_content(Role::User));
+                } else {
+                    parent.task_pending.push(result);
+                }
             }
+            effects.extend(self.start_round(child));
         }
-        if gathered.is_empty() && !is_pending_ready {
-            return vec![];
-        }
-        if let Some(node) = self.node_mut(node_id) {
-            for message in gathered {
-                node.push_pending(message);
-            }
-        }
-        self.start_round(node_id)
+        effects
     }
 
     fn start_round(&mut self, node: NodeId) -> Vec<Effect> {
+        let Some(current) = self.node_mut(node) else {
+            return Vec::new();
+        };
+        if current.result.is_some() || current.job.is_some() {
+            return Vec::new();
+        }
+        if current.task_pending.is_empty() {
+            current.task_pending = current.take_pending();
+        }
+        if current.task_pending.is_empty() {
+            return Vec::new();
+        }
         let job = self.next_job_id();
         if let Some(current) = self.node_mut(node) {
             current.set_job(Some(job));
             current.set_phase(Phase::Running);
+            current.error = None;
         }
         vec![
             Effect::Publish(TreeEvent::PhaseChanged {
@@ -387,13 +412,6 @@ impl Tree {
         ]
     }
 
-    /// 中止节点
-    ///
-    /// 为未配对的 ToolCallReq 补 "aborted" 结果, 再将这些 ToolCallReq 与 ToolCallRes 按请求在前的顺序移入 contexts,
-    ///
-    /// 其余 pending 留在原地; tool/mcp 路由且带 task_id 时以 Tool 结果回报该 task_id, 否则回报 Assistant "aborted";
-    ///
-    /// 根节点没有父节点消费, 不写 result
     fn abort_node(&mut self, node: NodeId) -> Vec<Effect> {
         let Some(current) = self.node(node) else {
             return Vec::new();
@@ -402,59 +420,50 @@ impl Tree {
             return Vec::new();
         }
         let children = current.children.clone();
-        let mut gathered = Vec::new();
         for child in children {
-            if let Some(child) = self.node_mut(child)
-                && child.phase.is_terminal()
-                && let Some(result) = child.take_result()
+            let Some(current) = self.node_mut(child) else {
+                continue;
+            };
+            if !current.phase.is_terminal() {
+                continue;
+            }
+            let detached = current.detached;
+            if let Some(result) = current.take_result()
+                && let Some(parent) = self.node_mut(node)
             {
-                gathered.push(result);
+                if detached {
+                    parent.push_pending(result.to_text_content(Role::User));
+                } else {
+                    parent.task_pending.push(result);
+                }
             }
         }
         let Some(current) = self.node_mut(node) else {
             return Vec::new();
         };
-        current.pending.extend(gathered);
-        let call_ids: Vec<String> = current
-            .pending
-            .iter()
-            .flat_map(tool_calls_of)
-            .map(|(call_id, _, _)| call_id.to_string())
-            .collect();
-        let has_pending_calls = !call_ids.is_empty();
-        for call_id in call_ids {
-            let has_result = current.pending.iter().any(|message| {
-                message.content.iter().any(|content| {
-                    matches!(content, Content::ToolCallRes { call_id: id, .. } if id == &call_id)
-                })
-            });
-            if !has_result {
-                current.push_pending(Message::new(
-                    Role::Tool,
-                    vec![Content::new_tool_result(call_id, json!("aborted"))],
-                ));
+        let tool_task = matches!(
+            current.route.as_deref(),
+            Some(ROUTE_TOOL_CALL | ROUTE_MCP_CALL)
+        );
+        if !tool_task {
+            let call_ids: Vec<String> = current
+                .task_pending
+                .iter()
+                .flat_map(tool_calls_of)
+                .map(|(id, _, _)| id.to_string())
+                .collect();
+            for id in call_ids {
+                let answered = current.task_pending.iter().flat_map(|message| &message.content)
+                    .any(|content| matches!(content, Content::ToolCallRes { call_id, .. } if call_id == &id));
+                if !answered {
+                    current.task_pending.push(Message::new(
+                        Role::Tool,
+                        vec![Content::new_tool_result(id, json!("aborted"))],
+                    ));
+                }
             }
         }
-        let (mut tool_messages, pending): (Vec<_>, Vec<_>) = mem::take(&mut current.pending)
-            .into_iter()
-            .partition(|message| {
-                message.content.iter().any(|content| {
-                    matches!(
-                        content,
-                        Content::ToolCallReq { .. } | Content::ToolCallRes { .. }
-                    )
-                })
-            });
-        tool_messages.sort_by_key(|message| tool_calls_of(message).is_empty());
-        current.pending = pending;
-        current.contexts.extend(tool_messages);
-        let result = if !has_pending_calls
-            && matches!(
-                current.route.as_deref(),
-                Some(ROUTE_TOOL_CALL | ROUTE_MCP_CALL)
-            )
-            && let Some(task_id) = &current.task_id
-        {
+        let output = if tool_task && let Some(task_id) = &current.task_id {
             Message::new(
                 Role::Tool,
                 vec![Content::new_tool_result(task_id, json!("aborted"))],
@@ -462,29 +471,25 @@ impl Tree {
         } else {
             Message::new(Role::Assistant, vec![Content::new_text("aborted")])
         };
-        current.push_context(result.clone());
-        current.result = current.parent.map(|_| {
-            if current.detached {
-                result.to_text_content(Role::User)
-            } else {
-                result
-            }
-        });
-        current.error = None;
-        current.set_phase(Phase::Aborted);
+        let job = current.job;
+        current.finish_job(output, Phase::Aborted, None);
         let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
             node,
             to: Phase::Aborted,
             error: None,
         })];
-        if let Some(job) = current.job.take() {
+        if let Some(job) = job {
             effects.push(Effect::Stop { node, job });
         }
         effects
     }
 
     fn reenter_parent_if_ready(&mut self, child: NodeId) -> Vec<Effect> {
-        let Some(parent) = self.node(child).and_then(|node| node.parent) else {
+        let Some(parent) = self
+            .node(child)
+            .filter(|node| !node.delivered)
+            .and_then(|node| node.parent)
+        else {
             return Vec::new();
         };
         self.resume(parent)
@@ -517,6 +522,447 @@ fn running_marker(call_id: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool::Spec;
+
+    fn text(value: &str) -> Message {
+        Message::new(Role::User, vec![Content::new_text(value)])
+    }
+
+    fn answer(value: &str) -> Message {
+        Message::new(Role::Assistant, vec![Content::new_text(value)])
+    }
+
+    fn call(id: &str) -> Message {
+        Message::new(
+            Role::Assistant,
+            vec![Content::ToolCallReq {
+                call_id: id.into(),
+                call_name: "tool".into(),
+                call_arguments: Some("{\"params\":42}".into()),
+            }],
+        )
+    }
+
+    fn catalog() -> Catalog {
+        let mut catalog = Catalog::new();
+        catalog
+            .register(Spec {
+                name: "tool".into(),
+                description: None,
+                parameters: None,
+                source: Source::Mcp {
+                    server: "test".into(),
+                    tool: "echo".into(),
+                },
+            })
+            .unwrap();
+        catalog
+    }
+
+    fn enqueue(tree: &mut Tree, node: Option<NodeId>, input: Message) {
+        tree.reduce(Event::Enqueue { node, input }, &catalog());
+    }
+
+    fn finish(tree: &mut Tree, node: NodeId, result: Message) -> Vec<Effect> {
+        let job = tree.node(node).unwrap().job.unwrap();
+        tree.reduce(Event::Completed { node, job, result }, &catalog())
+    }
+
+    #[test]
+    fn input_moves_to_task_pending_and_later_input_waits() {
+        let mut tree = Tree::new();
+        enqueue(&mut tree, None, text("first"));
+        let root = tree.root().unwrap();
+        assert!(tree.node(root).unwrap().contexts.is_empty());
+        assert!(tree.node(root).unwrap().pending.is_empty());
+        assert_eq!(tree.node(root).unwrap().task_pending, vec![text("first")]);
+        enqueue(&mut tree, Some(root), text("later"));
+        assert_eq!(tree.node(root).unwrap().pending, vec![text("later")]);
+        finish(&mut tree, root, answer("first answer"));
+        let node = tree.node(root).unwrap();
+        assert_eq!(node.contexts, vec![text("first"), answer("first answer")]);
+        assert_eq!(node.task_pending, vec![text("later")]);
+        assert!(node.result.is_none());
+        assert!(node.delivered);
+        finish(&mut tree, root, answer("second answer"));
+        assert_eq!(tree.node(root).unwrap().phase, Phase::Done);
+        assert!(tree.node(root).unwrap().task_pending.is_empty());
+    }
+
+    #[test]
+    fn tool_chain_excludes_pending_and_delivered_children_do_not_block() {
+        let mut tree = Tree::new();
+        enqueue(&mut tree, None, text("question"));
+        let root = tree.root().unwrap();
+        finish(&mut tree, root, call("first"));
+        let child = tree.node(root).unwrap().children[0];
+        assert_eq!(tree.node(root).unwrap().contexts, vec![text("question")]);
+        assert_eq!(tree.node(root).unwrap().task_pending, vec![call("first")]);
+        enqueue(&mut tree, Some(root), text("later"));
+        enqueue(&mut tree, Some(child), text("child later"));
+        let response = Message::new(
+            Role::Tool,
+            vec![Content::new_tool_result("first", json!(42))],
+        );
+        finish(&mut tree, child, response.clone());
+        assert!(tree.node(child).unwrap().delivered);
+        assert!(tree.node(child).unwrap().result.is_none());
+        assert_eq!(tree.node(child).unwrap().phase, Phase::Running);
+        assert_eq!(tree.node(root).unwrap().phase, Phase::Running);
+        assert_eq!(
+            tree.node(root).unwrap().task_pending,
+            vec![call("first"), response]
+        );
+        assert_eq!(tree.node(root).unwrap().pending, vec![text("later")]);
+        finish(&mut tree, root, call("second"));
+        let second = tree.node(root).unwrap().children[1];
+        finish(
+            &mut tree,
+            second,
+            Message::new(
+                Role::Tool,
+                vec![Content::new_tool_result("second", json!(43))],
+            ),
+        );
+        assert_eq!(tree.node(root).unwrap().phase, Phase::Running);
+        finish(&mut tree, child, answer("private"));
+        assert!(tree.node(child).unwrap().result.is_none());
+        assert_eq!(tree.node(root).unwrap().pending, vec![text("later")]);
+        finish(&mut tree, root, answer("final"));
+        assert_eq!(tree.node(root).unwrap().task_pending, vec![text("later")]);
+    }
+
+    #[test]
+    fn unclaimed_result_blocks_new_work_until_parent_takes_it() {
+        let mut tree = Tree::new();
+        let parent = tree
+            .insert_node(None, Phase::Suspended, None, None, None, false)
+            .unwrap();
+        tree.node_mut(parent)
+            .unwrap()
+            .task_pending
+            .push(call("call"));
+        let child = tree
+            .insert_node(
+                Some(parent),
+                Phase::Done,
+                Some("call".into()),
+                Some("ocr".into()),
+                None,
+                false,
+            )
+            .unwrap();
+        enqueue(&mut tree, Some(child), text("work"));
+        enqueue(&mut tree, Some(child), text("later"));
+        finish(&mut tree, child, answer("value"));
+        let node = tree.node(child).unwrap();
+        assert_eq!(node.phase, Phase::Done);
+        assert!(!node.delivered);
+        assert_eq!(node.pending, vec![text("later")]);
+        assert!(
+            matches!(node.result.as_ref().unwrap().content.as_slice(), [Content::ToolCallRes { call_id, .. }] if call_id == "call")
+        );
+        enqueue(&mut tree, Some(child), text("more"));
+        assert_eq!(tree.node(child).unwrap().phase, Phase::Done);
+        tree.reduce(Event::Resume { node: parent }, &catalog());
+        assert!(tree.node(child).unwrap().delivered);
+        assert_eq!(tree.node(child).unwrap().phase, Phase::Running);
+        assert!(tree.node(child).unwrap().result.is_none());
+        finish(&mut tree, child, answer("private"));
+        assert!(tree.node(child).unwrap().result.is_none());
+        assert_eq!(
+            tree.node(child).unwrap().contexts.last(),
+            Some(&answer("private"))
+        );
+    }
+
+    #[test]
+    fn background_result_enters_pending_once_without_touching_active_job() {
+        let mut tree = Tree::new();
+        enqueue(&mut tree, None, text("question"));
+        let root = tree.root().unwrap();
+        let mut request = call("background");
+        if let Content::ToolCallReq { call_arguments, .. } = &mut request.content[0] {
+            *call_arguments = Some("{\"mode\":\"Background\",\"params\":42}".into());
+        }
+        finish(&mut tree, root, request);
+        let child = tree.node(root).unwrap().children[0];
+        assert_eq!(tree.node(root).unwrap().phase, Phase::Running);
+        let active = tree.node(root).unwrap().task_pending.clone();
+        enqueue(&mut tree, Some(child), text("more"));
+        finish(
+            &mut tree,
+            child,
+            Message::new(
+                Role::Tool,
+                vec![Content::new_tool_result("background", json!(42))],
+            ),
+        );
+        assert_eq!(tree.node(root).unwrap().task_pending, active);
+        assert_eq!(tree.node(root).unwrap().pending.len(), 1);
+        assert_eq!(tree.node(root).unwrap().pending[0].role, Role::User);
+        assert!(matches!(
+            tree.node(root).unwrap().pending[0].content.as_slice(),
+            [Content::Text { .. }]
+        ));
+        assert!(tree.node(child).unwrap().delivered);
+        finish(&mut tree, child, answer("private"));
+        assert_eq!(tree.node(root).unwrap().pending.len(), 1);
+    }
+
+    #[test]
+    fn recovered_running_task_uses_same_input_and_ignores_old_events() {
+        let mut tree = Tree::new();
+        enqueue(&mut tree, None, text("work"));
+        let root = tree.root().unwrap();
+        let old_job = tree.node(root).unwrap().job.unwrap();
+        enqueue(&mut tree, Some(root), text("later"));
+        let mut restored = Tree::new();
+        for node in tree.nodes.into_values() {
+            restored.restore_node(node);
+        }
+        restored.reduce(Event::Recovered { node: root }, &catalog());
+        let node = restored.node(root).unwrap();
+        assert_eq!(node.task_pending, vec![text("work")]);
+        assert_eq!(node.pending, vec![text("later")]);
+        assert!(node.contexts.is_empty());
+        assert!(node.job.unwrap() > old_job);
+        assert!(
+            restored
+                .reduce(Event::Recovered { node: root }, &catalog())
+                .is_empty()
+        );
+        assert!(
+            restored
+                .reduce(
+                    Event::Completed {
+                        node: root,
+                        job: old_job,
+                        result: answer("stale")
+                    },
+                    &catalog()
+                )
+                .is_empty()
+        );
+        finish(&mut restored, root, answer("done"));
+        assert_eq!(
+            restored.node(root).unwrap().task_pending,
+            vec![text("later")]
+        );
+    }
+
+    #[test]
+    fn recovery_reuses_tool_input_and_does_not_spawn_existing_children_again() {
+        for route in [ROUTE_TOOL_CALL, ROUTE_MCP_CALL] {
+            let mut tree = Tree::new();
+            let parent = tree
+                .insert_node(None, Phase::Awaiting, None, None, None, false)
+                .unwrap();
+            tree.node_mut(parent).unwrap().task_pending = vec![call("retry")];
+            let child = tree
+                .insert_node(
+                    Some(parent),
+                    Phase::Done,
+                    Some("retry".into()),
+                    Some(route.into()),
+                    Some(call("retry").content),
+                    false,
+                )
+                .unwrap();
+            tree.start_round(child);
+            enqueue(&mut tree, Some(child), text("later"));
+            let original = tree.node(child).unwrap().task_pending.clone();
+            let mut restored = Tree::new();
+            for node in tree.nodes.into_values() {
+                restored.restore_node(node);
+            }
+
+            restored.reduce(Event::Recovered { node: parent }, &catalog());
+            restored.reduce(Event::Recovered { node: child }, &catalog());
+
+            assert_eq!(restored.nodes().count(), 2);
+            assert_eq!(restored.node(parent).unwrap().phase, Phase::Awaiting);
+            assert_eq!(restored.node(child).unwrap().task_pending, original);
+            assert!(
+                matches!(original[0].content.as_slice(), [Content::ToolCallReq { call_id, call_arguments: Some(arguments), .. }] if call_id == "retry" && arguments == "{\"params\":42}")
+            );
+            finish(
+                &mut restored,
+                child,
+                Message::new(
+                    Role::Tool,
+                    vec![Content::new_tool_result("retry", json!(42))],
+                ),
+            );
+            assert!(restored.node(child).unwrap().delivered);
+            assert_eq!(
+                restored.node(child).unwrap().task_pending,
+                vec![text("later")]
+            );
+            assert_eq!(restored.node(parent).unwrap().phase, Phase::Running);
+            assert_eq!(restored.node(parent).unwrap().task_pending.len(), 2);
+        }
+    }
+
+    #[test]
+    fn recovery_delivers_saved_result_before_restarting_child() {
+        let mut tree = Tree::new();
+        let parent = tree
+            .insert_node(None, Phase::Awaiting, None, None, None, false)
+            .unwrap();
+        tree.node_mut(parent).unwrap().task_pending = vec![call("saved")];
+        let child = tree
+            .insert_node(
+                Some(parent),
+                Phase::Done,
+                Some("saved".into()),
+                None,
+                Some(vec![Content::new_text("later")]),
+                false,
+            )
+            .unwrap();
+        tree.node_mut(child).unwrap().result = Some(Message::new(
+            Role::Tool,
+            vec![Content::new_tool_result("saved", json!(42))],
+        ));
+        let mut restored = Tree::new();
+        for node in tree.nodes.into_values() {
+            restored.restore_node(node);
+        }
+        let parent_effects = restored.reduce(Event::Recovered { node: parent }, &catalog());
+        let child_effects = restored.reduce(Event::Recovered { node: child }, &catalog());
+        assert_eq!(
+            parent_effects
+                .iter()
+                .filter(|effect| matches!(effect, Effect::Launch { .. }))
+                .count(),
+            2
+        );
+        assert!(child_effects.is_empty());
+        assert!(restored.node(child).unwrap().delivered);
+        assert!(restored.node(child).unwrap().result.is_none());
+        assert_eq!(restored.node(parent).unwrap().task_pending.len(), 2);
+    }
+
+    #[test]
+    fn recovery_missing_active_input_fails_without_using_queued_work_as_retry() {
+        let mut tree = Tree::new();
+        let parent = tree
+            .insert_node(None, Phase::Suspended, None, None, None, false)
+            .unwrap();
+        let child = tree
+            .insert_node(
+                Some(parent),
+                Phase::Running,
+                Some("lost".into()),
+                None,
+                Some(vec![Content::new_text("later")]),
+                false,
+            )
+            .unwrap();
+        tree.reduce(Event::Recovered { node: child }, &catalog());
+        let child = tree.node(child).unwrap();
+        assert_eq!(child.phase, Phase::Failed);
+        assert!(child.result.is_some());
+        assert!(!child.delivered);
+        assert_eq!(child.pending, vec![text("later")]);
+        assert!(child.task_pending.is_empty());
+    }
+
+    #[test]
+    fn unknown_tool_and_invalid_arguments_produce_responses_in_current_task() {
+        for catalog in [Catalog::default(), catalog()] {
+            let mut tree = Tree::new();
+            enqueue(&mut tree, None, text("question"));
+            let root = tree.root().unwrap();
+            let mut request = call("bad");
+            if let Content::ToolCallReq { call_arguments, .. } = &mut request.content[0] {
+                *call_arguments = None;
+            }
+            let job = tree.node(root).unwrap().job.unwrap();
+            tree.reduce(
+                Event::Completed {
+                    node: root,
+                    job,
+                    result: request.clone(),
+                },
+                &catalog,
+            );
+            let root = tree.node(root).unwrap();
+            assert_eq!(root.phase, Phase::Running);
+            assert_eq!(root.task_pending[0], request);
+            assert!(
+                matches!(root.task_pending[1].content.as_slice(), [Content::ToolCallRes { call_id, .. }] if call_id == "bad")
+            );
+            assert!(root.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn abort_commits_active_input_and_never_republishes_a_delivered_result() {
+        let mut tree = Tree::new();
+        let parent = tree
+            .insert_node(None, Phase::Done, None, None, None, false)
+            .unwrap();
+        let child = tree
+            .insert_node(
+                Some(parent),
+                Phase::Done,
+                Some("once".into()),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        tree.node_mut(child).unwrap().delivered = true;
+        enqueue(&mut tree, Some(child), text("active"));
+        enqueue(&mut tree, Some(child), text("later"));
+        tree.reduce(Event::Abort { node: child }, &catalog());
+        let node = tree.node(child).unwrap();
+        assert_eq!(node.phase, Phase::Aborted);
+        assert_eq!(node.contexts[0], text("active"));
+        assert_eq!(node.contexts.len(), 2);
+        assert_eq!(node.pending, vec![text("later")]);
+        assert!(node.task_pending.is_empty());
+        assert!(node.result.is_none());
+        assert!(node.delivered);
+        assert!(tree.node(parent).unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn delivered_child_finishing_again_does_not_resume_its_parent() {
+        let mut tree = Tree::new();
+        let parent = tree
+            .insert_node(None, Phase::Aborted, None, None, None, false)
+            .unwrap();
+        tree.node_mut(parent).unwrap().pending = vec![text("waiting for explicit resume")];
+        let child = tree
+            .insert_node(
+                Some(parent),
+                Phase::Done,
+                Some("already delivered".into()),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        tree.node_mut(child).unwrap().delivered = true;
+        enqueue(&mut tree, Some(child), text("independent work"));
+
+        let effects = finish(&mut tree, child, answer("private"));
+
+        assert_eq!(tree.node(parent).unwrap().phase, Phase::Aborted);
+        assert_eq!(
+            tree.node(parent).unwrap().pending,
+            vec![text("waiting for explicit resume")]
+        );
+        assert!(tree.node(child).unwrap().result.is_none());
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Launch { node } if *node == parent))
+        );
+    }
 
     #[test]
     fn abort_stops_job_and_keeps_unrelated_pending() {
@@ -527,6 +973,7 @@ mod tests {
         let input = Message::new(Role::User, vec![Content::new_text("next request")]);
         let notice = Message::new(Role::Assistant, vec![Content::new_text("notice")]);
         let current = tree.node_mut(root).unwrap();
+        current.job = Some(1);
         let job = current.job.unwrap();
         current.push_pending(input.clone());
         current.push_pending(notice.clone());
@@ -535,8 +982,8 @@ mod tests {
         let effects = tree.abort_node(root);
 
         assert!(matches!(effects.as_slice(), [
-            Effect::Stop { node, job: stopped },
             Effect::Publish(TreeEvent::PhaseChanged { node: changed, to: Phase::Aborted, error: None }),
+            Effect::Stop { node, job: stopped },
         ] if *node == root && *changed == root && *stopped == job));
         let current = tree.node(root).unwrap();
         assert_eq!(current.phase, Phase::Aborted);
@@ -556,8 +1003,8 @@ mod tests {
     #[test]
     fn abort_result_uses_route_and_task_id() {
         for (route, task_id, role) in [
-            (None, Some("task"), Role::Assistant),
-            (Some("ocr"), Some("task"), Role::Assistant),
+            (None, Some("task"), Role::Tool),
+            (Some("ocr"), Some("task"), Role::Tool),
             (Some(ROUTE_TOOL_CALL), Some("task"), Role::Tool),
             (Some(ROUTE_MCP_CALL), Some("task"), Role::Tool),
             (Some(ROUTE_TOOL_CALL), None, Role::Assistant),
@@ -585,7 +1032,15 @@ mod tests {
             let current = tree.node(child).unwrap();
             let result = current.result.as_ref().unwrap();
             assert_eq!(result.role, role);
-            assert_eq!(current.contexts, vec![result.clone()]);
+            assert_eq!(current.contexts.len(), 1);
+            assert_eq!(
+                current.contexts[0].role,
+                if matches!(route, Some(ROUTE_TOOL_CALL | ROUTE_MCP_CALL)) && task_id.is_some() {
+                    Role::Tool
+                } else {
+                    Role::Assistant
+                }
+            );
             if role == Role::Tool {
                 assert!(
                     matches!(result.content.as_slice(), [Content::ToolCallRes { call_id, .. }] if call_id == "task")
@@ -600,7 +1055,7 @@ mod tests {
         let root = tree
             .insert_node(None, Phase::Awaiting, None, None, None, false)
             .unwrap();
-        let mut calls = Message::new(
+        let calls = Message::new(
             Role::Assistant,
             ["done", "waiting"]
                 .into_iter()
@@ -611,14 +1066,13 @@ mod tests {
                 })
                 .collect(),
         );
-        calls.content.insert(0, Content::new_text("calling tools"));
-        let mut done = Message::new(
+        let done = Message::new(
             Role::Tool,
             vec![Content::new_tool_result("done", json!(42))],
         );
-        done.push(Content::new_text("completed"));
         let input = Message::new(Role::User, vec![Content::new_text("next")]);
-        tree.node_mut(root).unwrap().pending = vec![input.clone(), done.clone(), calls.clone()];
+        tree.node_mut(root).unwrap().pending = vec![input.clone()];
+        tree.node_mut(root).unwrap().task_pending = vec![calls.clone(), done.clone()];
 
         tree.abort_node(root);
 
@@ -666,6 +1120,8 @@ mod tests {
             )
             .unwrap();
         tree.push_pending_call_res(root, "background", running_marker("background"));
+        tree.node_mut(root).unwrap().job = Some(1);
+        tree.node_mut(background).unwrap().job = Some(2);
 
         let effects = tree.reduce(Event::Abort { node: root }, &Catalog::default());
 
