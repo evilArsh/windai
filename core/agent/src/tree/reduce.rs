@@ -36,7 +36,7 @@ impl Tree {
                         Some(root) => root,
                         None => {
                             let Some(root) =
-                                self.insert_node(None, Phase::Done, None, None, None, false)
+                                self.insert_node(None, Phase::Done, None, None, None, false, false)
                             else {
                                 return Vec::new();
                             };
@@ -252,6 +252,7 @@ impl Tree {
             }
         };
         let mode = args.mode.unwrap_or(Mode::Sync);
+        let fork = args.fork.unwrap_or(false);
         let (route, input) = match source {
             Source::Route => {
                 let contents = match serde_json::from_value::<Vec<Content>>(
@@ -312,6 +313,7 @@ impl Tree {
             Some(route),
             Some(call_id.to_string()),
             input,
+            fork,
             mode.is_background(),
         )
     }
@@ -322,15 +324,17 @@ impl Tree {
         route: Option<String>,
         task_id: Option<String>,
         input: Vec<Content>,
+        fork: bool,
         detached: bool,
     ) -> Vec<Effect> {
         log::debug!(
-            "[Tree] start a new task\nparent: {}\nroute: {:?}\ntask_id: {:?}\ninput_len: {}\nis_background: {}",
+            "[Tree] start a new task\nparent: {}\nroute: {:?}\ntask_id: {:?}\ninput_len: {}\nis_background: {}\nfork: {}",
             parent,
             route.as_deref(),
             task_id,
             input.len(),
-            detached
+            detached,
+            fork
         );
         let Some(child) = self.insert_node(
             Some(parent),
@@ -338,6 +342,7 @@ impl Tree {
             task_id,
             route,
             Some(input),
+            fork,
             detached,
         ) else {
             return Vec::new();
@@ -788,6 +793,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fork_copies_parent_contexts_and_a_plain_spawn_starts_empty() {
+        let mut tree = Tree::new();
+        enqueue(&mut tree, None, text("question"));
+        let root = tree.root().unwrap();
+        finish(&mut tree, root, answer("history"));
+        let history = tree.node(root).unwrap().contexts.clone();
+        assert_eq!(history.len(), 2);
+        let params = json!([{"kind": "text", "content": "work"}]);
+
+        let forked = json!({"params": params, "fork": true}).to_string();
+        tree.dispatch_tool_call(root, "forked", "route", Some(&forked), &route_catalog());
+        let plain = json!({"params": params}).to_string();
+        tree.dispatch_tool_call(root, "plain", "route", Some(&plain), &route_catalog());
+
+        let children = &tree.node(root).unwrap().children;
+        assert_eq!(tree.node(children[0]).unwrap().contexts, history);
+        assert!(tree.node(children[1]).unwrap().contexts.is_empty());
+    }
+
     fn enqueue(tree: &mut Tree, node: Option<NodeId>, input: Message) {
         tree.reduce(Event::Enqueue { node, input }, &catalog());
     }
@@ -884,7 +909,7 @@ mod tests {
     fn unclaimed_result_blocks_new_work_until_parent_takes_it() {
         let mut tree = Tree::new();
         let parent = tree
-            .insert_node(None, Phase::Suspended, None, None, None, false)
+            .insert_node(None, Phase::Suspended, None, None, None, false, false)
             .unwrap();
         tree.node_mut(parent)
             .unwrap()
@@ -897,6 +922,7 @@ mod tests {
                 Some("call".into()),
                 Some("ocr".into()),
                 None,
+                false,
                 false,
             )
             .unwrap();
@@ -1002,7 +1028,7 @@ mod tests {
         for route in [ROUTE_TOOL_CALL, ROUTE_MCP_CALL] {
             let mut tree = Tree::new();
             let parent = tree
-                .insert_node(None, Phase::Awaiting, None, None, None, false)
+                .insert_node(None, Phase::Awaiting, None, None, None, false, false)
                 .unwrap();
             tree.node_mut(parent).unwrap().task_pending = vec![call("retry")];
             let child = tree
@@ -1012,6 +1038,7 @@ mod tests {
                     Some("retry".into()),
                     Some(route.into()),
                     Some(call("retry").content),
+                    false,
                     false,
                 )
                 .unwrap();
@@ -1052,7 +1079,7 @@ mod tests {
     fn recovery_delivers_saved_result_before_restarting_child() {
         let mut tree = Tree::new();
         let parent = tree
-            .insert_node(None, Phase::Awaiting, None, None, None, false)
+            .insert_node(None, Phase::Awaiting, None, None, None, false, false)
             .unwrap();
         tree.node_mut(parent).unwrap().task_pending = vec![call("saved")];
         let child = tree
@@ -1062,6 +1089,7 @@ mod tests {
                 Some("saved".into()),
                 None,
                 Some(vec![Content::new_text("later")]),
+                false,
                 false,
             )
             .unwrap();
@@ -1090,7 +1118,7 @@ mod tests {
     fn recovery_missing_active_input_fails_without_using_queued_work_as_retry() {
         let mut tree = Tree::new();
         let parent = tree
-            .insert_node(None, Phase::Suspended, None, None, None, false)
+            .insert_node(None, Phase::Suspended, None, None, None, false, false)
             .unwrap();
         let child = tree
             .insert_node(
@@ -1099,6 +1127,7 @@ mod tests {
                 Some("lost".into()),
                 None,
                 Some(vec![Content::new_text("later")]),
+                false,
                 false,
             )
             .unwrap();
@@ -1144,7 +1173,7 @@ mod tests {
     fn abort_commits_active_input_and_never_republishes_a_delivered_result() {
         let mut tree = Tree::new();
         let parent = tree
-            .insert_node(None, Phase::Done, None, None, None, false)
+            .insert_node(None, Phase::Done, None, None, None, false, false)
             .unwrap();
         let child = tree
             .insert_node(
@@ -1153,6 +1182,7 @@ mod tests {
                 Some("once".into()),
                 None,
                 None,
+                false,
                 false,
             )
             .unwrap();
@@ -1175,7 +1205,7 @@ mod tests {
     fn delivered_child_finishing_again_does_not_resume_its_parent() {
         let mut tree = Tree::new();
         let parent = tree
-            .insert_node(None, Phase::Aborted, None, None, None, false)
+            .insert_node(None, Phase::Aborted, None, None, None, false, false)
             .unwrap();
         tree.node_mut(parent).unwrap().pending = vec![text("waiting for explicit resume")];
         let child = tree
@@ -1185,6 +1215,7 @@ mod tests {
                 Some("already delivered".into()),
                 None,
                 None,
+                false,
                 false,
             )
             .unwrap();
@@ -1210,7 +1241,7 @@ mod tests {
     fn abort_stops_job_and_keeps_unrelated_pending() {
         let mut tree = Tree::new();
         let root = tree
-            .insert_node(None, Phase::Running, None, None, None, false)
+            .insert_node(None, Phase::Running, None, None, None, false, false)
             .unwrap();
         let input = Message::new(Role::User, vec![Content::new_text("next request")]);
         let notice = Message::new(Role::Assistant, vec![Content::new_text("notice")]);
@@ -1256,7 +1287,7 @@ mod tests {
         ] {
             let mut tree = Tree::new();
             let root = tree
-                .insert_node(None, Phase::Awaiting, None, None, None, false)
+                .insert_node(None, Phase::Awaiting, None, None, None, false, false)
                 .unwrap();
             let child = tree
                 .insert_node(
@@ -1265,6 +1296,7 @@ mod tests {
                     task_id.map(str::to_string),
                     route.map(str::to_string),
                     None,
+                    false,
                     false,
                 )
                 .unwrap();
@@ -1300,7 +1332,7 @@ mod tests {
     fn abort_closes_pending_calls_without_replacing_existing_results() {
         let mut tree = Tree::new();
         let root = tree
-            .insert_node(None, Phase::Awaiting, None, None, None, false)
+            .insert_node(None, Phase::Awaiting, None, None, None, false, false)
             .unwrap();
         let calls = Message::new(
             Role::Assistant,
@@ -1339,7 +1371,7 @@ mod tests {
     fn abort_subtree_collects_child_results_and_stops_background_jobs() {
         let mut tree = Tree::new();
         let root = tree
-            .insert_node(None, Phase::Awaiting, None, None, None, false)
+            .insert_node(None, Phase::Awaiting, None, None, None, false, false)
             .unwrap();
         let child = tree
             .insert_node(
@@ -1348,6 +1380,7 @@ mod tests {
                 Some("done".to_string()),
                 None,
                 None,
+                false,
                 false,
             )
             .unwrap();
@@ -1363,6 +1396,7 @@ mod tests {
                 Some("background".to_string()),
                 Some(ROUTE_MCP_CALL.to_string()),
                 None,
+                false,
                 true,
             )
             .unwrap();
@@ -1398,7 +1432,7 @@ mod tests {
         assert!(tree.abort_node(99).is_empty());
         for phase in [Phase::Done, Phase::Failed, Phase::Aborted] {
             let node = tree
-                .insert_node(None, phase, None, None, None, false)
+                .insert_node(None, phase, None, None, None, false, false)
                 .unwrap();
             let result = Message::new(Role::Assistant, vec![Content::new_text("finished")]);
             tree.node_mut(node).unwrap().result = Some(result.clone());
@@ -1432,7 +1466,7 @@ mod tests {
     fn child_done_event_carries_output_before_tool_result_wrapping() {
         let mut tree = Tree::new();
         let parent = tree
-            .insert_node(None, Phase::Suspended, None, None, None, false)
+            .insert_node(None, Phase::Suspended, None, None, None, false, false)
             .unwrap();
         tree.node_mut(parent)
             .unwrap()
@@ -1445,6 +1479,7 @@ mod tests {
                 Some("call".into()),
                 None,
                 None,
+                false,
                 false,
             )
             .unwrap();

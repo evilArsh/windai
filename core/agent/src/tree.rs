@@ -213,6 +213,7 @@ impl Tree {
         task_id: Option<String>,
         route: Option<String>,
         pending: Option<Vec<Content>>,
+        fork: bool,
         detached: bool,
     ) -> Option<NodeId> {
         if let Some(parent_id) = parent
@@ -222,6 +223,13 @@ impl Tree {
             return None;
         }
         let node_id = self.next_node_id();
+        let contexts = match parent {
+            Some(parent_id) if fork => self
+                .node(parent_id)
+                .map(|node| node.contexts.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         self.nodes.insert(
             node_id,
             Node {
@@ -235,7 +243,7 @@ impl Tree {
                 detached,
                 task_pending: vec![],
                 pending: pending.map(messages_of).unwrap_or_default(),
-                contexts: vec![],
+                contexts,
                 result: None,
                 delivered: parent.is_none(),
                 error: None,
