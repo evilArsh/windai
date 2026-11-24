@@ -65,7 +65,6 @@ pub struct Agent {
 }
 impl Agent {
     pub fn new(options: AgentOptions) -> (Self, AgentHandle) {
-        let router = Router::new(options.entries);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CAPACITY);
         let (tree_tx, _) = broadcast::channel(SUBSCRIBER_CAPACITY);
         let handle = AgentHandle {
@@ -73,6 +72,9 @@ impl Agent {
             tree_tx: tree_tx.clone(),
             cancel: options.cancel.clone(),
         };
+        let mut router = Router::new();
+        router.register_route(options.entries);
+
         let mut tree = Tree::new();
         let jobs = Jobs::new(event_tx);
 
@@ -121,7 +123,7 @@ impl Agent {
     }
 
     async fn apply(&mut self, event: Event) {
-        let mut stack = vec![self.tree.reduce(event, self.router.catalog()).into_iter()];
+        let mut stack = vec![self.tree.reduce(event, &self.router).into_iter()];
         while let Some(effects) = stack.last_mut() {
             let Some(effect) = effects.next() else {
                 stack.pop();
@@ -129,7 +131,7 @@ impl Agent {
             };
             let events = self.execute(effect).await;
             for event in events.into_iter().rev() {
-                stack.push(self.tree.reduce(event, self.router.catalog()).into_iter());
+                stack.push(self.tree.reduce(event, &self.router).into_iter());
             }
         }
     }
@@ -161,7 +163,7 @@ impl Agent {
             }];
         };
         let input = node.task_pending.clone();
-        let route = node.route.as_deref();
+        let route = node.route.clone();
         let ctx = TaskContext {
             node: node_id,
             job: job_id,
@@ -174,7 +176,7 @@ impl Agent {
         // 2. 独立的 [Content::ToolCallReq], 一次只能有一次工具调用,Tree必须确保独立分发给多个子节点
         let mut contexts = node.contexts.clone();
         contexts.extend(input.clone());
-        match self.router.build(route, &contexts, input) {
+        match self.router.build(route.as_deref(), &contexts, input).await {
             Ok(task) => {
                 self.jobs.launch(ctx, task);
                 vec![]
@@ -233,7 +235,7 @@ mod tests {
                 node: None,
                 input: input.clone(),
             },
-            agent.router.catalog(),
+            &agent.router,
         );
         let root = agent.tree.root().unwrap();
         let events = agent.launch(root).await;

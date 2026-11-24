@@ -1,5 +1,5 @@
 use super::{Task, TaskContext};
-use crate::tool::ToolCaller;
+use crate::tool::BuiltinCaller;
 use crate::tree::event::Event;
 use serde_json::Value;
 use std::sync::Arc;
@@ -8,14 +8,14 @@ use wind_ai::{Content, Message, Role};
 
 /// 进程内工具调用
 pub struct ToolCallJob {
-    pub call_id: String,
-    pub caller: Arc<dyn ToolCaller>,
+    call_id: String,
+    caller: Arc<dyn BuiltinCaller>,
     /// 工具参数
-    pub arguments: Value,
+    arguments: Value,
 }
 
 impl ToolCallJob {
-    pub fn new(call_id: String, caller: Arc<dyn ToolCaller>, arguments: Value) -> Self {
+    pub fn new(call_id: String, caller: Arc<dyn BuiltinCaller>, arguments: Value) -> Self {
         log::debug!(
             "[New ToolCallJob]\ncall_id: {}\nname: {}\narguments: {}",
             call_id,

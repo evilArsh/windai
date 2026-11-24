@@ -40,9 +40,9 @@ pub(crate) fn messages_of(input: Vec<Content>) -> Vec<Message> {
 }
 
 pub struct LlmTask {
-    pub adapter: Chat,
-    pub model: Model,
-    pub body: Value,
+    adapter: Chat,
+    model: Model,
+    body: Value,
 }
 impl LlmTask {
     pub fn new(

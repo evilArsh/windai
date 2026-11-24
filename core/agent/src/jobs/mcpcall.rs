@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::{Task, TaskContext};
-use crate::tool::ToolCaller;
+use crate::tool::McpCaller;
 use crate::tree::event::Event;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -9,22 +9,29 @@ use wind_ai::{Content, Message, Role};
 
 /// 外部 MCP 工具调用, 连接尚未接入
 pub struct McpCallJob {
-    pub call_id: String,
-    pub caller: Arc<dyn ToolCaller>,
+    call_id: String,
+    call_name: String,
+    caller: Arc<dyn McpCaller>,
     /// 工具参数
-    pub arguments: Value,
+    arguments: Value,
 }
 
 impl McpCallJob {
-    pub fn new(call_id: String, caller: Arc<dyn ToolCaller>, arguments: Value) -> Self {
+    pub fn new(
+        call_id: String,
+        call_name: String,
+        arguments: Value,
+        caller: Arc<dyn McpCaller>,
+    ) -> Self {
         log::debug!(
             "[New McpCallJob]\ncall_id: {}\nname: {}\narguments: {}",
             call_id,
-            caller.name(),
+            call_name,
             arguments
         );
         Self {
             call_id,
+            call_name,
             caller,
             arguments,
         }
@@ -37,7 +44,7 @@ impl Task for McpCallJob {
         log::debug!(
             "[McpCallJob]\ncall_id: {:?}, name: {:?}, arguments: {:?}",
             self.call_id,
-            self.caller.name(),
+            self.call_name,
             self.arguments
         );
         let node = ctx.node;
@@ -47,9 +54,10 @@ impl Task for McpCallJob {
             call_id,
             caller,
             arguments,
+            call_name,
         } = *self;
 
-        let event = match caller.call(arguments).await {
+        let event = match caller.call(&call_name, arguments).await {
             Ok(value) => Event::Completed {
                 node,
                 job,
@@ -58,7 +66,7 @@ impl Task for McpCallJob {
             Err(error) => {
                 log::error!(
                     "[McpCallJob] tool {} failed on node {node} job {job}: {error}",
-                    caller.name()
+                    call_name
                 );
                 Event::Failed {
                     node,

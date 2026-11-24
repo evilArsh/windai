@@ -4,8 +4,7 @@ use async_trait::async_trait;
 use schemars::{Schema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::HashMap;
 use wind_ai::{FunctionTool, Tools};
 
 pub const ROUTE_TOOL_CALL: &str = "wind_tool_call";
@@ -13,18 +12,13 @@ pub const ROUTE_MCP_CALL: &str = "wind_mcp_call";
 
 const NAME_MAX: usize = 64;
 
-/// 进程内/MCP工具
+/// builtin 工具
 #[async_trait]
-pub trait ToolCaller: Send + Sync {
-    /// 工具名, 与路由名同一命名空间
+pub trait BuiltinCaller: Send + Sync {
     fn name(&self) -> &str;
-
     fn description(&self) -> &str;
-
-    /// 参数 schema
-    fn parameters(&self) -> Option<Value> {
-        None
-    }
+    fn parameters(&self) -> Option<Value>;
+    async fn call(&self, arguments: Value) -> Result<Value>;
 
     /// 是否允许智能选择运行模式
     fn mode(&self) -> bool {
@@ -35,9 +29,25 @@ pub trait ToolCaller: Send + Sync {
     fn fork(&self) -> bool {
         false
     }
+}
 
+/// mcp 工具
+#[async_trait]
+pub trait McpCaller: Send + Sync {
     /// 返回值成为工具结果内容
-    async fn call(&self, arguments: Value) -> Result<Value>;
+    async fn call(&self, name: &str, arguments: Value) -> Result<Value>;
+
+    async fn list_tools(&self) -> Vec<Spec>;
+
+    /// 是否允许智能选择运行模式
+    fn mode(&self) -> bool {
+        true
+    }
+
+    /// 是否允许 fork 父 Agent 上下文
+    fn fork(&self) -> bool {
+        false
+    }
 }
 
 /// Arguments of one tool call
@@ -78,7 +88,6 @@ impl Mode {
     pub fn is_sync(&self) -> bool {
         matches!(self, Mode::Sync)
     }
-
     pub fn is_background(&self) -> bool {
         matches!(self, Mode::Background)
     }
@@ -112,14 +121,14 @@ pub fn arguments_schema(input: Option<Value>, mode: bool, fork: bool) -> Schema 
     schema
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     /// 模型能力路由
-    Route(String),
+    Route,
     /// 进程内工具
-    ToolCall(Arc<dyn ToolCaller>),
+    ToolCall,
     /// 外部 MCP 服务工具
-    /// (name,description,parameters)
-    McpCall(Arc<dyn ToolCaller>),
+    McpCall,
 }
 
 pub struct Spec {
@@ -130,27 +139,6 @@ pub struct Spec {
 }
 
 impl Spec {
-    pub fn builtin(caller: Arc<dyn ToolCaller>) -> Self {
-        Self::of(Source::ToolCall(Arc::clone(&caller)), caller.as_ref())
-    }
-
-    pub fn mcp(caller: Arc<dyn ToolCaller>) -> Self {
-        Self::of(Source::McpCall(Arc::clone(&caller)), caller.as_ref())
-    }
-
-    fn of(source: Source, caller: &dyn ToolCaller) -> Self {
-        Self {
-            name: caller.name().to_string(),
-            description: caller.description().to_string(),
-            parameters: Some(arguments_schema(
-                caller.parameters(),
-                caller.mode(),
-                caller.fork(),
-            )),
-            source,
-        }
-    }
-
     pub fn declaration(&self) -> Tools {
         Tools::Function(FunctionTool {
             name: self.name.clone(),
@@ -182,9 +170,20 @@ fn valid_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
+fn check_name(name: &str) -> Result<()> {
+    if !valid_name(name) {
+        return Err(CoreError::Denied(format!("invalid tool name: {name}")));
+    }
+    if matches!(name, ROUTE_TOOL_CALL | ROUTE_MCP_CALL) {
+        return Err(CoreError::Denied(format!("reserved tool name: {name}")));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct Catalog {
-    specs: BTreeMap<String, Spec>,
+    specs: HashMap<String, Spec>,
+    mcp: HashMap<String, Spec>,
 }
 
 impl Catalog {
@@ -193,19 +192,14 @@ impl Catalog {
     }
 
     pub fn register(&mut self, spec: Spec) -> Result<()> {
-        if !valid_name(&spec.name) {
+        if matches!(&spec.source, Source::McpCall) {
             return Err(CoreError::Denied(format!(
-                "invalid tool name: {}",
+                "mcp tool must be replaced: {}",
                 spec.name
             )));
         }
-        if matches!(spec.name.as_str(), ROUTE_TOOL_CALL | ROUTE_MCP_CALL) {
-            return Err(CoreError::Denied(format!(
-                "reserved tool name: {}",
-                spec.name
-            )));
-        }
-        if self.specs.contains_key(&spec.name) {
+        check_name(&spec.name)?;
+        if self.specs.contains_key(&spec.name) || self.mcp.contains_key(&spec.name) {
             return Err(CoreError::ToolNameConflict {
                 name: spec.name.clone(),
             });
@@ -214,15 +208,22 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn get(&self, name: &str) -> Option<&Spec> {
-        self.specs.get(name)
+    pub fn replace_mcp(&mut self, specs: Vec<Spec>) {
+        self.mcp = specs
+            .into_iter()
+            .map(|spec| (spec.name.clone(), spec))
+            .collect();
     }
 
-    pub fn specs(&self) -> impl Iterator<Item = &Spec> {
-        self.specs.values()
+    pub fn get(&self, name: &str) -> Option<&Spec> {
+        self.specs.get(name).or_else(|| self.mcp.get(name))
     }
 
     pub fn declarations(&self) -> Vec<Tools> {
-        self.specs.values().map(Spec::declaration).collect()
+        self.specs
+            .values()
+            .chain(self.mcp.values())
+            .map(Spec::declaration)
+            .collect()
     }
 }

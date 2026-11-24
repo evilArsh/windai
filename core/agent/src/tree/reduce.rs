@@ -3,14 +3,17 @@ use super::{
     event::{Effect, Event, TreeEvent},
     has_tool_calls,
 };
-use crate::tool::{self, Catalog, Mode, ROUTE_MCP_CALL, ROUTE_TOOL_CALL, Source};
+use crate::{
+    router::Router,
+    tool::{self, Mode, ROUTE_MCP_CALL, ROUTE_TOOL_CALL, Source},
+};
 use serde_json::{Value, json};
 use wind_ai::{Content, Message, Role};
 
 impl Tree {
-    pub fn reduce(&mut self, event: Event, catalog: &Catalog) -> Vec<Effect> {
+    pub fn reduce(&mut self, event: Event, router: &Router) -> Vec<Effect> {
         let before = self.is_quiescent();
-        let mut effects = self.reduce_inner(event, catalog);
+        let mut effects = self.reduce_inner(event, router);
         if !before
             && self.is_quiescent()
             && let Some(root) = self.root()
@@ -20,7 +23,7 @@ impl Tree {
         effects
     }
 
-    fn reduce_inner(&mut self, event: Event, catalog: &Catalog) -> Vec<Effect> {
+    fn reduce_inner(&mut self, event: Event, router: &Router) -> Vec<Effect> {
         match event {
             Event::Enqueue { node, input } => {
                 let mut effects = Vec::new();
@@ -106,7 +109,7 @@ impl Tree {
                 if !self.accepts_job(node, job) {
                     return vec![];
                 }
-                self.completed(node, result, catalog, Phase::Done, None)
+                self.completed(node, result, router, Phase::Done, None)
             }
 
             Event::Failed { node, job, error } => {
@@ -130,7 +133,7 @@ impl Tree {
                     ),
                     None => Message::new(Role::Assistant, vec![Content::new_text(error.clone())]),
                 };
-                self.completed(node, result, catalog, phase, Some(error))
+                self.completed(node, result, router, phase, Some(error))
             }
 
             Event::Partial { node, job, delta } => {
@@ -156,7 +159,7 @@ impl Tree {
                                 job: None,
                                 error: "recovered job input is missing".into(),
                             },
-                            catalog,
+                            router,
                         );
                     }
                     return self.start_round(node);
@@ -177,7 +180,7 @@ impl Tree {
         &mut self,
         node: NodeId,
         result: Message,
-        catalog: &Catalog,
+        router: &Router,
         final_phase: Phase,
         error: Option<String>,
     ) -> Vec<Effect> {
@@ -198,7 +201,7 @@ impl Tree {
             })];
             for (call_id, call_name, arguments) in tool_calls_of(&result) {
                 effects
-                    .extend(self.dispatch_tool_call(node, call_id, call_name, arguments, catalog));
+                    .extend(self.dispatch_tool_call(node, call_id, call_name, arguments, router));
             }
             effects.extend(self.resume(node));
             return effects;
@@ -227,9 +230,9 @@ impl Tree {
         call_id: &str,
         call_name: &str,
         arguments: Option<&str>,
-        catalog: &Catalog,
+        router: &Router,
     ) -> Vec<Effect> {
-        let Some(spec) = catalog.get(call_name) else {
+        let Some(spec) = router.spec(call_name) else {
             self.push_pending_call_res(
                 node,
                 call_id,
@@ -247,7 +250,7 @@ impl Tree {
         };
         let mode = args.mode.unwrap_or(Mode::Sync);
         let (route, input) = match &spec.source {
-            Source::Route(route) => {
+            Source::Route => {
                 let contents = match serde_json::from_value::<Vec<Content>>(
                     args.params.unwrap_or(Value::Null),
                 ) {
@@ -278,9 +281,9 @@ impl Tree {
                 if let Some(index) = text_index {
                     input.insert(index, Content::new_text(texts.join("\n\n")));
                 }
-                (route.clone(), input)
+                (call_name.to_owned(), input)
             }
-            Source::ToolCall(_) => (
+            Source::ToolCall => (
                 tool::ROUTE_TOOL_CALL.to_string(),
                 vec![Content::ToolCallReq {
                     call_id: call_id.to_string(),
@@ -288,7 +291,7 @@ impl Tree {
                     call_arguments: args.params.map(|p| p.to_string()),
                 }],
             ),
-            Source::McpCall(_) => (
+            Source::McpCall => (
                 tool::ROUTE_MCP_CALL.to_string(),
                 vec![Content::ToolCallReq {
                     call_id: call_id.to_string(),
@@ -573,13 +576,15 @@ fn running_marker(call_id: &str) -> Value {
 mod tests {
     use super::*;
     use crate::error::Result;
-    use crate::tool::{Spec, ToolCaller};
+    use crate::router::Route;
+    use crate::tool::{BuiltinCaller, McpCaller, Spec};
     use std::sync::Arc;
+    use wind_ai::{AdapterType, Model};
 
     struct Echo;
 
     #[async_trait::async_trait]
-    impl ToolCaller for Echo {
+    impl BuiltinCaller for Echo {
         fn name(&self) -> &str {
             "tool"
         }
@@ -588,8 +593,32 @@ mod tests {
             "echo the arguments"
         }
 
+        fn parameters(&self) -> Option<Value> {
+            None
+        }
+
         async fn call(&self, arguments: Value) -> Result<Value> {
             Ok(arguments)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl McpCaller for Echo {
+        async fn call(&self, _name: &str, arguments: Value) -> Result<Value> {
+            Ok(arguments)
+        }
+
+        async fn list_tools(&self) -> Vec<Spec> {
+            vec![mcp_spec("tool")]
+        }
+    }
+
+    fn mcp_spec(name: &str) -> Spec {
+        Spec {
+            name: name.into(),
+            description: "echo the arguments".into(),
+            parameters: None,
+            source: Source::McpCall,
         }
     }
 
@@ -612,23 +641,49 @@ mod tests {
         )
     }
 
-    fn catalog() -> Catalog {
-        let mut catalog = Catalog::new();
-        catalog.register(Spec::mcp(Arc::new(Echo))).unwrap();
-        catalog
+    fn catalog() -> Router {
+        let mut router = Router::new();
+        router.register_builtin(Arc::new(Echo));
+        router
     }
 
-    fn route_catalog() -> Catalog {
-        let mut catalog = Catalog::new();
-        catalog
-            .register(Spec {
-                name: "route".into(),
-                description: "route".into(),
-                parameters: None,
-                source: Source::Route("route".into()),
-            })
+    async fn remote_catalog() -> Router {
+        let mut router = Router::new();
+        router.register_route(vec![Route {
+            name: "chat".into(),
+            model: Model::new(
+                "chat",
+                AdapterType::OpenAICompletion,
+                "http://localhost",
+                "",
+            ),
+            description: "chat capability".into(),
+            mode: false,
+            fork: false,
+        }]);
+        router.register_mcp(Arc::new(Echo));
+        router
+            .build(Some("chat"), &[], vec![text("question")])
+            .await
             .unwrap();
-        catalog
+        router
+    }
+
+    fn route_catalog() -> Router {
+        let mut router = Router::new();
+        router.register_route(vec![Route {
+            name: "route".into(),
+            model: Model::new(
+                "route",
+                AdapterType::OpenAICompletion,
+                "http://localhost",
+                "",
+            ),
+            description: "route capability".into(),
+            mode: false,
+            fork: false,
+        }]);
+        router
     }
 
     #[test]
@@ -682,18 +737,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tool_and_mcp_params_keep_their_json_shape() {
-        for mcp in [false, true] {
-            let mut catalog = Catalog::new();
-            let caller = Arc::new(Echo);
-            catalog
-                .register(if mcp {
-                    Spec::mcp(caller)
-                } else {
-                    Spec::builtin(caller)
-                })
-                .unwrap();
+    #[tokio::test]
+    async fn tool_and_mcp_params_keep_their_json_shape() {
+        let mut builtin = Router::new();
+        builtin.register_builtin(Arc::new(Echo));
+        let remote = remote_catalog().await;
+        for (catalog, mcp) in [(&builtin, false), (&remote, true)] {
             for params in [
                 json!(42),
                 json!({"file": "scan.pdf"}),
@@ -704,7 +753,7 @@ mod tests {
                 enqueue(&mut tree, None, text("question"));
                 let root = tree.root().unwrap();
                 let args = json!({"params": params}).to_string();
-                tree.dispatch_tool_call(root, "call", "tool", Some(&args), &catalog);
+                tree.dispatch_tool_call(root, "call", "tool", Some(&args), catalog);
                 let child = tree.node(tree.node(root).unwrap().children[0]).unwrap();
                 assert_eq!(
                     child.route.as_deref(),
@@ -1083,7 +1132,7 @@ mod tests {
 
     #[test]
     fn unknown_tool_and_invalid_arguments_produce_responses_in_current_task() {
-        for catalog in [Catalog::default(), catalog()] {
+        for catalog in [Router::default(), catalog()] {
             let mut tree = Tree::new();
             enqueue(&mut tree, None, text("question"));
             let root = tree.root().unwrap();
@@ -1340,7 +1389,7 @@ mod tests {
         tree.node_mut(root).unwrap().job = Some(1);
         tree.node_mut(background).unwrap().job = Some(2);
 
-        let effects = tree.reduce(Event::Abort { node: root }, &Catalog::default());
+        let effects = tree.reduce(Event::Abort { node: root }, &Router::default());
 
         assert_eq!(tree.node(child).unwrap().phase, Phase::Done);
         assert!(tree.node(child).unwrap().result.is_none());

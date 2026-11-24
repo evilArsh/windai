@@ -5,9 +5,9 @@ use wind_ai::{Content, Model, Ocr};
 
 /// 文件文字识别
 pub struct DsOcrTask {
-    pub adapter: Ocr,
-    pub model: Model,
-    pub input: Vec<Content>,
+    adapter: Ocr,
+    model: Model,
+    input: Vec<Content>,
 }
 
 impl DsOcrTask {
