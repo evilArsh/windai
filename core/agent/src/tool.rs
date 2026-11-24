@@ -215,6 +215,12 @@ impl Catalog {
             .collect();
     }
 
+    /// 移除全部路由工具
+    pub fn remove_routes(&mut self) {
+        self.specs
+            .retain(|_, spec| !matches!(spec.source, Source::Route));
+    }
+
     pub fn get(&self, name: &str) -> Option<&Spec> {
         self.specs.get(name).or_else(|| self.mcp.get(name))
     }

@@ -386,9 +386,11 @@ sequenceDiagram
 
 ### 恢复入口与判定
 
-恢复输入通过 `AgentOptions.restored: Option<Vec<Node>>` 提供。Agent 先加载所有节点，再逐个处理 `Recovered`。
+恢复输入通过 `AgentHandle::restore` 提供。该方法用给定的节点集合覆盖全部树节点，随后逐个处理 `Recovered`。路由通过 `AgentHandle::set_entries` 提供，覆盖全部路由及其工具声明。
 
-`restore_node` 校正节点及 job 计数器，并清除旧 `job`。旧进程的任务已经不存在，不能将旧 job 标识视为仍在执行的证明。其他节点数据保持恢复时的值。
+两个方法都经过 Agent 的事件循环串行执行，仅当树静止时被接受，否则返回 `CoreError::Denied`。静止的判定与 `TreeEvent::Sealed` 相同：没有节点，或全部节点为终态且不存在排队输入和未领取结果。正在执行的节点因此不会被覆盖。
+
+`Tree::restore` 校正节点及 job 计数器，并清除旧 `job`。旧进程的任务已经不存在，不能将旧 job 标识视为仍在执行的证明。其他节点数据保持恢复时的值。
 
 | 恢复状态                         | 行为                                                 |
 | -------------------------------- | ---------------------------------------------------- |
@@ -408,9 +410,9 @@ sequenceDiagram
     participant Agent
     participant Tree
     participant Job
-    Snapshot->>Agent: restored 节点集合
-    loop 加载所有节点
-        Agent->>Tree: restore_node
+    Snapshot->>Agent: AgentHandle::restore 节点集合
+    loop 覆盖全部节点
+        Agent->>Tree: restore
         Tree->>Tree: 校正 ID 并清除旧 job
     end
     loop 逐个节点恢复
@@ -550,7 +552,7 @@ result 为空
 | [tree.rs](core/agent/src/tree.rs) 的 `Node::take_pending` | 移动、排序及合并下一批输入，保持结构化内容   |
 | 同文件的 `Node::finish_job`                               | 归档当前输入和输出，按交付状态设置首次结果   |
 | 同文件的 `Node::take_result`                              | 一次性领取结果并永久设置 `delivered`         |
-| 同文件的 `Tree::restore_node`                             | 恢复节点、校正 ID、清除旧 job                |
+| 同文件的 `Tree::restore`                                  | 覆盖全部节点、校正 ID、清除旧 job            |
 | [reduce.rs](core/agent/src/tree/reduce.rs) 的 `completed` | 区分工具链继续与最终结束                     |
 | 同文件的 `dispatch_tool_call`                             | 解析工具参数、生成子节点或直接错误响应       |
 | 同文件的 `collect_results`                                | 将同步结果送入当前输入、后台结果送入后续输入 |

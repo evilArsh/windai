@@ -3,7 +3,7 @@ use crate::jobs::{Jobs, TaskContext};
 use crate::router::{Route, Router};
 use crate::tree::event::{Effect, Event, TreeEvent};
 use crate::tree::{Node, NodeId, Tree};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use wind_ai::Message;
 
@@ -13,9 +13,23 @@ const EVENT_CAPACITY: usize = 1024;
 /// 订阅者最多滞留的事件数
 const SUBSCRIBER_CAPACITY: usize = 256;
 
+/// 控制指令最多积压的数量
+const COMMAND_CAPACITY: usize = 16;
+
+type Ack = oneshot::Sender<Result<()>>;
+
+/// Agent 级指令, 不经过树的事件处理
+enum Command {
+    /// 覆盖全部节点
+    Restore(Vec<Node>),
+    /// 覆盖全部路由
+    SetEntries(Vec<Route>),
+}
+
 #[derive(Clone)]
 pub struct AgentHandle {
     event_tx: mpsc::Sender<Event>,
+    command_tx: mpsc::Sender<(Command, Ack)>,
     // 对外事件广播给订阅者
     tree_tx: broadcast::Sender<TreeEvent>,
     cancel: CancellationToken,
@@ -40,6 +54,25 @@ impl AgentHandle {
             .map_err(|_| CoreError::Closed)
     }
 
+    /// 仅当树静止时覆盖全部节点
+    pub async fn restore(&self, nodes: Vec<Node>) -> Result<()> {
+        self.send_command(Command::Restore(nodes)).await
+    }
+
+    /// 仅当树静止时覆盖全部路由
+    pub async fn set_entries(&self, entries: Vec<Route>) -> Result<()> {
+        self.send_command(Command::SetEntries(entries)).await
+    }
+
+    async fn send_command(&self, command: Command) -> Result<()> {
+        let (reply, ack) = oneshot::channel();
+        self.command_tx
+            .send((command, reply))
+            .await
+            .map_err(|_| CoreError::Closed)?;
+        ack.await.map_err(|_| CoreError::Closed)?
+    }
+
     pub fn shutdown(&self) {
         self.cancel.cancel();
     }
@@ -51,13 +84,12 @@ impl AgentHandle {
 
 pub struct AgentOptions {
     pub cancel: CancellationToken,
-    pub restored: Option<Vec<Node>>,
-    pub entries: Vec<Route>,
 }
 
 pub struct Agent {
     tree: Tree,
     event_rx: mpsc::Receiver<Event>,
+    command_rx: mpsc::Receiver<(Command, Ack)>,
     tree_tx: broadcast::Sender<TreeEvent>,
     cancel: CancellationToken,
     jobs: Jobs,
@@ -66,31 +98,23 @@ pub struct Agent {
 impl Agent {
     pub fn new(options: AgentOptions) -> (Self, AgentHandle) {
         let (event_tx, event_rx) = mpsc::channel(EVENT_CAPACITY);
+        let (command_tx, command_rx) = mpsc::channel(COMMAND_CAPACITY);
         let (tree_tx, _) = broadcast::channel(SUBSCRIBER_CAPACITY);
         let handle = AgentHandle {
             event_tx: event_tx.clone(),
+            command_tx,
             tree_tx: tree_tx.clone(),
             cancel: options.cancel.clone(),
         };
-        let mut router = Router::new();
-        router.register_route(options.entries);
-
-        let mut tree = Tree::new();
-        let jobs = Jobs::new(event_tx);
-
-        if let Some(nodes) = options.restored {
-            for node in nodes {
-                tree.restore_node(node);
-            }
-        }
 
         let agent = Self {
-            tree,
+            tree: Tree::new(),
             event_rx,
+            command_rx,
             tree_tx,
             cancel: options.cancel,
-            jobs,
-            router,
+            jobs: Jobs::new(event_tx),
+            router: Router::new(),
         };
 
         (agent, handle)
@@ -103,23 +127,42 @@ impl Agent {
     }
 
     async fn run(mut self) {
-        let restored = self.tree.all_node_ids();
-        for node in restored {
-            self.apply(Event::Recovered { node }).await;
-        }
         loop {
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => break,
+                Some((command, reply)) = self.command_rx.recv() => {
+                    let result = self.handle_command(command).await;
+                    let _ = reply.send(result);
+                }
                 event = self.event_rx.recv() => match event {
                     Some(event) => {
                         self.apply(event).await;
-                    },
+                    }
                     None => break,
                 },
             }
         }
         self.jobs.shutdown();
+    }
+
+    async fn handle_command(&mut self, command: Command) -> Result<()> {
+        if !self.tree.is_quiescent() {
+            return Err(CoreError::Denied("tree is not quiescent".to_string()));
+        }
+        match command {
+            Command::Restore(nodes) => {
+                self.tree.restore(nodes);
+                for node in self.tree.all_node_ids() {
+                    self.apply(Event::Recovered { node }).await;
+                }
+                Ok(())
+            }
+            Command::SetEntries(entries) => {
+                self.router.set_entries(entries);
+                Ok(())
+            }
+        }
     }
 
     async fn apply(&mut self, event: Event) {
@@ -199,14 +242,13 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wind_ai::{Content, Role};
+    use crate::tree::Phase;
+    use wind_ai::{AdapterType, Content, Model, Role};
 
     #[tokio::test]
     async fn a_subscriber_receives_the_published_events() {
         let (mut agent, handle) = Agent::new(AgentOptions {
             cancel: CancellationToken::new(),
-            restored: None,
-            entries: Vec::new(),
         });
         let mut events = handle.subscribe();
         agent
@@ -226,8 +268,6 @@ mod tests {
     async fn launch_preserves_active_input_until_completion_even_when_build_fails() {
         let (mut agent, _) = Agent::new(AgentOptions {
             cancel: CancellationToken::new(),
-            restored: None,
-            entries: Vec::new(),
         });
         let input = Message::new(Role::User, vec![Content::new_file_source("input.pdf")]);
         agent.tree.reduce(
@@ -251,5 +291,132 @@ mod tests {
         assert!(node.task_pending.is_empty());
         assert_eq!(node.contexts[0], input);
         assert_eq!(node.contexts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn restore_replaces_every_node_and_replays_recovery() {
+        let (mut agent, _) = Agent::new(AgentOptions {
+            cancel: CancellationToken::new(),
+        });
+        agent
+            .apply(Event::Enqueue {
+                node: None,
+                input: Message::new(Role::User, vec![Content::new_text("hi")]),
+            })
+            .await;
+        let created = agent.tree.root().unwrap();
+        assert_eq!(agent.tree.node(created).unwrap().phase, Phase::Failed);
+
+        let mut running = node(7, Phase::Running);
+        running.task_pending = vec![Message::new(Role::User, vec![Content::new_text("work")])];
+        agent
+            .handle_command(Command::Restore(vec![node(3, Phase::Suspended), running]))
+            .await
+            .expect("restore the nodes");
+
+        assert!(agent.tree.node(created).is_none());
+        assert_eq!(agent.tree.nodes().count(), 2);
+        assert_eq!(agent.tree.root(), Some(3));
+        assert_eq!(agent.tree.node(3).unwrap().phase, Phase::Suspended);
+        let recovered = agent.tree.node(7).unwrap();
+        assert_eq!(recovered.phase, Phase::Failed);
+        assert!(recovered.job.is_none());
+        assert_eq!(recovered.contexts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn restore_and_set_entries_are_denied_until_the_tree_settles() {
+        let (mut agent, _) = Agent::new(AgentOptions {
+            cancel: CancellationToken::new(),
+        });
+        agent
+            .handle_command(Command::Restore(vec![node(1, Phase::Suspended)]))
+            .await
+            .expect("restore an idle tree");
+        assert!(matches!(
+            agent.handle_command(Command::Restore(Vec::new())).await,
+            Err(CoreError::Denied(_))
+        ));
+        assert!(matches!(
+            agent
+                .handle_command(Command::SetEntries(vec![route("late")]))
+                .await,
+            Err(CoreError::Denied(_))
+        ));
+        assert!(agent.tree.node(1).is_some());
+        assert!(agent.router.routes().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn set_entries_replaces_every_route() {
+        let (mut agent, _) = Agent::new(AgentOptions {
+            cancel: CancellationToken::new(),
+        });
+        agent
+            .handle_command(Command::SetEntries(vec![route("first"), route("second")]))
+            .await
+            .expect("set the routes");
+        agent
+            .handle_command(Command::SetEntries(vec![route("third")]))
+            .await
+            .expect("replace the routes");
+        let names: Vec<&str> = agent
+            .router
+            .routes()
+            .map(|route| route.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["third"]);
+        assert!(agent.router.spec("first").is_none());
+        assert!(agent.router.spec("third").is_some());
+    }
+
+    #[tokio::test]
+    async fn the_handle_reports_a_denied_command() {
+        let handle = Agent::start(AgentOptions {
+            cancel: CancellationToken::new(),
+        });
+        handle
+            .restore(vec![node(1, Phase::Suspended)])
+            .await
+            .expect("restore an idle tree");
+        match handle.set_entries(vec![route("late")]).await {
+            Err(CoreError::Denied(reason)) => assert_eq!(reason, "tree is not quiescent"),
+            other => panic!("expected a denied command, got {other:?}"),
+        }
+        handle.shutdown();
+    }
+
+    fn route(name: &str) -> Route {
+        Route {
+            name: name.to_string(),
+            model: Model::new(
+                "model",
+                AdapterType::OpenAICompletion,
+                "http://localhost",
+                "key",
+            ),
+            description: String::new(),
+            mode: false,
+            fork: false,
+        }
+    }
+
+    fn node(id: NodeId, phase: Phase) -> Node {
+        Node {
+            id,
+            parent: None,
+            children: Vec::new(),
+            route: None,
+            phase,
+            job: None,
+            detached: false,
+            task_id: None,
+            task_pending: Vec::new(),
+            contexts: Vec::new(),
+            pending: Vec::new(),
+            result: None,
+            delivered: true,
+            error: None,
+        }
     }
 }

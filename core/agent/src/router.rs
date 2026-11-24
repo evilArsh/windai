@@ -79,6 +79,13 @@ impl Router {
         }
     }
 
+    /// 覆盖全部路由
+    pub fn set_entries(&mut self, entries: Vec<Route>) {
+        self.entries.clear();
+        self.tools.remove_routes();
+        self.register_route(entries);
+    }
+
     pub fn register_builtin(&mut self, builtin: Arc<dyn BuiltinCaller>) {
         let name = builtin.name().to_string();
         let spec = Spec {

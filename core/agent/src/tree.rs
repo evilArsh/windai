@@ -256,14 +256,20 @@ impl Tree {
         Some(node_id)
     }
 
-    pub(crate) fn restore_node(&mut self, mut node: Node) {
-        let Node { id, parent, .. } = node;
-        self.node_seq = self.node_seq.max(id);
-        self.job_seq = self.job_seq.max(node.job.unwrap_or_default());
-        node.job = None;
-        self.nodes.insert(id, node);
-        if parent.is_none() && self.root.is_none() {
-            self.root = Some(id);
+    pub(crate) fn restore(&mut self, nodes: Vec<Node>) {
+        self.nodes.clear();
+        self.root = None;
+        self.node_seq = 0;
+        self.job_seq = 0;
+        for mut node in nodes {
+            let Node { id, parent, .. } = node;
+            self.node_seq = self.node_seq.max(id);
+            self.job_seq = self.job_seq.max(node.job.unwrap_or_default());
+            node.job = None;
+            self.nodes.insert(id, node);
+            if parent.is_none() && self.root.is_none() {
+                self.root = Some(id);
+            }
         }
     }
 

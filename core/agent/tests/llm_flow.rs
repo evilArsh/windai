@@ -23,7 +23,7 @@ const FLOW_TIMEOUT: Duration = Duration::from_secs(180);
 #[tokio::test]
 async fn a_real_llm_flow_test() {
     common::init();
-    let handle = common::start(common::ds_llm_flow_route());
+    let handle = common::start(common::ds_llm_flow_route()).await;
     let mut events = handle.subscribe();
 
     handle

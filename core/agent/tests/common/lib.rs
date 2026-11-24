@@ -46,12 +46,12 @@ pub fn ds_llm_flow_route() -> Vec<Route> {
 }
 
 /// 挂上真实路由的 Agent
-pub fn start(route: Vec<Route>) -> AgentHandle {
-    Agent::start(AgentOptions {
+pub async fn start(route: Vec<Route>) -> AgentHandle {
+    let handle = Agent::start(AgentOptions {
         cancel: CancellationToken::new(),
-        restored: None,
-        entries: route,
-    })
+    });
+    handle.set_entries(route).await.expect("set the routes");
+    handle
 }
 
 /// 一条用户消息

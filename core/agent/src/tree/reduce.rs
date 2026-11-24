@@ -979,9 +979,7 @@ mod tests {
         let old_job = tree.node(root).unwrap().job.unwrap();
         enqueue(&mut tree, Some(root), text("later"));
         let mut restored = Tree::new();
-        for node in tree.nodes.into_values() {
-            restored.restore_node(node);
-        }
+        restored.restore(tree.nodes.into_values().collect());
         restored.reduce(Event::Recovered { node: root }, &catalog());
         let node = restored.node(root).unwrap();
         assert_eq!(node.task_pending, vec![text("work")]);
@@ -1034,9 +1032,7 @@ mod tests {
             enqueue(&mut tree, Some(child), text("later"));
             let original = tree.node(child).unwrap().task_pending.clone();
             let mut restored = Tree::new();
-            for node in tree.nodes.into_values() {
-                restored.restore_node(node);
-            }
+            restored.restore(tree.nodes.into_values().collect());
 
             restored.reduce(Event::Recovered { node: parent }, &catalog());
             restored.reduce(Event::Recovered { node: child }, &catalog());
@@ -1087,9 +1083,7 @@ mod tests {
             vec![Content::new_tool_result("saved", json!(42))],
         ));
         let mut restored = Tree::new();
-        for node in tree.nodes.into_values() {
-            restored.restore_node(node);
-        }
+        restored.restore(tree.nodes.into_values().collect());
         let parent_effects = restored.reduce(Event::Recovered { node: parent }, &catalog());
         let child_effects = restored.reduce(Event::Recovered { node: child }, &catalog());
         assert_eq!(
