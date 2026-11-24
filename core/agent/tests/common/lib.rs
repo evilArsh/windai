@@ -50,7 +50,10 @@ pub async fn start(route: Vec<Route>) -> AgentHandle {
     let handle = Agent::start(AgentOptions {
         cancel: CancellationToken::new(),
     });
-    handle.set_entries(route).await.expect("set the routes");
+    handle
+        .register_routes(route)
+        .await
+        .expect("register the routes");
     handle
 }
 

@@ -386,9 +386,9 @@ sequenceDiagram
 
 ### 恢复入口与判定
 
-恢复输入通过 `AgentHandle::restore` 提供。该方法用给定的节点集合覆盖全部树节点，随后逐个处理 `Recovered`。路由通过 `AgentHandle::set_entries` 提供，覆盖全部路由及其工具声明。
+恢复输入通过 `AgentHandle::restore` 提供。该方法用给定的节点集合覆盖全部树节点，随后逐个处理 `Recovered`。路由通过 `AgentHandle::register_routes` 提供，覆盖全部路由及其工具声明；MCP 调用方通过 `AgentHandle::register_mcp` 替换。
 
-两个方法都经过 Agent 的事件循环串行执行，仅当树静止时被接受，否则返回 `CoreError::Denied`。静止的判定与 `TreeEvent::Sealed` 相同：没有节点，或全部节点为终态且不存在排队输入和未领取结果。正在执行的节点因此不会被覆盖。
+这些方法都经过 Agent 的事件循环串行执行，仅当树静止时被接受，否则返回 `CoreError::Denied`。静止的判定与 `TreeEvent::Sealed` 相同：没有节点，或全部节点为终态且不存在排队输入和未领取结果。正在执行的节点因此不会被覆盖。
 
 `Tree::restore` 校正节点及 job 计数器，并清除旧 `job`。旧进程的任务已经不存在，不能将旧 job 标识视为仍在执行的证明。其他节点数据保持恢复时的值。
 

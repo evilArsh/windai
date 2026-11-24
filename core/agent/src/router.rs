@@ -64,8 +64,8 @@ impl Router {
         Self::default()
     }
 
-    pub fn register_route(&mut self, entries: Vec<Route>) {
-        for mut entry in entries {
+    pub fn register_route(&mut self, routes: Vec<Route>) {
+        for mut entry in routes {
             if self.entries.contains_key(&entry.name) {
                 let name = self.unique_name(&entry.name);
                 log::warn!("duplicate entry: {}, renamed to {name}", entry.name);
@@ -80,10 +80,10 @@ impl Router {
     }
 
     /// 覆盖全部路由
-    pub fn set_entries(&mut self, entries: Vec<Route>) {
+    pub fn replace_routes(&mut self, routes: Vec<Route>) {
         self.entries.clear();
         self.tools.remove_routes();
-        self.register_route(entries);
+        self.register_route(routes);
     }
 
     pub fn register_builtin(&mut self, builtin: Arc<dyn BuiltinCaller>) {
@@ -292,9 +292,9 @@ mod tests {
         }
     }
 
-    fn router(entries: Vec<Route>) -> Router {
+    fn router(routes: Vec<Route>) -> Router {
         let mut router = Router::new();
-        router.register_route(entries);
+        router.register_route(routes);
         router
     }
 

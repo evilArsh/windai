@@ -1,8 +1,10 @@
 use crate::error::{CoreError, Result};
 use crate::jobs::{Jobs, TaskContext};
 use crate::router::{Route, Router};
+use crate::tool::McpCaller;
 use crate::tree::event::{Effect, Event, TreeEvent};
 use crate::tree::{Node, NodeId, Tree};
+use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use wind_ai::Message;
@@ -23,7 +25,9 @@ enum Command {
     /// 覆盖全部节点
     Restore(Vec<Node>),
     /// 覆盖全部路由
-    SetEntries(Vec<Route>),
+    RegisterRoutes(Vec<Route>),
+    /// 替换 MCP 调用方
+    RegisterMcp(Arc<dyn McpCaller>),
 }
 
 #[derive(Clone)]
@@ -60,8 +64,13 @@ impl AgentHandle {
     }
 
     /// 仅当树静止时覆盖全部路由
-    pub async fn set_entries(&self, entries: Vec<Route>) -> Result<()> {
-        self.send_command(Command::SetEntries(entries)).await
+    pub async fn register_routes(&self, routes: Vec<Route>) -> Result<()> {
+        self.send_command(Command::RegisterRoutes(routes)).await
+    }
+
+    /// 仅当树静止时替换 MCP 调用方
+    pub async fn register_mcp(&self, caller: Arc<dyn McpCaller>) -> Result<()> {
+        self.send_command(Command::RegisterMcp(caller)).await
     }
 
     async fn send_command(&self, command: Command) -> Result<()> {
@@ -158,8 +167,12 @@ impl Agent {
                 }
                 Ok(())
             }
-            Command::SetEntries(entries) => {
-                self.router.set_entries(entries);
+            Command::RegisterRoutes(routes) => {
+                self.router.replace_routes(routes);
+                Ok(())
+            }
+            Command::RegisterMcp(caller) => {
+                self.router.register_mcp(caller);
                 Ok(())
             }
         }
@@ -242,7 +255,9 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool::Spec;
     use crate::tree::Phase;
+    use serde_json::Value;
     use wind_ai::{AdapterType, Content, Model, Role};
 
     #[tokio::test]
@@ -325,7 +340,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restore_and_set_entries_are_denied_until_the_tree_settles() {
+    async fn restore_and_register_routes_are_denied_until_the_tree_settles() {
         let (mut agent, _) = Agent::new(AgentOptions {
             cancel: CancellationToken::new(),
         });
@@ -339,7 +354,7 @@ mod tests {
         ));
         assert!(matches!(
             agent
-                .handle_command(Command::SetEntries(vec![route("late")]))
+                .handle_command(Command::RegisterRoutes(vec![route("late")]))
                 .await,
             Err(CoreError::Denied(_))
         ));
@@ -348,16 +363,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_entries_replaces_every_route() {
+    async fn register_routes_replaces_every_route() {
         let (mut agent, _) = Agent::new(AgentOptions {
             cancel: CancellationToken::new(),
         });
         agent
-            .handle_command(Command::SetEntries(vec![route("first"), route("second")]))
+            .handle_command(Command::RegisterRoutes(vec![
+                route("first"),
+                route("second"),
+            ]))
             .await
-            .expect("set the routes");
+            .expect("register the routes");
         agent
-            .handle_command(Command::SetEntries(vec![route("third")]))
+            .handle_command(Command::RegisterRoutes(vec![route("third")]))
             .await
             .expect("replace the routes");
         let names: Vec<&str> = agent
@@ -371,6 +389,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn register_mcp_follows_the_same_gate() {
+        let (mut agent, _) = Agent::new(AgentOptions {
+            cancel: CancellationToken::new(),
+        });
+        agent
+            .handle_command(Command::RegisterMcp(Arc::new(Mcp)))
+            .await
+            .expect("register the mcp caller");
+        agent
+            .handle_command(Command::Restore(vec![node(1, Phase::Suspended)]))
+            .await
+            .expect("restore an idle tree");
+        assert!(matches!(
+            agent
+                .handle_command(Command::RegisterMcp(Arc::new(Mcp)))
+                .await,
+            Err(CoreError::Denied(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn the_handle_reports_a_denied_command() {
         let handle = Agent::start(AgentOptions {
             cancel: CancellationToken::new(),
@@ -379,11 +418,24 @@ mod tests {
             .restore(vec![node(1, Phase::Suspended)])
             .await
             .expect("restore an idle tree");
-        match handle.set_entries(vec![route("late")]).await {
+        match handle.register_routes(vec![route("late")]).await {
             Err(CoreError::Denied(reason)) => assert_eq!(reason, "tree is not quiescent"),
             other => panic!("expected a denied command, got {other:?}"),
         }
         handle.shutdown();
+    }
+
+    struct Mcp;
+
+    #[async_trait::async_trait]
+    impl McpCaller for Mcp {
+        async fn call(&self, _name: &str, _arguments: Value) -> Result<Value> {
+            Ok(Value::Null)
+        }
+
+        async fn list_tools(&self) -> Vec<Spec> {
+            Vec::new()
+        }
     }
 
     fn route(name: &str) -> Route {
