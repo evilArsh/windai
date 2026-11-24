@@ -146,7 +146,7 @@ impl Agent {
                 }
                 event = self.event_rx.recv() => match event {
                     Some(event) => {
-                        self.apply(event).await;
+                        self.apply(event);
                     }
                     None => break,
                 },
@@ -163,7 +163,7 @@ impl Agent {
             Command::Restore(nodes) => {
                 self.tree.restore(nodes);
                 for node in self.tree.all_node_ids() {
-                    self.apply(Event::Recovered { node }).await;
+                    self.apply(Event::Recovered { node });
                 }
                 Ok(())
             }
@@ -178,27 +178,27 @@ impl Agent {
         }
     }
 
-    async fn apply(&mut self, event: Event) {
+    fn apply(&mut self, event: Event) {
         let mut stack = vec![self.tree.reduce(event, &self.router).into_iter()];
         while let Some(effects) = stack.last_mut() {
             let Some(effect) = effects.next() else {
                 stack.pop();
                 continue;
             };
-            let events = self.execute(effect).await;
+            let events = self.execute(effect);
             for event in events.into_iter().rev() {
                 stack.push(self.tree.reduce(event, &self.router).into_iter());
             }
         }
     }
 
-    async fn execute(&mut self, effect: Effect) -> Vec<Event> {
+    fn execute(&mut self, effect: Effect) -> Vec<Event> {
         match effect {
             Effect::Publish(event) => {
                 self.notify(event);
                 Vec::new()
             }
-            Effect::Launch { node } => self.launch(node).await,
+            Effect::Launch { node } => self.launch(node),
             Effect::Stop { node, job } => {
                 self.jobs.stop(node, job);
                 Vec::new()
@@ -206,7 +206,7 @@ impl Agent {
         }
     }
 
-    async fn launch(&mut self, node_id: NodeId) -> Vec<Event> {
+    fn launch(&mut self, node_id: NodeId) -> Vec<Event> {
         let Some(node) = self.tree.node(node_id) else {
             log::error!("Launch failed, node {node_id} not found");
             return vec![];
@@ -232,7 +232,7 @@ impl Agent {
         // 2. 独立的 [Content::ToolCallReq], 一次只能有一次工具调用,Tree必须确保独立分发给多个子节点
         let mut contexts = node.contexts.clone();
         contexts.extend(input.clone());
-        match self.router.build(route.as_deref(), &contexts, input).await {
+        match self.router.build(route.as_deref(), contexts, input) {
             Ok(task) => {
                 self.jobs.launch(ctx, task);
                 vec![]
@@ -266,12 +266,10 @@ mod tests {
             cancel: CancellationToken::new(),
         });
         let mut events = handle.subscribe();
-        agent
-            .apply(Event::Enqueue {
-                node: None,
-                input: Message::new(Role::User, vec![Content::new_text("hi")]),
-            })
-            .await;
+        agent.apply(Event::Enqueue {
+            node: None,
+            input: Message::new(Role::User, vec![Content::new_text("hi")]),
+        });
         assert!(matches!(
             events.try_recv(),
             Ok(TreeEvent::NodeCreated { parent: None, .. })
@@ -293,14 +291,14 @@ mod tests {
             &agent.router,
         );
         let root = agent.tree.root().unwrap();
-        let events = agent.launch(root).await;
+        let events = agent.launch(root);
         assert_eq!(events.len(), 1);
         let node = agent.tree.node(root).unwrap();
         assert!(node.contexts.is_empty());
         assert_eq!(node.task_pending, vec![input.clone()]);
         assert!(node.pending.is_empty());
         for event in events {
-            agent.apply(event).await;
+            agent.apply(event);
         }
         let node = agent.tree.node(root).unwrap();
         assert!(node.task_pending.is_empty());
@@ -313,12 +311,10 @@ mod tests {
         let (mut agent, _) = Agent::new(AgentOptions {
             cancel: CancellationToken::new(),
         });
-        agent
-            .apply(Event::Enqueue {
-                node: None,
-                input: Message::new(Role::User, vec![Content::new_text("hi")]),
-            })
-            .await;
+        agent.apply(Event::Enqueue {
+            node: None,
+            input: Message::new(Role::User, vec![Content::new_text("hi")]),
+        });
         let created = agent.tree.root().unwrap();
         assert_eq!(agent.tree.node(created).unwrap().phase, Phase::Failed);
 

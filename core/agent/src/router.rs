@@ -109,6 +109,14 @@ impl Router {
         self.mcp_caller = Some(registry)
     }
 
+    /// 工具名称的来源, 未声明的名称按 MCP 处理
+    pub fn source(&self, name: &str) -> Option<Source> {
+        self.tools
+            .get(name)
+            .map(|spec| spec.source)
+            .or_else(|| self.mcp_caller.as_ref().map(|_| Source::McpCall))
+    }
+
     pub fn spec(&self, name: &str) -> Option<&Spec> {
         self.tools.get(name)
     }
@@ -121,22 +129,19 @@ impl Router {
     /// 1. event bus hook
     /// 2. ruleset hook
     /// 3. mod (prompts,tools,skills,mcp,) hook
-    pub async fn build(
-        &mut self,
+    pub fn build(
+        &self,
         route_name: Option<&str>,
-        contexts: &[Message],
+        contexts: Vec<Message>,
         input: Vec<Message>,
     ) -> Result<Box<dyn Task>> {
         if input.is_empty() {
             return Err(CoreError::Internal("input content is empty".to_string()));
         }
-        match route_name {
-            Some(ROUTE_TOOL_CALL | ROUTE_MCP_CALL)
-                if let Some(res) = self.build_tool_call(&input) =>
-            {
-                return res;
-            }
-            _ => {}
+        if let Some(route) =
+            route_name.filter(|name| matches!(*name, ROUTE_TOOL_CALL | ROUTE_MCP_CALL))
+        {
+            return self.build_tool_call(route, &input);
         }
         let (model, adapter) = match route_name {
             Some(name) => {
@@ -154,11 +159,13 @@ impl Router {
         };
 
         match adapter {
-            Adapter::Chat(chat) => {
-                self.refresh_mcp().await;
-                let tools = self.tools.declarations();
-                Ok(Box::new(LlmTask::new(chat, contexts, model, tools)?))
-            }
+            Adapter::Chat(chat) => Ok(Box::new(LlmTask::new(
+                chat,
+                contexts,
+                model,
+                self.tools.declarations(),
+                self.mcp_caller.clone(),
+            ))),
             Adapter::Ocr(ocr) => {
                 let inputs = input
                     .into_iter()
@@ -168,13 +175,6 @@ impl Router {
                 Ok(Box::new(DsOcrTask::new(ocr, inputs, model)))
             }
         }
-    }
-
-    async fn refresh_mcp(&mut self) {
-        let Some(caller) = self.mcp_caller.as_deref() else {
-            return;
-        };
-        self.tools.replace_mcp(caller.list_tools().await);
     }
 
     fn unique_name(&self, name: &str) -> String {
@@ -190,43 +190,30 @@ impl Router {
         }
     }
 
-    fn build_tool_call(&self, input: &[Message]) -> Option<Result<Box<dyn Task>>> {
-        let (call_id, call_name, arguments) = match first_call(input) {
-            Ok(res) => res,
-            Err(err) => return Some(Err(err)),
-        };
-        let spec = match self
-            .tools
-            .get(&call_name)
-            .ok_or_else(|| CoreError::Internal(format!("unknown tool: {call_name}")))
-        {
-            Ok(res) => res,
-            Err(err) => return Some(Err(err)),
-        };
-
-        match &spec.source {
-            Source::ToolCall => match self.builtin.get(&call_name) {
-                Some(caller) => Some(Ok(Box::new(ToolCallJob::new(
+    fn build_tool_call(&self, route: &str, input: &[Message]) -> Result<Box<dyn Task>> {
+        let (call_id, call_name, arguments) = first_call(input)?;
+        match route {
+            ROUTE_TOOL_CALL => {
+                let caller = self.builtin.get(&call_name).ok_or_else(|| {
+                    CoreError::Internal(format!("tool caller not found: {call_name}"))
+                })?;
+                Ok(Box::new(ToolCallJob::new(
                     call_id,
                     caller.clone(),
                     arguments,
-                )))),
-                None => Some(Err(CoreError::Internal(format!(
-                    "tool caller not found: {call_name}"
-                )))),
-            },
-            Source::McpCall => match &self.mcp_caller {
-                Some(caller) => Some(Ok(Box::new(McpCallJob::new(
+                )))
+            }
+            _ => {
+                let caller = self.mcp_caller.as_ref().ok_or_else(|| {
+                    CoreError::Internal(format!("mcp caller not found: {call_name}"))
+                })?;
+                Ok(Box::new(McpCallJob::new(
                     call_id,
-                    call_name.clone(),
+                    call_name,
                     arguments,
                     caller.clone(),
-                )))),
-                None => Some(Err(CoreError::Internal(format!(
-                    "mcp caller not found: {call_name}"
-                )))),
-            },
-            Source::Route => None,
+                )))
+            }
         }
     }
 
@@ -466,64 +453,49 @@ mod tests {
     }
 
     #[test]
-    fn tool_call_without_a_caller_is_an_error() {
-        let mut router = Router::new();
-        router
-            .tools
-            .register(Spec {
-                name: "builtin".into(),
-                description: "builtin tool".into(),
-                parameters: None,
-                source: Source::ToolCall,
-            })
-            .unwrap();
-        let error = router
-            .build_tool_call(&tool_call("builtin"))
-            .unwrap()
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("tool caller not found"));
+    fn source_prefers_declared_tools_and_falls_back_to_mcp() {
+        let mut router = router(vec![route("chat", AdapterType::OpenAICompletion)]);
+        router.register_builtin(Arc::new(Echo));
+        assert_eq!(router.source("chat"), Some(Source::Route));
+        assert_eq!(router.source("echo"), Some(Source::ToolCall));
+        assert_eq!(router.source("remote"), None);
+
+        router.register_mcp(Arc::new(Mcp("remote")));
+        assert_eq!(router.source("remote"), Some(Source::McpCall));
+        assert_eq!(router.source("echo"), Some(Source::ToolCall));
     }
 
-    #[tokio::test]
-    async fn chat_build_replaces_mcp_tools() {
+    #[test]
+    fn build_tool_call_picks_the_job_by_route() {
+        let mut router = Router::new();
+        router.register_builtin(Arc::new(Echo));
+        assert!(
+            router
+                .build(Some(ROUTE_TOOL_CALL), Vec::new(), tool_call("echo"))
+                .is_ok()
+        );
+
+        let error = router
+            .build(Some(ROUTE_MCP_CALL), Vec::new(), tool_call("echo"))
+            .err()
+            .expect("mcp caller is missing");
+        assert!(error.to_string().contains("mcp caller not found"));
+
+        router.register_mcp(Arc::new(Mcp("echo")));
+        assert!(
+            router
+                .build(Some(ROUTE_MCP_CALL), Vec::new(), tool_call("echo"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn chat_build_leaves_the_mcp_tools_out_of_the_catalog() {
         let mut router = router(vec![route("chat", AdapterType::OpenAICompletion)]);
         router.register_mcp(Arc::new(Mcp("remote")));
-
         router
-            .build(Some("chat"), &[], vec![user("hi")])
-            .await
-            .unwrap();
-        assert!(router.spec("remote").is_some());
-
-        router.register_mcp(Arc::new(Mcp("other")));
-        router
-            .build(Some("chat"), &[], vec![user("hi")])
-            .await
-            .unwrap();
+            .build(Some("chat"), Vec::new(), vec![user("hi")])
+            .expect("build a chat task");
         assert!(router.spec("remote").is_none());
-        assert!(router.spec("other").is_some());
-    }
-
-    #[tokio::test]
-    async fn ocr_build_keeps_mcp_tools() {
-        let mut router = router(vec![
-            route("chat", AdapterType::OpenAICompletion),
-            route("ocr", AdapterType::DeepSeekOcr),
-        ]);
-        router.register_mcp(Arc::new(Mcp("remote")));
-        router
-            .build(Some("chat"), &[], vec![user("hi")])
-            .await
-            .unwrap();
-        assert!(router.spec("remote").is_some());
-
-        router.register_mcp(Arc::new(Mcp("other")));
-        router
-            .build(Some("ocr"), &[], vec![user("hi")])
-            .await
-            .unwrap();
-        assert!(router.spec("remote").is_some());
-        assert!(router.spec("other").is_none());
     }
 }

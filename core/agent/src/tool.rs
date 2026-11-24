@@ -183,7 +183,6 @@ fn check_name(name: &str) -> Result<()> {
 #[derive(Default)]
 pub struct Catalog {
     specs: HashMap<String, Spec>,
-    mcp: HashMap<String, Spec>,
 }
 
 impl Catalog {
@@ -192,27 +191,14 @@ impl Catalog {
     }
 
     pub fn register(&mut self, spec: Spec) -> Result<()> {
-        if matches!(&spec.source, Source::McpCall) {
-            return Err(CoreError::Denied(format!(
-                "mcp tool must be replaced: {}",
-                spec.name
-            )));
-        }
         check_name(&spec.name)?;
-        if self.specs.contains_key(&spec.name) || self.mcp.contains_key(&spec.name) {
+        if self.specs.contains_key(&spec.name) {
             return Err(CoreError::ToolNameConflict {
                 name: spec.name.clone(),
             });
         }
         self.specs.insert(spec.name.clone(), spec);
         Ok(())
-    }
-
-    pub fn replace_mcp(&mut self, specs: Vec<Spec>) {
-        self.mcp = specs
-            .into_iter()
-            .map(|spec| (spec.name.clone(), spec))
-            .collect();
     }
 
     /// 移除全部路由工具
@@ -222,14 +208,10 @@ impl Catalog {
     }
 
     pub fn get(&self, name: &str) -> Option<&Spec> {
-        self.specs.get(name).or_else(|| self.mcp.get(name))
+        self.specs.get(name)
     }
 
     pub fn declarations(&self) -> Vec<Tools> {
-        self.specs
-            .values()
-            .chain(self.mcp.values())
-            .map(Spec::declaration)
-            .collect()
+        self.specs.values().map(Spec::declaration).collect()
     }
 }

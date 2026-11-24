@@ -12,6 +12,9 @@ use wind_ai::{Content, Message, Role};
 
 impl Tree {
     pub fn reduce(&mut self, event: Event, router: &Router) -> Vec<Effect> {
+        if matches!(event, Event::Partial { .. }) {
+            return self.reduce_inner(event, router);
+        }
         let before = self.is_quiescent();
         let mut effects = self.reduce_inner(event, router);
         if !before
@@ -232,7 +235,7 @@ impl Tree {
         arguments: Option<&str>,
         router: &Router,
     ) -> Vec<Effect> {
-        let Some(spec) = router.spec(call_name) else {
+        let Some(source) = router.source(call_name) else {
             self.push_pending_call_res(
                 node,
                 call_id,
@@ -249,7 +252,7 @@ impl Tree {
             }
         };
         let mode = args.mode.unwrap_or(Mode::Sync);
-        let (route, input) = match &spec.source {
+        let (route, input) = match source {
             Source::Route => {
                 let contents = match serde_json::from_value::<Vec<Content>>(
                     args.params.unwrap_or(Value::Null),
@@ -647,25 +650,9 @@ mod tests {
         router
     }
 
-    async fn remote_catalog() -> Router {
+    fn remote_catalog() -> Router {
         let mut router = Router::new();
-        router.register_route(vec![Route {
-            name: "chat".into(),
-            model: Model::new(
-                "chat",
-                AdapterType::OpenAICompletion,
-                "http://localhost",
-                "",
-            ),
-            description: "chat capability".into(),
-            mode: false,
-            fork: false,
-        }]);
         router.register_mcp(Arc::new(Echo));
-        router
-            .build(Some("chat"), &[], vec![text("question")])
-            .await
-            .unwrap();
         router
     }
 
@@ -741,7 +728,7 @@ mod tests {
     async fn tool_and_mcp_params_keep_their_json_shape() {
         let mut builtin = Router::new();
         builtin.register_builtin(Arc::new(Echo));
-        let remote = remote_catalog().await;
+        let remote = remote_catalog();
         for (catalog, mcp) in [(&builtin, false), (&remote, true)] {
             for params in [
                 json!(42),

@@ -1,18 +1,23 @@
 use super::{Lines, Task, TaskContext};
 use crate::block::{BlockAbsorb, BlockDelta};
 use crate::error::Result;
+use crate::tool::McpCaller;
 use crate::tree::event::Event;
 use async_stream::try_stream;
 use futures::{Stream, StreamExt, stream};
 use serde_json::Value;
 use std::mem;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::time::{MissedTickBehavior, interval};
+use tokio::time::{MissedTickBehavior, interval, sleep};
 use wind_ai::{Chat, Chunk, Content, Message, Model, ProviderError, Role, Tools};
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+
+/// MCP 工具列表的最长等待时间
+const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 
 enum LlmEvent {
     Block(Vec<BlockDelta>),
@@ -42,37 +47,42 @@ pub(crate) fn messages_of(input: Vec<Content>) -> Vec<Message> {
 pub struct LlmTask {
     adapter: Chat,
     model: Model,
-    body: Value,
+    contexts: Vec<Message>,
+    tools: Vec<Tools>,
+    mcp_caller: Option<Arc<dyn McpCaller>>,
 }
 impl LlmTask {
     pub fn new(
         adapter: Chat,
-        contexts: &[Message],
+        contexts: Vec<Message>,
         model: Model,
         tools: Vec<Tools>,
-    ) -> Result<Self> {
-        let body = adapter.body(
-            &model,
-            contexts,
-            (!tools.is_empty()).then_some(tools.as_slice()),
-        )?;
+        mcp_caller: Option<Arc<dyn McpCaller>>,
+    ) -> Self {
         log::debug!(
-            "[New LlmTask]\nmodel: {}\nadapter: {}\ntools: {}\ncontexts: {}",
+            "[New LlmTask]\nmodel: {}\nadapter: {}\ncontexts: {}",
             model,
             adapter.as_ref(),
-            Lines(&tools),
-            Lines(contexts)
+            Lines(&contexts)
         );
 
-        Ok(Self {
+        Self {
             adapter,
             model,
-            body,
-        })
+            contexts,
+            tools,
+            mcp_caller,
+        }
     }
 
     fn run_inner(self, ctx: TaskContext) -> impl Stream<Item = Result<LlmEvent>> + Send {
-        let Self { adapter, model, .. } = self;
+        let Self {
+            adapter,
+            model,
+            contexts,
+            mut tools,
+            mcp_caller,
+        } = self;
         let streaming = model
             .config
             .as_ref()
@@ -85,6 +95,32 @@ impl LlmTask {
         flush.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         try_stream! {
+            let specs = tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => {
+                    yield LlmEvent::Finish(absorber.finish().into());
+                    return
+                }
+                specs = async {
+                    match &mcp_caller {
+                        Some(caller) => caller.list_tools().await,
+                        None => Vec::new(),
+                    }
+                } => specs,
+                () = sleep(MCP_LIST_TIMEOUT) => {
+                    log::warn!(
+                        "[LlmTask] wait for mcp tools timed out after {MCP_LIST_TIMEOUT:?}"
+                    );
+                    Vec::new()
+                },
+            };
+            tools.extend(specs.into_iter().map(|spec| spec.declaration()));
+            log::debug!("[LlmTask] tools: {}", Lines(&tools));
+            let body = adapter.body(
+                &model,
+                &contexts,
+                (!tools.is_empty()).then_some(tools.as_slice()),
+            )?;
             let mut chunks: Pin<
                 Box<dyn Stream<Item = std::result::Result<Chunk, ProviderError>> + Send + '_>,
             > = if streaming {
@@ -94,7 +130,7 @@ impl LlmTask {
                         yield LlmEvent::Finish(absorber.finish().into());
                         return
                     },
-                    chunks = adapter.once_stream(&model, self.body) => chunks,
+                    chunks = adapter.once_stream(&model, body) => chunks,
                 };
                 Box::pin(chunks?)
             } else {
@@ -104,7 +140,7 @@ impl LlmTask {
                         yield LlmEvent::Finish(absorber.finish().into());
                         return
                     },
-                    message = adapter.once(&model, self.body) => message,
+                    message = adapter.once(&model, body) => message,
                 };
                 Box::pin(stream::iter([Ok(Chunk::Full(message?)), Ok(Chunk::Done)]))
             };

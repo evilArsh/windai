@@ -1,9 +1,10 @@
-use super::{Task, TaskContext};
+use super::{TOOL_CALL_TIMEOUT, Task, TaskContext};
 use crate::tool::BuiltinCaller;
 use crate::tree::event::Event;
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 use wind_ai::{Content, Message, Role};
 
 /// 进程内工具调用
@@ -49,13 +50,13 @@ impl Task for ToolCallJob {
             arguments,
         } = *self;
 
-        let event = match caller.call(arguments).await {
-            Ok(value) => Event::Completed {
+        let event = match timeout(TOOL_CALL_TIMEOUT, caller.call(arguments)).await {
+            Ok(Ok(value)) => Event::Completed {
                 node,
                 job,
                 result: Message::new(Role::Tool, vec![Content::new_tool_result(call_id, value)]),
             },
-            Err(error) => {
+            Ok(Err(error)) => {
                 log::error!(
                     "[ToolCallJob] tool {} failed on node {node} job {job}: {error}",
                     caller.name()
@@ -64,6 +65,18 @@ impl Task for ToolCallJob {
                     node,
                     job: Some(job),
                     error: error.to_string(),
+                }
+            }
+            Err(_) => {
+                let error = format!(
+                    "tool {} timed out after {TOOL_CALL_TIMEOUT:?}",
+                    caller.name()
+                );
+                log::error!("[ToolCallJob] {error} on node {node} job {job}");
+                Event::Failed {
+                    node,
+                    job: Some(job),
+                    error,
                 }
             }
         };
