@@ -318,6 +318,14 @@ impl Tree {
         input: Vec<Content>,
         detached: bool,
     ) -> Vec<Effect> {
+        log::debug!(
+            "[Tree] start a new task\nparent: {}\nroute: {:?}\ntask_id: {:?}\ninput_len: {}\nis_background: {}",
+            parent,
+            route.as_deref(),
+            task_id,
+            input.len(),
+            detached
+        );
         let Some(child) = self.insert_node(
             Some(parent),
             Phase::Running,
