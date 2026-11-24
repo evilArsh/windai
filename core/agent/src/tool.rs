@@ -19,9 +19,7 @@ pub trait ToolCaller: Send + Sync {
     /// 工具名, 与路由名同一命名空间
     fn name(&self) -> &str;
 
-    fn description(&self) -> Option<&str> {
-        None
-    }
+    fn description(&self) -> &str;
 
     /// 参数 schema
     fn parameters(&self) -> Option<Value> {
@@ -126,7 +124,7 @@ pub enum Source {
 
 pub struct Spec {
     pub name: String,
-    pub description: Option<String>,
+    pub description: String,
     pub parameters: Option<Schema>,
     pub source: Source,
 }
@@ -143,7 +141,7 @@ impl Spec {
     fn of(source: Source, caller: &dyn ToolCaller) -> Self {
         Self {
             name: caller.name().to_string(),
-            description: caller.description().map(str::to_string),
+            description: caller.description().to_string(),
             parameters: Some(arguments_schema(
                 caller.parameters(),
                 caller.mode(),
@@ -156,7 +154,7 @@ impl Spec {
     pub fn declaration(&self) -> Tools {
         Tools::Function(FunctionTool {
             name: self.name.clone(),
-            description: self.description.clone(),
+            description: Some(self.description.clone()),
             parameters: self
                 .parameters
                 .as_ref()

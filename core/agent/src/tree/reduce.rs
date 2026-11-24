@@ -584,6 +584,10 @@ mod tests {
             "tool"
         }
 
+        fn description(&self) -> &str {
+            "echo the arguments"
+        }
+
         async fn call(&self, arguments: Value) -> Result<Value> {
             Ok(arguments)
         }
@@ -619,7 +623,7 @@ mod tests {
         catalog
             .register(Spec {
                 name: "route".into(),
-                description: None,
+                description: "route".into(),
                 parameters: None,
                 source: Source::Route("route".into()),
             })

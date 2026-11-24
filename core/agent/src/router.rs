@@ -18,7 +18,8 @@ const DUPLICATE_SUFFIX_LEN: usize = 10;
 pub struct Route {
     pub name: String,
     pub model: Model,
-    pub description: Option<String>,
+    /// 该路由的功能的详细描述
+    pub description: String,
     /// 是否开启路由运行模式
     ///
     /// 开启后, 该路由的任务可以被智能选择以 `Mode::Sync` 或者 `Mode::Background` 模式运行
@@ -35,13 +36,13 @@ pub struct Route {
 }
 
 impl Route {
-    fn spec(&self) -> Option<Spec> {
-        Some(Spec {
+    fn spec(&self) -> Spec {
+        Spec {
             name: self.name.clone(),
-            description: Some(self.description.clone()?),
+            description: self.description.clone(),
             parameters: Some(self.parameters()),
             source: Source::Route(self.name.clone()),
-        })
+        }
     }
 
     fn parameters(&self) -> Schema {
@@ -72,9 +73,7 @@ impl Router {
             log::warn!("duplicate entry: {}, renamed to {name}", entry.name);
             entry.name = name;
         }
-        if let Some(spec) = entry.spec()
-            && let Err(error) = self.tools.register(spec)
-        {
+        if let Err(error) = self.tools.register(entry.spec()) {
             log::warn!("tool {} is not declared: {error}", entry.name);
         }
         self.entries.insert(entry.name.clone(), entry);
@@ -239,7 +238,7 @@ mod tests {
         Route {
             name: name.into(),
             model: Model::new(name, adapter, "http://localhost", ""),
-            description: Some(format!("{name} capability")),
+            description: format!("{name} capability"),
             mode: false,
             fork: false,
         }
@@ -320,11 +319,11 @@ mod tests {
             let route = Route {
                 name: "ocr".into(),
                 model: Model::new("ocr", AdapterType::DeepSeekOcr, "http://localhost", ""),
-                description: Some("Read a document".into()),
+                description: "Read a document".into(),
                 mode: enabled,
                 fork: enabled,
             };
-            let declaration = serde_json::to_value(route.spec().unwrap().declaration()).unwrap();
+            let declaration = serde_json::to_value(route.spec().declaration()).unwrap();
             let schema = &declaration["parameters"];
             assert_eq!(schema["required"], json!(["params"]));
             assert_eq!(schema["properties"]["params"]["type"], "array");
