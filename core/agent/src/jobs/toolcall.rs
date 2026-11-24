@@ -37,7 +37,7 @@ impl Task for ToolCallJob {
         let job = ctx.job;
 
         log::debug!(
-            "[Tool Call]\ncall_id: {:?}, name: {:?}, arguments: {:?}",
+            "[ToolCallJob]\ncall_id: {:?}, name: {:?}, arguments: {:?}",
             self.caller.name(),
             self.call_id,
             self.arguments
@@ -57,7 +57,7 @@ impl Task for ToolCallJob {
             },
             Err(error) => {
                 log::error!(
-                    "[ToolCallTask] tool {} failed on node {node} job {job}: {error}",
+                    "[ToolCallJob] tool {} failed on node {node} job {job}: {error}",
                     caller.name()
                 );
                 Event::Failed {

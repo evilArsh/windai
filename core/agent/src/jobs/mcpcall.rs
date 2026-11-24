@@ -5,6 +5,7 @@ use crate::tool::ToolCaller;
 use crate::tree::event::Event;
 use serde_json::Value;
 use tokio::sync::mpsc;
+use wind_ai::{Content, Message, Role};
 
 /// 外部 MCP 工具调用, 连接尚未接入
 pub struct McpCallJob {
@@ -34,21 +35,37 @@ impl McpCallJob {
 impl Task for McpCallJob {
     async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
         log::debug!(
-            "[MCP Call]\ncall_id: {:?}, name: {:?}, arguments: {:?}",
+            "[McpCallJob]\ncall_id: {:?}, name: {:?}, arguments: {:?}",
             self.call_id,
             self.caller.name(),
             self.arguments
         );
+        let node = ctx.node;
+        let job = ctx.job;
 
-        log::warn!(
-            "[McpCallTask] tool {} is not connected, call {} is dropped",
-            self.caller.name(),
-            self.call_id
-        );
-        let event = Event::Failed {
-            node: ctx.node,
-            job: Some(ctx.job),
-            error: format!("mcp server is not connected: {}", self.caller.name()),
+        let Self {
+            call_id,
+            caller,
+            arguments,
+        } = *self;
+
+        let event = match caller.call(arguments).await {
+            Ok(value) => Event::Completed {
+                node,
+                job,
+                result: Message::new(Role::Tool, vec![Content::new_tool_result(call_id, value)]),
+            },
+            Err(error) => {
+                log::error!(
+                    "[McpCallJob] tool {} failed on node {node} job {job}: {error}",
+                    caller.name()
+                );
+                Event::Failed {
+                    node,
+                    job: Some(job),
+                    error: error.to_string(),
+                }
+            }
         };
         let _ = event_tx.send(event).await;
     }
