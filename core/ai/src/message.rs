@@ -1,3 +1,4 @@
+use schemars::{Schema, generate::SchemaSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -47,6 +48,7 @@ pub enum Role {
 #[strum(serialize_all = "snake_case")]
 pub enum Content {
     /// Model reasoning.
+    #[schemars(skip)]
     Reasoning {
         /// Reasoning text.
         content: String,
@@ -86,6 +88,7 @@ pub enum Content {
         extra: Option<Map<String, Value>>,
     },
     /// Tool call request.
+    #[schemars(skip)]
     ToolCallReq {
         /// Call identifier; matches `call_id` of the corresponding tool result.
         call_id: String,
@@ -95,6 +98,7 @@ pub enum Content {
         call_arguments: Option<String>,
     },
     /// Tool call result.
+    #[schemars(skip)]
     ToolCallRes {
         /// Call identifier of the corresponding tool request.
         call_id: String,
@@ -153,6 +157,13 @@ impl Content {
             call_id: call_id.into(),
             content,
         }
+    }
+
+    pub fn input_schema() -> Schema {
+        SchemaSettings::default()
+            .with(|settings| settings.inline_subschemas = true)
+            .into_generator()
+            .into_root_schema_for::<Vec<Self>>()
     }
 }
 
@@ -249,5 +260,28 @@ pub struct Delta {
 impl Delta {
     pub fn is_empty(&self) -> bool {
         self.parts.is_empty() && self.meta.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Content;
+    use serde_json::Value;
+
+    #[test]
+    fn input_schema_keeps_only_input_kinds() {
+        let schema = Content::input_schema();
+        let variants = schema
+            .as_object()
+            .and_then(|root| root.get("items"))
+            .and_then(|items| items.get("oneOf"))
+            .and_then(Value::as_array)
+            .expect("items.oneOf");
+        let kinds = variants
+            .iter()
+            .filter_map(|variant| variant.pointer("/properties/kind/const"))
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, ["text", "image", "file", "audio"]);
     }
 }

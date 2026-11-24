@@ -6,7 +6,7 @@ use crate::jobs::llm::LlmTask;
 use crate::jobs::mcpcall::McpCallJob;
 use crate::jobs::toolcall::ToolCallJob;
 use crate::tool::{ROUTE_MCP_CALL, ROUTE_TOOL_CALL};
-use schemars::{Schema, generate::SchemaSettings};
+use schemars::Schema;
 use serde_json::Value;
 use std::collections::HashMap;
 use wind_ai::{Adapter, Content, Message, Model, adapter_of};
@@ -41,11 +41,7 @@ impl Route {
     }
 
     fn parameters(&self) -> Schema {
-        let input = SchemaSettings::default()
-            .with(|settings| settings.inline_subschemas = true)
-            .into_generator()
-            .into_root_schema_for::<Vec<Content>>();
-        arguments_schema(Some(input.into()), self.mode, self.fork)
+        arguments_schema(Some(Content::input_schema().into()), self.mode, self.fork)
     }
 }
 
@@ -223,16 +219,15 @@ mod tests {
             assert_eq!(schema["properties"]["params"]["type"], "array");
             let items = &schema["properties"]["params"]["items"];
             let variants = items["oneOf"].as_array().unwrap();
-            assert_eq!(variants.len(), 7);
+            let kinds = variants
+                .iter()
+                .filter_map(|variant| variant["properties"]["kind"]["const"].as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(kinds, ["text", "image", "file", "audio"]);
             assert!(
                 items["description"]
                     .as_str()
                     .is_some_and(|description| !description.is_empty())
-            );
-            assert!(
-                variants
-                    .iter()
-                    .any(|variant| variant["properties"]["kind"]["const"] == "file")
             );
             assert_eq!(schema["properties"].get("mode").is_some(), enabled);
             assert_eq!(schema["properties"].get("fork").is_some(), enabled);
