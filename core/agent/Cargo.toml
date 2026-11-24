@@ -27,6 +27,7 @@ thiserror = { workspace = true }
 strum = { workspace = true }
 log = { workspace = true }
 nanoid = { workspace = true }
+rand = { workspace = true }
 
 [dev-dependencies]
 dirs = { workspace = true }

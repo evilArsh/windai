@@ -6,6 +6,7 @@ use crate::jobs::llm::LlmTask;
 use crate::jobs::mcpcall::McpCallJob;
 use crate::jobs::toolcall::ToolCallJob;
 use crate::tool::{ROUTE_MCP_CALL, ROUTE_TOOL_CALL};
+use rand::RngExt;
 use schemars::Schema;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -78,6 +79,25 @@ impl Router {
         self.entries.values()
     }
 
+    /// 随机取一个 LLM 路由, 没有 LLM 路由时随机取任意路由
+    fn random_entry(&self) -> Result<(&Route, Adapter)> {
+        let mut chats = Vec::new();
+        let mut others = Vec::new();
+        for entry in self.entries.values() {
+            let adapter = adapter_of(entry.model.adapter);
+            if matches!(adapter, Adapter::Chat(_)) {
+                chats.push((entry, adapter));
+            } else {
+                others.push((entry, adapter));
+            }
+        }
+        let mut pool = if chats.is_empty() { others } else { chats };
+        if pool.is_empty() {
+            return Err(CoreError::Internal("no route found".to_string()));
+        }
+        Ok(pool.swap_remove(rand::rng().random_range(0..pool.len())))
+    }
+
     pub fn catalog(&self) -> &Catalog {
         &self.tools
     }
@@ -141,15 +161,8 @@ impl Router {
                     .ok_or_else(|| CoreError::Internal(format!("unknown entry: {name}")))?;
                 (entry, adapter_of(entry.model.adapter))
             }
-            // 默认情况,随机取一个 LLM 路由
-            None => self
-                .entries
-                .values()
-                .find_map(|entry| match adapter_of(entry.model.adapter) {
-                    adapter @ Adapter::Chat(_) => Some((entry, adapter)),
-                    Adapter::Ocr(_) => None,
-                })
-                .ok_or_else(|| CoreError::Internal("no chat route found".to_string()))?,
+            // 默认情况,随机取一个 LLM 路由, 没有 LLM 路由时随机取任意路由
+            None => self.random_entry()?,
         };
         let tools = self.tools.declarations();
 
@@ -201,7 +214,54 @@ fn first_call(input: &[Message]) -> Result<(String, String, Value)> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::collections::BTreeSet;
     use wind_ai::AdapterType;
+
+    fn route(name: &str, adapter: AdapterType) -> Route {
+        Route {
+            name: name.into(),
+            model: Model::new(name, adapter, "http://localhost", ""),
+            description: Some(format!("{name} capability")),
+            mode: false,
+            fork: false,
+        }
+    }
+
+    #[test]
+    fn default_entry_picks_a_random_chat_route() {
+        let router = Router::new(vec![
+            route("chat-a", AdapterType::OpenAICompletion),
+            route("chat-b", AdapterType::OpenAIResponses),
+            route("ocr", AdapterType::DeepSeekOcr),
+        ]);
+        let mut names = BTreeSet::new();
+        for _ in 0..64 {
+            let (entry, adapter) = router.random_entry().unwrap();
+            assert!(matches!(adapter, Adapter::Chat(_)));
+            names.insert(entry.name.clone());
+        }
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), ["chat-a", "chat-b"]);
+    }
+
+    #[test]
+    fn default_entry_falls_back_to_any_route() {
+        let router = Router::new(vec![
+            route("ocr-a", AdapterType::DeepSeekOcr),
+            route("ocr-b", AdapterType::DeepSeekOcr),
+        ]);
+        let mut names = BTreeSet::new();
+        for _ in 0..64 {
+            let (entry, adapter) = router.random_entry().unwrap();
+            assert!(matches!(adapter, Adapter::Ocr(_)));
+            names.insert(entry.name.clone());
+        }
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), ["ocr-a", "ocr-b"]);
+    }
+
+    #[test]
+    fn default_entry_requires_a_route() {
+        assert!(Router::new(Vec::new()).random_entry().is_err());
+    }
 
     #[test]
     fn route_declaration_requires_content_array_and_respects_mode_and_fork() {

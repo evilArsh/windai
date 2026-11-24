@@ -2933,6 +2933,7 @@ dependencies = [
  "futures",
  "log",
  "nanoid",
+ "rand 0.10.2",
  "schemars",
  "serde",
  "serde_json",
