@@ -1,4 +1,4 @@
-use super::{Task, TaskContext};
+use super::{Lines, Task, TaskContext};
 use crate::tree::event::Event;
 use tokio::sync::mpsc;
 use wind_ai::{Content, Model, Ocr};
@@ -12,6 +12,12 @@ pub struct DsOcrTask {
 
 impl DsOcrTask {
     pub fn new(adapter: Ocr, input: Vec<Content>, model: Model) -> Self {
+        log::debug!(
+            "[New DsOcrTask]\nmodel: {}\nadapter: {}\ninput: {}",
+            model,
+            adapter.as_ref(),
+            Lines(&input)
+        );
         Self {
             adapter,
             model,

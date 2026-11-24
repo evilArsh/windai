@@ -16,6 +16,12 @@ pub struct ToolCallJob {
 
 impl ToolCallJob {
     pub fn new(call_id: String, caller: Arc<dyn ToolCaller>, arguments: Value) -> Self {
+        log::debug!(
+            "[New ToolCallJob]\ncall_id: {}\nname: {}\narguments: {}",
+            call_id,
+            caller.name(),
+            arguments
+        );
         Self {
             call_id,
             caller,

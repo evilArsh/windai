@@ -184,6 +184,7 @@ fn chunk_of_event<E: Display>(
     }
 }
 
+#[derive(strum::AsRefStr, strum::Display)]
 pub enum Chat {
     Completion(OpenAICompletion),
     Response(OpenAIResponses),
@@ -251,6 +252,7 @@ impl Chat {
     }
 }
 
+#[derive(strum::AsRefStr, strum::Display)]
 pub enum Ocr {
     DeepSeek(DeepSeekOcr),
 }

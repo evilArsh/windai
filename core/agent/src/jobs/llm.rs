@@ -1,11 +1,10 @@
-use super::{Task, TaskContext};
+use super::{Lines, Task, TaskContext};
 use crate::block::{BlockAbsorb, BlockDelta};
 use crate::error::Result;
 use crate::tree::event::Event;
 use async_stream::try_stream;
 use futures::{Stream, StreamExt, stream};
 use serde_json::Value;
-use std::fmt;
 use std::mem;
 use std::pin::Pin;
 use std::time::Duration;
@@ -18,17 +17,6 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 enum LlmEvent {
     Block(Vec<BlockDelta>),
     Finish(Message),
-}
-
-struct Json<'a>(&'a Value);
-
-impl fmt::Display for Json<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        match serde_json::to_string_pretty(self.0) {
-            Ok(text) => formatter.write_str(&text),
-            Err(_) => write!(formatter, "{:?}", self.0),
-        }
-    }
 }
 
 /// 工具结果进 tool 消息, 其余进 user 消息
@@ -68,6 +56,13 @@ impl LlmTask {
             contexts,
             (!tools.is_empty()).then_some(tools.as_slice()),
         )?;
+        log::debug!(
+            "[New LlmTask]\nmodel: {}\nadapter: {}\ntools: {}\ncontexts: {}",
+            model,
+            adapter.as_ref(),
+            Lines(&tools),
+            Lines(contexts)
+        );
 
         Ok(Self {
             adapter,
@@ -88,7 +83,6 @@ impl LlmTask {
         let mut pending = Vec::new();
         let mut flush = interval(FLUSH_INTERVAL);
         flush.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        log::debug!("[LLM job body]\n{}", Json(&self.body));
 
         try_stream! {
             let mut chunks: Pin<

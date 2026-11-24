@@ -1,6 +1,7 @@
 use super::tree::event::Event;
 use super::tree::{JobId, NodeId};
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -9,6 +10,20 @@ pub mod dsocr;
 pub mod llm;
 pub mod mcpcall;
 pub mod toolcall;
+
+pub(crate) struct Lines<'a, T>(pub &'a [T]);
+
+impl<T: fmt::Display> fmt::Display for Lines<'_, T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        for (index, item) in self.0.iter().enumerate() {
+            if index > 0 {
+                formatter.write_str("\n")?;
+            }
+            write!(formatter, "{item}")?;
+        }
+        Ok(())
+    }
+}
 
 #[async_trait::async_trait]
 pub trait Task: Send + Sync + 'static {
