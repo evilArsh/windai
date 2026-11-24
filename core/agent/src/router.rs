@@ -6,11 +6,14 @@ use crate::jobs::llm::LlmTask;
 use crate::jobs::mcpcall::McpCallJob;
 use crate::jobs::toolcall::ToolCallJob;
 use crate::tool::{ROUTE_MCP_CALL, ROUTE_TOOL_CALL};
+use nanoid::nanoid;
 use rand::RngExt;
 use schemars::Schema;
 use serde_json::Value;
 use std::collections::HashMap;
 use wind_ai::{Adapter, Content, Message, Model, adapter_of};
+
+const DUPLICATE_SUFFIX_LEN: usize = 10;
 
 pub struct Route {
     pub name: String,
@@ -63,9 +66,11 @@ impl Router {
         router
     }
 
-    pub fn register(&mut self, entry: Route) {
+    pub fn register(&mut self, mut entry: Route) {
         if self.entries.contains_key(&entry.name) {
-            log::warn!("duplicate entry: {}, covered", entry.name);
+            let name = self.unique_name(&entry.name);
+            log::warn!("duplicate entry: {}, renamed to {name}", entry.name);
+            entry.name = name;
         }
         if let Some(spec) = entry.spec()
             && let Err(error) = self.tools.register(spec)
@@ -73,6 +78,19 @@ impl Router {
             log::warn!("tool {} is not declared: {error}", entry.name);
         }
         self.entries.insert(entry.name.clone(), entry);
+    }
+
+    fn unique_name(&self, name: &str) -> String {
+        let candidate = format!("{name}_{}", nanoid!(DUPLICATE_SUFFIX_LEN));
+        if !self.entries.contains_key(&candidate) {
+            return candidate;
+        }
+        loop {
+            let candidate = format!("{name}_{}", nanoid!());
+            if !self.entries.contains_key(&candidate) {
+                return candidate;
+            }
+        }
     }
 
     pub fn routes(&self) -> impl Iterator<Item = &Route> {
@@ -261,6 +279,39 @@ mod tests {
     #[test]
     fn default_entry_requires_a_route() {
         assert!(Router::new(Vec::new()).random_entry().is_err());
+    }
+
+    #[test]
+    fn duplicate_route_name_gets_a_random_suffix() {
+        let mut router = Router::new(vec![route("dup", AdapterType::OpenAICompletion)]);
+        router.register(route("dup", AdapterType::OpenAICompletion));
+        let names = router
+            .routes()
+            .map(|route| route.name.clone())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains("dup"));
+        let renamed = names
+            .iter()
+            .find(|name| name.as_str() != "dup")
+            .expect("renamed route");
+        let suffix = renamed.strip_prefix("dup_").expect("suffix prefix");
+        assert_eq!(suffix.len(), DUPLICATE_SUFFIX_LEN);
+        assert!(router.catalog().get(renamed).is_some());
+        assert!(router.catalog().get("dup").is_some());
+    }
+
+    #[test]
+    fn duplicate_route_names_stay_unique() {
+        let mut router = Router::new(Vec::new());
+        for _ in 0..64 {
+            router.register(route("dup", AdapterType::DeepSeekOcr));
+        }
+        let names = router
+            .routes()
+            .map(|route| route.name.clone())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(names.len(), 64);
     }
 
     #[test]
