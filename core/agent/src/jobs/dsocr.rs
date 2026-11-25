@@ -1,13 +1,16 @@
 use super::{Lines, Task, TaskContext};
+use crate::rule::{apply_rules_to_content, rules_of};
 use crate::tree::event::Event;
 use tokio::sync::mpsc;
 use wind_ai::{Content, Model, Ocr};
+use wind_rule::RuleSet;
 
 /// 文件文字识别
 pub struct DsOcrJob {
     adapter: Ocr,
     model: Model,
     input: Vec<Content>,
+    rules: Option<RuleSet>,
 }
 
 impl DsOcrJob {
@@ -20,6 +23,7 @@ impl DsOcrJob {
         );
         Self {
             adapter,
+            rules: rules_of(&model),
             model,
             input,
         }
@@ -31,12 +35,30 @@ impl Task for DsOcrJob {
     async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
         let node = ctx.node;
         let job = ctx.job;
-        log::debug!("[DS Ocr]\nmodel: {:?}, input: {:?}", self.model, self.input);
+        log::debug!(
+            "[DsOcrTask]\nmodel: {:?}, input: {:?}",
+            self.model,
+            self.input
+        );
         let Self {
             adapter,
             model,
-            input,
+            mut input,
+            rules,
         } = *self;
+        if let Some(rules) = &rules
+            && let Err(error) = apply_rules_to_content(rules, &model, &mut input)
+        {
+            log::error!("[DsOcrTask] rules failed on node {node} job {job}: {error}");
+            let _ = event_tx
+                .send(Event::Failed {
+                    node,
+                    job: Some(job),
+                    error: error.to_string(),
+                })
+                .await;
+            return;
+        }
         let event = match adapter.once(&model, &input).await {
             Ok(result) => Event::Completed { node, job, result },
             Err(error) => {

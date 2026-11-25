@@ -6,5 +6,6 @@ pub mod tool;
 pub mod tree;
 
 mod jobs;
+mod rule;
 
 // todo: 任务骨架: stream_task once_task poll_task

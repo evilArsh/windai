@@ -231,7 +231,8 @@ sequenceDiagram
     Agent->>Tree: 校验 job 并处理结果
     Tree->>Node: 当前输入和原始输出归档
     Tree->>Node: 清除 job，设置 Done
-    Tree-->>Agent: Done 与 PhaseChanged 效果
+    Tree-->>Agent: PhaseChanged 效果
+    Note over Agent: 终态相位先广播 Done
     alt 子节点尚未交付
         Tree->>Node: 设置 result，等待父节点领取
         Note over Node: B 仍在 pending
@@ -489,7 +490,7 @@ sequenceDiagram
     Tree->>Parent: 为未配对请求补 aborted 响应
     Tree->>Parent: 当前输入和取消输出归档
     Tree->>Parent: 保留后续 pending，设置 Aborted
-    Tree-->>Agent: Done、PhaseChanged 与 Stop 效果
+    Tree-->>Agent: PhaseChanged 与 Stop 效果
     Agent->>Jobs: stop(node, job)
     Jobs->>Jobs: 取消对应运行实例
     Note over Parent: 已交付节点不再生成对父 result
@@ -524,11 +525,11 @@ sequenceDiagram
 | `Abort`     | 后序取消目标子树，归档当前任务并产生停止效果       |
 | `Recovered` | 根据恢复字段重试、等待、交付或保持暂停             |
 
-| 执行效果             | Agent 的行为                                             |
-| -------------------- | -------------------------------------------------------- |
-| `Launch { node }`    | 读取当前 job 和输入副本，通过 Router 构建任务并交给 Jobs |
-| `Stop { node, job }` | 取消对应运行实例                                         |
-| `Publish(TreeEvent)` | 发布节点、终态内容、状态、增量或静止通知；广播并写入日志     |
+| 执行效果             | Agent 的行为                                                          |
+| -------------------- | --------------------------------------------------------------------- |
+| `Launch { node }`    | 读取当前 job 和输入副本，通过 Router 构建任务并交给 Jobs              |
+| `Stop { node, job }` | 取消对应运行实例                                                      |
+| `Publish(TreeEvent)` | 发布节点、状态、增量或静止通知；终态相位先补发 `Done`；广播并写入日志 |
 
 `AgentHandle::subscribe` 返回 `broadcast::Receiver<TreeEvent>`，每个订阅者各自收到一份广播副本。落后超过容量的订阅者收到 `Lagged`，最旧的事件被丢弃。
 
@@ -545,7 +546,7 @@ result 为空
 
 一次 `reduce` 使树从非静止变为静止时，产生 `TreeEvent::Sealed`。该事件表示当前工作已经处理完，不代表树不可再次接受输入。
 
-节点经 `finish_job` 进入终态时，同一批效果先发布 `TreeEvent::Done`，随后发布对应的 `TreeEvent::PhaseChanged`。`Done` 的 `content` 是节点本次执行自身的输出：该值在 `finish_job` 把输出归档到 `contexts` 之前取得，因此不包含为交付父节点而生成的工具结果包装。根节点的结果不写入 `result`，其最终输出由 `Done` 通知给出。取消产生的 `Aborted` 同样发布 `Done`，`content` 为取消输出。已处于终态的节点重复结束或再次取消时不发布 `Done`。
+节点经 `finish_job` 进入终态时，Tree 只发布 `TreeEvent::PhaseChanged`。`TreeEvent::Done` 由 Agent 在执行 `Publish` 时生成：相位为 `Done`、`Failed` 或 `Aborted` 的 `PhaseChanged` 之前，先广播同一节点的 `Done`；`content` 取节点归档到 `contexts` 末条的输出，因此不包含为交付父节点而生成的工具结果包装。没有订阅者时跳过生成，节点输出不被复制。根节点的结果不写入 `result`，其最终输出由 `Done` 通知给出。已处于终态的节点重复结束或再次取消不产生 `PhaseChanged`，因此也没有 `Done`。
 
 ## 实现索引与维护检查
 

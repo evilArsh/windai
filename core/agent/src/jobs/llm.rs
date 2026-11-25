@@ -1,6 +1,7 @@
 use super::{Lines, Task, TaskContext};
 use crate::block::{BlockAbsorb, BlockDelta};
 use crate::error::Result;
+use crate::rule::{apply_rules, context_of, rules_of};
 use crate::tool::McpCaller;
 use crate::tree::event::Event;
 use async_stream::try_stream;
@@ -13,6 +14,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval, sleep};
 use wind_ai::{Chat, Chunk, Content, Message, Model, ProviderError, Role, Tools};
+use wind_rule::RuleSet;
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -22,6 +24,13 @@ const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 enum LlmEvent {
     Block(Vec<BlockDelta>),
     Finish(Message),
+}
+
+fn rewrite_body(model: &Model, mut body: Value, rules: Option<&RuleSet>) -> Result<Value> {
+    if let Some(rules) = rules {
+        apply_rules(rules, &mut body, &context_of(model))?;
+    }
+    Ok(body)
 }
 
 /// 工具结果进 tool 消息, 其余进 user 消息
@@ -50,6 +59,7 @@ pub struct LlmJob {
     contexts: Vec<Message>,
     tools: Vec<Tools>,
     mcp_caller: Option<Arc<dyn McpCaller>>,
+    rules: Option<RuleSet>,
 }
 impl LlmJob {
     pub fn new(
@@ -68,6 +78,7 @@ impl LlmJob {
 
         Self {
             adapter,
+            rules: rules_of(&model),
             model,
             contexts,
             tools,
@@ -82,6 +93,7 @@ impl LlmJob {
             contexts,
             mut tools,
             mcp_caller,
+            rules,
         } = self;
         let streaming = model
             .config
@@ -116,11 +128,12 @@ impl LlmJob {
             };
             tools.extend(specs.into_iter().map(|spec| spec.declaration()));
             log::debug!("[LlmTask] tools: {}", Lines(&tools));
-            let body = adapter.body(
+            let prepared = adapter.body(
                 &model,
                 &contexts,
                 (!tools.is_empty()).then_some(tools.as_slice()),
             )?;
+            let body = rewrite_body(&model, prepared, rules.as_ref())?;
             let mut chunks: Pin<
                 Box<dyn Stream<Item = std::result::Result<Chunk, ProviderError>> + Send + '_>,
             > = if streaming {
@@ -221,5 +234,75 @@ impl Task for LlmJob {
         if let Some(result) = result {
             let _ = event_tx.send(Event::Completed { node, job, result }).await;
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LlmJob, rewrite_body};
+    use crate::rule::compile_rules;
+    use serde_json::json;
+    use wind_ai::{AdapterType, Chat, Model, adapter_of};
+    use wind_rule::RuleSet;
+
+    fn model(rule_str: Option<&str>) -> Model {
+        Model {
+            rule_str: rule_str.map(str::to_string),
+            ..Model::new(
+                "deepseek-chat",
+                AdapterType::OpenAICompletion,
+                "http://localhost",
+                "key",
+            )
+        }
+    }
+
+    #[test]
+    fn the_rules_rewrite_the_request_body_before_it_is_sent() {
+        let rules = compile_rules(r#"[{"type": "remove", "path": "reasoning_content"}]"#)
+            .expect("compile the rules");
+        let body = rewrite_body(
+            &model(None),
+            json!({"model": "deepseek-chat", "reasoning_content": "kept"}),
+            Some(&rules),
+        )
+        .expect("rewrite the body");
+        assert_eq!(body, json!({"model": "deepseek-chat"}));
+    }
+
+    #[test]
+    fn a_model_without_usable_rules_sends_the_body_untouched() {
+        let prepared = json!({"model": "deepseek-chat", "reasoning_content": "kept"});
+        let none: Option<&RuleSet> = None;
+        assert_eq!(
+            rewrite_body(&model(None), prepared.clone(), none).expect("keep the body"),
+            prepared
+        );
+    }
+
+    #[test]
+    fn a_job_compiles_the_rules_of_its_model_and_ignores_broken_ones() {
+        let with_rules = LlmJob::new(
+            chat(),
+            Vec::new(),
+            model(Some(r#"[{"type": "remove", "path": "x"}]"#)),
+            Vec::new(),
+            None,
+        );
+        assert!(with_rules.rules.is_some());
+        let broken = LlmJob::new(
+            chat(),
+            Vec::new(),
+            model(Some("not json")),
+            Vec::new(),
+            None,
+        );
+        assert!(broken.rules.is_none());
+    }
+
+    fn chat() -> Chat {
+        adapter_of(AdapterType::OpenAICompletion)
+            .into_chat()
+            .expect("chat adapter")
     }
 }
