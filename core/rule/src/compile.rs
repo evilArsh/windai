@@ -15,10 +15,29 @@ pub struct RuleSet {
 
 impl RuleSet {
     fn parse(json_str: &str) -> Result<Vec<CompiledOp>> {
-        let raw: RawRuleSet = serde_json::from_str(json_str)
+        let raw: Value = serde_json::from_str(json_str)
             .map_err(|e| Error::InvalidRule(format!("failed to parse rule JSON: {e}")))?;
+        let rules = match raw {
+            Value::Array(rules) => rules,
+            Value::Object(mut object) => match object.remove("rules") {
+                Some(Value::Array(rules)) => rules,
+                Some(_) => {
+                    return Err(Error::InvalidRule(
+                        "the `rules` field must be an array".into(),
+                    ));
+                }
+                None => {
+                    return Err(Error::InvalidRule(
+                        "rules must be an array or an object holding a `rules` array".into(),
+                    ));
+                }
+            },
+            _ => return Err(Error::InvalidRule("rules must be a JSON array".into())),
+        };
         let mut ops = Vec::new();
-        for raw_op in raw.rules {
+        for raw_op in rules {
+            let raw_op: RawOp = serde_json::from_value(raw_op)
+                .map_err(|e| Error::InvalidRule(format!("failed to parse rule: {e}")))?;
             compile_op(raw_op, &mut ops)?;
         }
         Ok(ops)
@@ -55,11 +74,6 @@ impl Default for RuleSet {
     fn default() -> Self {
         Self::new()
     }
-}
-
-#[derive(Deserialize)]
-struct RawRuleSet {
-    rules: Vec<RawOp>,
 }
 
 /// # examples
@@ -105,6 +119,14 @@ struct RawRuleSet {
 ///         "then": [{ "type": "remove", "path": "reasoning_content" }] }
 ///     ]
 ///   }
+///   {
+///     "__tips": "don't need 'path' if the value is an array object self",
+///     "type": "for_each",
+///     "then": [
+///       { "type": "when", "cond": { "eq": ["$value.role", "assistant"] },
+///         "then": [{ "type": "remove", "path": "reasoning_content" }] }
+///     ]
+///   }
 /// ]
 ///  ```
 #[derive(Deserialize)]
@@ -130,6 +152,7 @@ enum RawOp {
         expr: String,
     },
     ForEach {
+        #[serde(default = "root_path")]
         path: String,
         then: Vec<RawOp>,
     },
@@ -139,6 +162,10 @@ enum RawOp {
         #[serde(rename = "else", default)]
         else_: Option<Vec<RawOp>>,
     },
+}
+
+fn root_path() -> String {
+    path::ROOT_PATH.to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -220,7 +247,12 @@ impl CompiledOp {
                     None => return Ok(()),
                     Some(Value::Array(items)) => items,
                     Some(_) => {
-                        return Err(Error::Path(format!("{} is not an array", segs.join("."))));
+                        let path = if segs.is_empty() {
+                            path::ROOT_PATH
+                        } else {
+                            &segs.join(".")
+                        };
+                        return Err(Error::Path(format!("{path} is not an array")));
                     }
                 };
                 for item in items.iter_mut().filter(|item| item.is_object()) {

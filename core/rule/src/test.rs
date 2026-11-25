@@ -258,6 +258,24 @@ fn ruleset_empty_rules() {
     assert_eq!(body, json!({"x": 1}));
 }
 
+#[test]
+fn ruleset_bare_array() {
+    let rs = RuleSet::from_json(r#"[{"type": "set", "path": "x", "value": 2}]"#).unwrap();
+    let mut body = json!({"x": 1});
+    rs.apply(&mut body, &EvalContext::new()).unwrap();
+    assert_eq!(body, json!({"x": 2}));
+}
+
+#[test]
+fn ruleset_rules_field_must_be_array() {
+    assert!(RuleSet::from_json(r#"{"rules": {}}"#).is_err());
+}
+
+#[test]
+fn ruleset_root_must_be_array_or_object() {
+    assert!(RuleSet::from_json("1").is_err());
+}
+
 // ==================== set ====================
 
 #[test]
@@ -1109,4 +1127,125 @@ fn a_value_path_that_does_not_resolve_is_not_an_error() {
     let mut body = json!({ "role": "assistant" });
     rules.apply(&mut body, &EvalContext::new()).expect("apply");
     assert!(body.get("hit").is_none(), "取不到值时条件不成立");
+}
+
+#[test]
+fn for_each_accepts_an_array_root_with_explicit_or_omitted_path() {
+    for rule in [
+        json!({"type": "for_each", "path": "$", "then": [
+            {"type": "set", "path": "seen", "value": true}
+        ]}),
+        json!({"type": "for_each", "then": [
+            {"type": "set", "path": "seen", "value": true}
+        ]}),
+    ] {
+        let rules = RuleSet::from_json(&json!([rule]).to_string()).unwrap();
+        let mut body = json!([{"id": 1}, null, {"id": 2}, "text"]);
+        rules.apply(&mut body, &ctx()).unwrap();
+        assert_eq!(
+            body,
+            json!([
+                {"id": 1, "seen": true}, null, {"id": 2, "seen": true}, "text"
+            ])
+        );
+        let mut empty = json!([]);
+        rules.apply(&mut empty, &ctx()).unwrap();
+        assert_eq!(empty, json!([]));
+        assert!(rules.apply(&mut json!({}), &ctx()).is_err());
+    }
+}
+
+#[test]
+fn root_path_inside_for_each_replaces_only_the_current_element() {
+    let rules = RuleSet::from_json(
+        r#"[
+        {"type":"for_each","then":[
+            {"type":"for_each","path":"items","then":[
+                {"type":"when","cond":{"eq":["$value.kind","file"]},
+                 "then":[{"type":"set","path":"$","value":{"kind":"text"}}]}
+            ]}
+        ]}
+    ]"#,
+    )
+    .unwrap();
+    let mut body = json!([
+        {"items": [{"kind": "file", "source": "a.pdf"}, {"kind": "text", "text": "keep"}]}
+    ]);
+    rules.apply(&mut body, &ctx()).unwrap();
+    assert_eq!(
+        body,
+        json!([
+            {"items": [{"kind": "text"}, {"kind": "text", "text": "keep"}]}
+        ])
+    );
+}
+
+#[test]
+fn set_can_replace_the_root() {
+    let rules = RuleSet::from_json(r#"[{"type":"set","path":"$","value":[]}]"#).unwrap();
+    for mut body in [json!([{"x": 1}]), json!({"x": 1}), json!(null)] {
+        rules.apply(&mut body, &ctx()).unwrap();
+        assert_eq!(body, json!([]));
+    }
+}
+
+#[test]
+fn compute_can_read_and_replace_the_root() {
+    let rules =
+        RuleSet::from_json(r#"[{"type":"compute","path":"$","expr":"$value + 1"}]"#).unwrap();
+    let mut body = json!(2);
+    rules.apply(&mut body, &ctx()).unwrap();
+    assert_eq!(body, json!(3));
+}
+
+#[test]
+fn exists_can_select_the_root_even_when_null() {
+    let rules = RuleSet::from_json(
+        r#"[
+        {"type":"when","cond":{"exists":"$"},
+         "then":[{"type":"set","path":"$","value":true}]}
+    ]"#,
+    )
+    .unwrap();
+    for mut body in [json!(null), json!([]), json!({})] {
+        rules.apply(&mut body, &ctx()).unwrap();
+        assert_eq!(body, json!(true));
+    }
+}
+
+#[test]
+fn remove_cannot_delete_the_root() {
+    let rules = RuleSet::from_json(r#"[{"type":"remove","path":"$"}]"#).unwrap();
+    let mut body = json!({"keep": 1});
+    let error = rules.apply(&mut body, &ctx()).unwrap_err();
+    assert!(
+        error.to_string().contains("cannot remove the root"),
+        "{error}"
+    );
+    assert_eq!(body, json!({"keep": 1}));
+}
+
+#[test]
+fn an_empty_path_still_selects_an_empty_field_name() {
+    let rules = RuleSet::from_json(
+        r#"[
+        {"type":"for_each","path":"","then":[{"type":"set","path":"","value":2}]}
+    ]"#,
+    )
+    .unwrap();
+    let mut body = json!({"": [{"": 1}]});
+    rules.apply(&mut body, &ctx()).unwrap();
+    assert_eq!(body, json!({"": [{"": 2}]}));
+}
+
+#[test]
+fn only_for_each_can_omit_its_path() {
+    for rule in [
+        json!({"type": "set", "value": []}),
+        json!({"type": "remove"}),
+        json!({"type": "compute", "expr": "1"}),
+        json!({"type": "map_value", "mappings": {}}),
+    ] {
+        assert!(RuleSet::from_json(&json!([rule]).to_string()).is_err());
+    }
 }

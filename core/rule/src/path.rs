@@ -1,8 +1,13 @@
 use super::error::{Error, Result};
 use serde_json::{Map, Value};
 
+pub const ROOT_PATH: &str = "$";
+
 /// TODO: 改成返回 `Vec<&str>`，省掉每段的字符串分配。
 pub fn segments(path: &str) -> Vec<String> {
+    if path == ROOT_PATH {
+        return Vec::new();
+    }
     path.split('.')
         .collect::<Vec<_>>()
         .iter()
@@ -12,7 +17,7 @@ pub fn segments(path: &str) -> Vec<String> {
 
 pub fn get<'a>(root: &'a Value, segs: &[String]) -> Result<Option<&'a Value>> {
     if segs.is_empty() {
-        return Err(Error::Path("empty path".into()));
+        return Ok(Some(root));
     }
     let (parent_segs, key) = segs.split_at(segs.len() - 1);
     let mut cur = root;
@@ -39,7 +44,7 @@ pub fn get<'a>(root: &'a Value, segs: &[String]) -> Result<Option<&'a Value>> {
 
 pub fn get_mut<'a>(root: &'a mut Value, segs: &[String]) -> Result<Option<&'a mut Value>> {
     if segs.is_empty() {
-        return Err(Error::Path("empty path".into()));
+        return Ok(Some(root));
     }
     let (parent_segs, key) = segs.split_at(segs.len() - 1);
     let mut cur = root;
@@ -66,7 +71,7 @@ pub fn get_mut<'a>(root: &'a mut Value, segs: &[String]) -> Result<Option<&'a mu
 
 pub fn remove(root: &mut Value, segs: &[String]) -> Result<()> {
     if segs.is_empty() {
-        return Err(Error::Path("empty path".into()));
+        return Err(Error::Path("cannot remove the root".into()));
     }
     let (parent_segs, key) = segs.split_at(segs.len() - 1);
     let mut cur = root;
