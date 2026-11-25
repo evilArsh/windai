@@ -4,13 +4,13 @@ use tokio::sync::mpsc;
 use wind_ai::{Content, Model, Ocr};
 
 /// 文件文字识别
-pub struct DsOcrTask {
+pub struct DsOcrJob {
     adapter: Ocr,
     model: Model,
     input: Vec<Content>,
 }
 
-impl DsOcrTask {
+impl DsOcrJob {
     pub fn new(adapter: Ocr, input: Vec<Content>, model: Model) -> Self {
         log::debug!(
             "[New DsOcrTask]\nmodel: {}\nadapter: {}\ninput: {}",
@@ -27,7 +27,7 @@ impl DsOcrTask {
 }
 
 #[async_trait::async_trait]
-impl Task for DsOcrTask {
+impl Task for DsOcrJob {
     async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
         let node = ctx.node;
         let job = ctx.job;

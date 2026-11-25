@@ -44,14 +44,14 @@ pub(crate) fn messages_of(input: Vec<Content>) -> Vec<Message> {
     messages
 }
 
-pub struct LlmTask {
+pub struct LlmJob {
     adapter: Chat,
     model: Model,
     contexts: Vec<Message>,
     tools: Vec<Tools>,
     mcp_caller: Option<Arc<dyn McpCaller>>,
 }
-impl LlmTask {
+impl LlmJob {
     pub fn new(
         adapter: Chat,
         contexts: Vec<Message>,
@@ -184,7 +184,7 @@ impl LlmTask {
 }
 
 #[async_trait::async_trait]
-impl Task for LlmTask {
+impl Task for LlmJob {
     async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
         let node = ctx.node;
         let job = ctx.job;

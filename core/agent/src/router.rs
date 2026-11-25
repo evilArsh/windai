@@ -1,8 +1,8 @@
 use super::tool::{Catalog, Source, Spec, arguments_schema};
 use crate::error::{CoreError, Result};
 use crate::jobs::Task;
-use crate::jobs::dsocr::DsOcrTask;
-use crate::jobs::llm::LlmTask;
+use crate::jobs::dsocr::DsOcrJob;
+use crate::jobs::llm::LlmJob;
 use crate::jobs::mcpcall::McpCallJob;
 use crate::jobs::toolcall::ToolCallJob;
 use crate::tool::{BuiltinCaller, McpCaller, ROUTE_MCP_CALL, ROUTE_TOOL_CALL};
@@ -159,7 +159,7 @@ impl Router {
         };
 
         match adapter {
-            Adapter::Chat(chat) => Ok(Box::new(LlmTask::new(
+            Adapter::Chat(chat) => Ok(Box::new(LlmJob::new(
                 chat,
                 contexts,
                 model,
@@ -172,7 +172,7 @@ impl Router {
                     .flat_map(|message| message.content)
                     .collect();
                 // todo: 接入更多ocr
-                Ok(Box::new(DsOcrTask::new(ocr, inputs, model)))
+                Ok(Box::new(DsOcrJob::new(ocr, inputs, model)))
             }
         }
     }
