@@ -195,7 +195,7 @@ impl Agent {
     fn execute(&mut self, effect: Effect) -> Vec<Event> {
         match effect {
             Effect::Publish(event) => {
-                self.notify(event);
+                self.publish(event);
                 Vec::new()
             }
             Effect::Launch { node } => self.launch(node),
@@ -247,6 +247,21 @@ impl Agent {
         }
     }
 
+    /// 终态相位先广播 Done，携带节点归档的输出；没有订阅者时不复制
+    fn publish(&self, event: TreeEvent) {
+        if self.tree_tx.receiver_count() > 0
+            && let TreeEvent::PhaseChanged { node, to, .. } = &event
+            && to.is_terminal()
+            && let Some(content) = self.tree.node(*node).and_then(Node::output)
+        {
+            self.notify(TreeEvent::Done {
+                node: *node,
+                content: content.clone(),
+            });
+        }
+        self.notify(event);
+    }
+
     fn notify(&self, event: TreeEvent) {
         let _ = self.tree_tx.send(event);
     }
@@ -275,6 +290,41 @@ mod tests {
             Ok(TreeEvent::NodeCreated { parent: None, .. })
         ));
         assert!(events.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_terminal_phase_change_is_preceded_by_done_carrying_the_output() {
+        let (mut agent, handle) = Agent::new(AgentOptions {
+            cancel: CancellationToken::new(),
+        });
+        let mut events = handle.subscribe();
+        agent.apply(Event::Enqueue {
+            node: None,
+            input: Message::new(Role::User, vec![Content::new_text("hi")]),
+        });
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            seen.push(event);
+        }
+        // 根节点没有路由, 任务构建失败, 直接进入 Failed 并静止
+        let root = agent.tree.root().unwrap();
+        let failed = seen
+            .iter()
+            .position(|event| {
+                matches!(event, TreeEvent::PhaseChanged { node, to: Phase::Failed, .. } if *node == root)
+            })
+            .expect("receive the terminal phase change");
+        assert!(
+            matches!(&seen[failed - 1], TreeEvent::Done { node, content }
+            if *node == root && content.clone().to_text() == "internal error: no route found")
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|event| matches!(event, TreeEvent::Done { .. }))
+                .count(),
+            1
+        );
+        assert!(matches!(seen.last(), Some(TreeEvent::Sealed { .. })));
     }
 
     #[tokio::test]

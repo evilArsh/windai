@@ -187,13 +187,12 @@ impl Tree {
         final_phase: Phase,
         error: Option<String>,
     ) -> Vec<Effect> {
-        let Some(current) = self.node_mut(node) else {
-            return Vec::new();
-        };
         // 返回 toolcall 表示节点运行未结束,需要继续执行工具调用
         if final_phase.is_done() && has_tool_calls(&result) {
+            let Some(current) = self.node_mut(node) else {
+                return Vec::new();
+            };
             current.contexts.append(&mut current.task_pending);
-            current.task_pending.push(result.clone());
             current.set_job(None);
             current.set_phase(Phase::Awaiting);
             current.error = None;
@@ -206,22 +205,22 @@ impl Tree {
                 effects
                     .extend(self.dispatch_tool_call(node, call_id, call_name, arguments, router));
             }
+            if let Some(current) = self.node_mut(node) {
+                current.task_pending.push(result);
+            }
             effects.extend(self.resume(node));
             return effects;
         }
-        let done = Effect::Publish(TreeEvent::Done {
-            node,
-            content: result.clone(),
-        });
+
+        let Some(current) = self.node_mut(node) else {
+            return Vec::new();
+        };
         current.finish_job(result, final_phase, error.clone());
-        let mut effects = vec![
-            done,
-            Effect::Publish(TreeEvent::PhaseChanged {
-                node,
-                to: final_phase,
-                error,
-            }),
-        ];
+        let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
+            node,
+            to: final_phase,
+            error,
+        })];
         effects.extend(self.reenter_parent_if_ready(node));
         effects.extend(self.resume(node));
         effects
@@ -526,19 +525,12 @@ impl Tree {
             Message::new(Role::Assistant, vec![Content::new_text("aborted")])
         };
         let job = current.job;
-        let done = Effect::Publish(TreeEvent::Done {
-            node,
-            content: output.clone(),
-        });
         current.finish_job(output, Phase::Aborted, None);
-        let mut effects = vec![
-            done,
-            Effect::Publish(TreeEvent::PhaseChanged {
-                node,
-                to: Phase::Aborted,
-                error: None,
-            }),
-        ];
+        let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
+            node,
+            to: Phase::Aborted,
+            error: None,
+        })];
         if let Some(job) = job {
             effects.push(Effect::Stop { node, job });
         }
@@ -963,6 +955,12 @@ mod tests {
         let child = tree.node(root).unwrap().children[0];
         assert_eq!(tree.node(root).unwrap().phase, Phase::Running);
         let active = tree.node(root).unwrap().task_pending.clone();
+        assert!(
+            matches!(active[0].content.as_slice(), [Content::ToolCallReq { call_id, .. }] if call_id == "background")
+        );
+        assert!(
+            matches!(active[1].content.as_slice(), [Content::ToolCallRes { call_id, .. }] if call_id == "background")
+        );
         enqueue(&mut tree, Some(child), text("more"));
         finish(
             &mut tree,
@@ -1255,11 +1253,9 @@ mod tests {
         let effects = tree.abort_node(root);
 
         assert!(matches!(effects.as_slice(), [
-            Effect::Publish(TreeEvent::Done { node: done, content }),
             Effect::Publish(TreeEvent::PhaseChanged { node: changed, to: Phase::Aborted, error: None }),
             Effect::Stop { node, job: stopped },
-        ] if *node == root && *changed == root && *done == root && *stopped == job
-            && matches!(content.content.as_slice(), [Content::Text { content }] if !content.is_empty())));
+        ] if *node == root && *changed == root && *stopped == job));
         let current = tree.node(root).unwrap();
         assert_eq!(current.phase, Phase::Aborted);
         assert_eq!(current.job, None);
@@ -1304,13 +1300,10 @@ mod tests {
 
             let effects = tree.abort_node(child);
 
-            assert_eq!(effects.len(), 2);
+            assert_eq!(effects.len(), 1);
             let current = tree.node(child).unwrap();
             let result = current.result.as_ref().unwrap();
             assert_eq!(result.role, role);
-            assert!(
-                matches!(effects.first(), Some(Effect::Publish(TreeEvent::Done { node: done, .. })) if *done == child)
-            );
             assert_eq!(current.contexts.len(), 1);
             assert_eq!(
                 current.contexts[0].role,
@@ -1445,7 +1438,7 @@ mod tests {
     }
 
     #[test]
-    fn root_done_event_precedes_phase_change_and_seal() {
+    fn root_finish_publishes_phase_change_then_seal() {
         let mut tree = Tree::new();
         enqueue(&mut tree, None, text("question"));
         let root = tree.root().unwrap();
@@ -1454,16 +1447,16 @@ mod tests {
         let effects = finish(&mut tree, root, output.clone());
 
         assert!(matches!(effects.as_slice(), [
-            Effect::Publish(TreeEvent::Done { node: done, content }),
             Effect::Publish(TreeEvent::PhaseChanged { node: changed, to: Phase::Done, error: None }),
             Effect::Publish(TreeEvent::Sealed { root: sealed }),
-        ] if *done == root && *changed == root && *sealed == root && *content == output));
-        assert_eq!(tree.node(root).unwrap().contexts.last(), Some(&output));
-        assert!(tree.node(root).unwrap().result.is_none());
+        ] if *changed == root && *sealed == root));
+        let node = tree.node(root).unwrap();
+        assert_eq!(node.output(), Some(&output));
+        assert!(node.result.is_none());
     }
 
     #[test]
-    fn child_done_event_carries_output_before_tool_result_wrapping() {
+    fn child_finish_keeps_the_raw_output_before_tool_result_wrapping() {
         let mut tree = Tree::new();
         let parent = tree
             .insert_node(None, Phase::Suspended, None, None, None, false, false)
@@ -1489,16 +1482,17 @@ mod tests {
         let effects = finish(&mut tree, child, output.clone());
 
         assert!(matches!(effects.as_slice(), [
-            Effect::Publish(TreeEvent::Done { node: done, content }),
             Effect::Publish(TreeEvent::PhaseChanged { node: changed, to: Phase::Done, error: None }),
-        ] if *done == child && *changed == child && *content == output));
+        ] if *changed == child));
+        let node = tree.node(child).unwrap();
+        assert_eq!(node.output(), Some(&output));
         assert!(
-            matches!(tree.node(child).unwrap().result.as_ref().unwrap().content.as_slice(), [Content::ToolCallRes { call_id, .. }] if call_id == "call")
+            matches!(node.result.as_ref().unwrap().content.as_slice(), [Content::ToolCallRes { call_id, .. }] if call_id == "call")
         );
     }
 
     #[test]
-    fn failed_completion_publishes_done_with_error_output() {
+    fn failed_completion_keeps_the_error_output() {
         let mut tree = Tree::new();
         enqueue(&mut tree, None, text("question"));
         let root = tree.root().unwrap();
@@ -1514,11 +1508,11 @@ mod tests {
         );
 
         assert!(matches!(effects.as_slice(), [
-            Effect::Publish(TreeEvent::Done { node: done, content }),
             Effect::Publish(TreeEvent::PhaseChanged { node: changed, to: Phase::Failed, error: Some(error) }),
             Effect::Publish(TreeEvent::Sealed { root: sealed }),
-        ] if *done == root && *changed == root && *sealed == root
-            && *content == answer("boom") && error.as_str() == "boom"));
-        assert_eq!(tree.node(root).unwrap().error.as_deref(), Some("boom"));
+        ] if *changed == root && *sealed == root && error.as_str() == "boom"));
+        let node = tree.node(root).unwrap();
+        assert_eq!(node.output(), Some(&answer("boom")));
+        assert_eq!(node.error.as_deref(), Some("boom"));
     }
 }

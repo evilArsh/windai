@@ -75,6 +75,15 @@ impl Node {
         self.result = Some(output);
     }
 
+    /// 最近一次完成时归档的输出
+    pub fn output(&self) -> Option<&Message> {
+        if self.phase.is_terminal() {
+            self.contexts.last()
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn take_result(&mut self) -> Option<Message> {
         if self.delivered {
             return None;
