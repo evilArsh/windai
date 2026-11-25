@@ -189,10 +189,21 @@ impl Tree {
     ) -> Vec<Effect> {
         // 返回 toolcall 表示节点运行未结束,需要继续执行工具调用
         if final_phase.is_done() && has_tool_calls(&result) {
+            let calls: Vec<(String, String, Option<String>)> = tool_calls_of(&result)
+                .into_iter()
+                .map(|(call_id, call_name, arguments)| {
+                    (
+                        call_id.to_owned(),
+                        call_name.to_owned(),
+                        arguments.map(str::to_owned),
+                    )
+                })
+                .collect();
             let Some(current) = self.node_mut(node) else {
                 return Vec::new();
             };
             current.contexts.append(&mut current.task_pending);
+            current.task_pending.push(result);
             current.set_job(None);
             current.set_phase(Phase::Awaiting);
             current.error = None;
@@ -201,12 +212,14 @@ impl Tree {
                 to: Phase::Awaiting,
                 error: None,
             })];
-            for (call_id, call_name, arguments) in tool_calls_of(&result) {
-                effects
-                    .extend(self.dispatch_tool_call(node, call_id, call_name, arguments, router));
-            }
-            if let Some(current) = self.node_mut(node) {
-                current.task_pending.push(result);
+            for (call_id, call_name, arguments) in calls {
+                effects.extend(self.dispatch_tool_call(
+                    node,
+                    &call_id,
+                    &call_name,
+                    arguments.as_deref(),
+                    router,
+                ));
             }
             effects.extend(self.resume(node));
             return effects;
@@ -304,13 +317,10 @@ impl Tree {
             ),
         };
 
-        if mode.is_background() {
-            self.push_pending_call_res(node, call_id, running_marker(call_id));
-        }
         self.spawn(
             node,
-            Some(route),
-            Some(call_id.to_string()),
+            route,
+            call_id.to_string(),
             input,
             fork,
             mode.is_background(),
@@ -320,8 +330,8 @@ impl Tree {
     fn spawn(
         &mut self,
         parent: NodeId,
-        route: Option<String>,
-        task_id: Option<String>,
+        route: String,
+        task_id: String,
         input: Vec<Content>,
         fork: bool,
         detached: bool,
@@ -329,17 +339,20 @@ impl Tree {
         log::debug!(
             "[Tree] start a new task\nparent: {}\nroute: {:?}\ntask_id: {:?}\ninput_len: {}\nis_background: {}\nfork: {}",
             parent,
-            route.as_deref(),
+            route,
             task_id,
             input.len(),
             detached,
             fork
         );
+        if detached {
+            self.push_pending_call_res(parent, &task_id, running_marker(parent, &task_id));
+        }
         let Some(child) = self.insert_node(
             Some(parent),
             Phase::Running,
-            task_id,
-            route,
+            Some(task_id),
+            Some(route),
             Some(input),
             fork,
             detached,
@@ -568,8 +581,8 @@ fn tool_calls_of(message: &Message) -> Vec<(&str, &str, Option<&str>)> {
         .collect()
 }
 
-fn running_marker(call_id: &str) -> Value {
-    json!({ "status": format!("the task {call_id} is running in the background") })
+fn running_marker(node_id: NodeId, call_id: &str) -> Value {
+    json!({ "status": format!("the task node is running in the background. node_id: {node_id}, task_id: {call_id}") })
 }
 
 #[cfg(test)]
@@ -1393,7 +1406,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        tree.push_pending_call_res(root, "background", running_marker("background"));
+        tree.push_pending_call_res(root, "background", running_marker(root, "background"));
         tree.node_mut(root).unwrap().job = Some(1);
         tree.node_mut(background).unwrap().job = Some(2);
 

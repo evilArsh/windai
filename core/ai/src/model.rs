@@ -14,7 +14,7 @@ pub struct Model {
     pub endpoint: Option<String>,
     pub config: Option<Map<String, Value>>,
     /// 改写请求的规则集
-    /// 
+    ///
     /// 值是规则操作组成的 JSON 数组,用于改写模型请求body.
     /// 详情参考 `wind_rule::RuleSet;`
     pub rule_str: Option<String>,
