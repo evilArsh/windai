@@ -9,17 +9,18 @@ pub fn init() {
     dotenvy::dotenv().expect("仓库根目录的 .env 必须可读");
     let _ = env_logger::builder()
         .parse_env(env_logger::Env::default().default_filter_or("info"))
+        .filter_module("llm_flow", log::LevelFilter::Debug)
         .try_init();
 }
 
 pub fn ds_llm_flow_route() -> Vec<Route> {
     vec![
         Route {
-            description: "DeepSeek LLM capability".to_string(),
             mode: true,
             fork: true,
             ..Route::capability(
                 "deepseek-chat",
+                "DeepSeek LLM capability, support 1m contexts",
                 Model {
                     name: env("TEST_MODEL"),
                     adapter: adapter("TEST_ADAPTER"),
@@ -31,21 +32,19 @@ pub fn ds_llm_flow_route() -> Vec<Route> {
                 },
             )
         },
-        Route {
-            description: "DeepSeek OCR capability".to_string(),
-            ..Route::capability(
-                "deepseek-ocr",
-                Model {
-                    name: env("TEST_OCR_MODEL"),
-                    adapter: adapter("TEST_OCR_ADAPTER"),
-                    base_url: env("TEST_OCR_BASE_URL"),
-                    api_key: env("TEST_OCR_KEY"),
-                    endpoint: Some(env("TEST_OCR_ENDPOINT")),
-                    config: None,
-                    rule_str: None,
-                },
-            )
-        },
+        Route::capability(
+            "deepseek-ocr",
+            "DeepSeek OCR capability, support image, pdf, microsoft world, excel",
+            Model {
+                name: env("TEST_OCR_MODEL"),
+                adapter: adapter("TEST_OCR_ADAPTER"),
+                base_url: env("TEST_OCR_BASE_URL"),
+                api_key: env("TEST_OCR_KEY"),
+                endpoint: Some(env("TEST_OCR_ENDPOINT")),
+                config: None,
+                rule_str: None,
+            },
+        ),
     ]
 }
 

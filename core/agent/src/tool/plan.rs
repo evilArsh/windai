@@ -60,6 +60,9 @@ fn decide(
     name: &str,
     arguments: Option<&str>,
 ) -> Result<CallDecision> {
+    if call_id.trim().is_empty() {
+        return Err(CoreError::Denied("missing tool call ID".into()));
+    }
     let route = router
         .get(name)
         .filter(|route| route.visible)
@@ -145,6 +148,7 @@ mod tests {
         let mut router = Router::new("chat");
         let mut chat = Route::capability(
             "chat",
+            "chat capability",
             Model::new(
                 "chat",
                 AdapterType::OpenAICompletion,
@@ -246,12 +250,32 @@ mod tests {
                     "plain",
                     Some(r#"{"params":null,"approval":false}"#),
                 ),
+                request(
+                    "capability",
+                    "chat",
+                    Some(r#"{"params":[{"kind":"text","content":"go"}],"approval":true}"#),
+                ),
             ],
         );
         let plan = build_plan(&router(), &message);
-        assert!(
-            matches!(plan.calls.as_slice(), [CallDecision::Allow(_), CallDecision::Allow(_), CallDecision::Suspend(_), CallDecision::Allow(call), CallDecision::Allow(_)] if call.mode.is_background()),
-            "{plan:?}"
+        let [
+            CallDecision::Allow(_),
+            CallDecision::Allow(_),
+            CallDecision::Suspend(_),
+            CallDecision::Allow(background),
+            CallDecision::Allow(_),
+            CallDecision::Suspend(capability),
+        ] = plan.calls.as_slice()
+        else {
+            panic!("unexpected decisions: {plan:?}");
+        };
+        assert!(background.mode.is_background());
+        assert_eq!(capability.route, "chat");
+        assert_eq!(
+            capability.input,
+            [Content::Text {
+                content: "go".into()
+            }]
         );
     }
 
@@ -274,7 +298,6 @@ mod tests {
             ),
             ("read", Some(r#"{"params":null,"approval":null}"#)),
             ("read", Some(r#"{"params":null,"approval":"true"}"#)),
-            ("plain", Some(r#"{"params":null,"approval":true}"#)),
             ("read", Some(r#"{"params":null,"fork":false}"#)),
             ("plain", Some(r#"{"params":null,"mode":"sync"}"#)),
             ("hidden", Some(r#"{"params":null}"#)),
@@ -289,6 +312,13 @@ mod tests {
                 "{name} {arguments:?}: {plan:?}"
             );
         }
+        let message = Message::new(
+            Role::Assistant,
+            vec![request("", "read", Some(r#"{"params":null}"#))],
+        );
+        assert!(
+            matches!(build_plan(&router, &message).calls.as_slice(), [CallDecision::Deny { call_id, .. }] if call_id.is_empty())
+        );
     }
 
     #[test]

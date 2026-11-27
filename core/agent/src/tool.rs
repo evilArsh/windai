@@ -203,24 +203,14 @@ pub(crate) fn stored_request(input: &[Message]) -> Option<(&str, &str, Option<&s
     Some((call_id, call_name, call_arguments.as_deref()))
 }
 
-/// wind_agent::tool::plan::decide
-///
-/// ```text
-/// input:  Message{Assistant,[ToolCallReq,ToolCallReq]}
-/// output: [Message{User,[ToolCallReq]}, Message{User,[ToolCallReq]}]
-/// ```
-pub(crate) fn stored_call(input: &[Message]) -> Result<(String, String, Value)> {
-    let (call_id, call_name, arguments) = stored_request(input)
-        .ok_or_else(|| CoreError::Denied("expected a single stored tool request".into()))?;
-    if call_id.trim().is_empty() {
-        return Err(CoreError::Denied("missing stored tool call ID".into()));
-    }
-    check_name(call_name)?;
+pub(crate) fn stored_call(input: &[Message]) -> Result<(&str, Value)> {
+    let (_, call_name, arguments) = stored_request(input)
+        .ok_or_else(|| CoreError::Denied("missing stored tool request".into()))?;
     let arguments =
         arguments.ok_or_else(|| CoreError::Denied("missing stored tool arguments".into()))?;
     let params = serde_json::from_str(arguments)
         .map_err(|error| CoreError::Denied(format!("invalid stored tool arguments: {error}")))?;
-    Ok((call_id.to_owned(), call_name.to_owned(), params))
+    Ok((call_name, params))
 }
 
 #[cfg(test)]
@@ -244,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn stored_call_requires_one_call_with_json_and_never_unwraps_params() {
+    fn stored_call_reads_business_arguments_without_unwrapping_params() {
         let message = |params: Option<&str>| {
             Message::new(
                 Role::User,
@@ -255,44 +245,49 @@ mod tests {
                 }],
             )
         };
-        let nested = message(Some(r#"{"params":false}"#));
         assert_eq!(
-            stored_call(std::slice::from_ref(&nested)).unwrap(),
-            ("id".into(), "echo".into(), json!({"params":false}))
+            stored_call(&[message(Some(r#"{"params":false}"#))]).unwrap(),
+            ("echo", json!({"params":false}))
         );
         assert_eq!(
-            stored_call(&[message(Some("null"))]).unwrap().2,
-            Value::Null
+            stored_call(&[message(Some("null"))]).unwrap(),
+            ("echo", Value::Null)
         );
-        assert!(stored_call(&[nested.clone(), nested]).is_err());
-        assert!(stored_call(&[message(None)]).is_err());
-        assert!(stored_call(&[]).is_err());
+        for input in [
+            vec![message(None)],
+            vec![message(Some("{"))],
+            vec![message(Some("null")), message(Some("null"))],
+            vec![],
+        ] {
+            assert!(stored_call(&input).is_err(), "{input:?}");
+        }
     }
 
     #[test]
-    fn stored_call_requires_exactly_one_user_request_with_an_id_and_name() {
-        let block = |id: &str, name: &str| Content::ToolCallReq {
+    fn stored_request_accepts_only_one_user_message_holding_one_tool_call() {
+        let block = |id: &str| Content::ToolCallReq {
             call_id: id.into(),
-            call_name: name.into(),
+            call_name: "read".into(),
             call_arguments: Some("null".into()),
         };
         for input in [
-            vec![Message::new(Role::Assistant, vec![block("id", "read")])],
+            vec![Message::new(Role::Assistant, vec![block("id")])],
             vec![Message::new(
                 Role::User,
-                vec![block("id", "read"), Content::new_text("more")],
+                vec![block("id"), Content::new_text("more")],
             )],
+            vec![Message::new(Role::User, vec![block("id"), block("other")])],
             vec![
-                Message::new(Role::User, vec![block("id", "read")]),
+                Message::new(Role::User, vec![block("id")]),
                 Message::new(
                     Role::Tool,
                     vec![Content::new_tool_result("id", Value::Null)],
                 ),
             ],
-            vec![Message::new(Role::User, vec![block("", "read")])],
-            vec![Message::new(Role::User, vec![block("id", "")])],
         ] {
-            assert!(stored_call(&input).is_err(), "{input:?}");
+            assert!(stored_request(&input).is_none(), "{input:?}");
         }
+        let one = vec![Message::new(Role::User, vec![block("id")])];
+        assert_eq!(stored_request(&one), Some(("id", "read", Some("null"))));
     }
 }

@@ -11,36 +11,36 @@ pub struct Message {
     pub meta: Meta,
 }
 
-impl Message {
-    pub fn push_content(&mut self, content: Content) {
-        let mergeable = matches!(
-            content,
-            Content::Reasoning { .. }
-                | Content::Text { .. }
-                | Content::Audio { .. }
-                | Content::ToolCallReq { .. }
-        );
+// impl Message {
+//     pub fn push_content(&mut self, content: Content) {
+//         let mergeable = matches!(
+//             content,
+//             Content::Reasoning { .. }
+//                 | Content::Text { .. }
+//                 | Content::Audio { .. }
+//                 | Content::ToolCallReq { .. }
+//         );
 
-        if mergeable
-            && let Some(block) = self
-                .content
-                .iter_mut()
-                .rev()
-                .find(|block| discriminant(&block.content) == discriminant(&content))
-        {
-            block.absorb(content);
-            return;
-        }
+//         if mergeable
+//             && let Some(block) = self
+//                 .content
+//                 .iter_mut()
+//                 .rev()
+//                 .find(|block| discriminant(&block.content) == discriminant(&content))
+//         {
+//             block.absorb(content);
+//             return;
+//         }
 
-        let index = self
-            .content
-            .iter()
-            .map(|block| block.index)
-            .max()
-            .map_or(0, |index| index + 1);
-        self.content.push(Block::new(index, content));
-    }
-}
+//         let index = self
+//             .content
+//             .iter()
+//             .map(|block| block.index)
+//             .max()
+//             .map_or(0, |index| index + 1);
+//         self.content.push(Block::new(index, content));
+//     }
+// }
 
 impl From<wind_ai::Message> for Message {
     fn from(message: wind_ai::Message) -> Self {

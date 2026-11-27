@@ -268,7 +268,7 @@ mod tests {
         router
             .replace(
                 RouteSource::Host,
-                vec![Route::capability("chat", model.clone())],
+                vec![Route::capability("chat", "chat capability", model.clone())],
             )
             .unwrap();
         let job = Box::new(LlmJob::new(chat(), Vec::new(), model, Arc::new(router)));

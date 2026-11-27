@@ -95,14 +95,22 @@ impl Route {
             description,
             kind,
             visible: true,
-            mode: false,
+            mode: true,
             fork: false,
-            approval: false,
+            approval: true,
         }
     }
 
-    pub fn capability(name: impl Into<String>, model: Model) -> Self {
-        Self::new(name.into(), String::new(), RouteKind::Capability(model))
+    pub fn capability(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        model: Model,
+    ) -> Self {
+        Self::new(
+            name.into(),
+            description.into(),
+            RouteKind::Capability(model),
+        )
     }
 
     pub fn builtin(caller: Arc<dyn BuiltinCaller>) -> Self {
@@ -216,9 +224,9 @@ impl Route {
                 self.name
             )));
         }
-        if self.approval && self.is_capability() {
+        if self.is_capability() && self.description.trim().is_empty() {
             return Err(CoreError::Denied(format!(
-                "capability {} cannot offer approval",
+                "capability {} requires a description",
                 self.name
             )));
         }

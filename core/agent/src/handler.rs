@@ -250,10 +250,7 @@ impl Agent {
             cancel: self.cancel.child_token(),
         };
 
-        match self
-            .router
-            .build(node.route.as_deref(), &node.contexts, &node.task_pending)
-        {
+        match self.router.build(node) {
             Ok(task) => {
                 self.jobs.launch(ctx, task);
                 vec![]
@@ -532,6 +529,7 @@ mod tests {
     fn route(name: &str) -> Route {
         Route::capability(
             name,
+            format!("{name} capability"),
             Model::new(
                 "model",
                 AdapterType::OpenAICompletion,

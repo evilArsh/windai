@@ -56,6 +56,96 @@ async fn exchange(listener: &TcpListener, message: Value) -> Value {
 }
 
 #[tokio::test]
+async fn capability_approval_shows_its_contents_and_runs_the_child() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model = Model::new(
+        "chat",
+        AdapterType::OpenAICompletion,
+        format!("http://{}", listener.local_addr().unwrap()),
+        "test",
+    );
+    let server = tokio::spawn(async move {
+        let request = json!({
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {
+                    "name": "chat",
+                    "arguments": r#"{"params":[{"kind":"text","content":"2+2"}],"approval":true}"#
+                }
+            }]
+        });
+        let parent = exchange(&listener, request).await;
+        let child = exchange(&listener, json!({"role": "assistant", "content": "4"})).await;
+        let resumed = exchange(&listener, json!({"role": "assistant", "content": "done"})).await;
+        (parent, child, resumed)
+    });
+
+    let mut router = Router::new("chat");
+    router
+        .replace(
+            RouteSource::Host,
+            vec![Route::capability("chat", "chat capability", model)],
+        )
+        .unwrap();
+    let agent = Agent::start(AgentOptions {
+        router,
+        cancel: Default::default(),
+    });
+    let mut events = agent.subscribe();
+    agent
+        .enqueue(
+            None,
+            Message::new(Role::User, vec![Content::new_text("answer it")]),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        let mut approved = false;
+        loop {
+            match events.recv().await.unwrap() {
+                TreeEvent::ApprovalRequested {
+                    node,
+                    task_id,
+                    route,
+                    args,
+                } => {
+                    assert!(!approved);
+                    assert_eq!((task_id.as_str(), route.as_str()), ("c1", "chat"));
+                    assert_eq!(args, json!([{"kind": "text", "content": "2+2"}]));
+                    agent.approve(node, task_id.as_str()).await.unwrap();
+                    approved = true;
+                }
+                TreeEvent::Sealed { .. } => break,
+                _ => (),
+            }
+        }
+        assert!(approved);
+        let (parent, child, resumed) = server.await.unwrap();
+        assert_eq!(parent["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            child["messages"],
+            json!([{"role": "user", "content": "2+2"}])
+        );
+        assert!(
+            resumed["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| {
+                    message["role"] == "tool"
+                        && message["tool_call_id"] == "c1"
+                        && message["content"] == "\"4\""
+                })
+        );
+    })
+    .await
+    .expect("capability approval must run the child and resume the parent");
+    agent.shutdown();
+}
+
+#[tokio::test]
 async fn mod_tool_receives_the_exact_arguments_displayed_for_approval() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let model = Model::new(
@@ -73,7 +163,7 @@ async fn mod_tool_receives_the_exact_arguments_displayed_for_approval() {
 
     let (calls, mut received) = mpsc::unbounded_channel();
     let mut router = Router::new("chat");
-    let mut chat = Route::capability("chat", model);
+    let mut chat = Route::capability("chat", "chat capability", model);
     chat.visible = false;
     router.replace(RouteSource::Host, vec![chat]).unwrap();
     let mut tools = Route::discover_mcp(Arc::new(Echo(calls))).await.unwrap();

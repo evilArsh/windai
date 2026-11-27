@@ -3,18 +3,18 @@ use crate::jobs::TaskContext;
 use crate::tool::Spec;
 use crate::tool::{BuiltinCaller, McpCaller, ModRuntime};
 use crate::tree::event::Event;
+use crate::tree::{Node, Phase};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use wind_ai::{AdapterType, Content, Model, Role, Tools};
+use wind_ai::{AdapterType, Content, Message, Model, Role, Tools};
 
 fn capability(name: &str, description: &str) -> Route {
-    let mut route = Route::capability(
+    Route::capability(
         name,
+        description,
         Model::new(name, AdapterType::OpenAICompletion, "", ""),
-    );
-    route.description = description.into();
-    route
+    )
 }
 
 fn js(name: &str, module: &str, schema: Value) -> Route {
@@ -88,9 +88,9 @@ fn invalid_replacement_preserves_prior_group_and_default() {
         assert!(router.get("new").is_none());
         assert!(router.get("main").unwrap().is_capability());
     }
-    let mut approval = capability("main", "default");
-    approval.approval = true;
-    assert!(router.replace(RouteSource::Host, vec![approval]).is_err());
+    let mut blank = capability("chat", "chat");
+    blank.description = "  ".into();
+    assert!(router.replace(RouteSource::Host, vec![blank]).is_err());
     assert!(router.replace(RouteSource::Host, vec![]).is_err());
     assert!(
         router
@@ -116,6 +116,7 @@ fn sorted_declarations_enforce_local_schema_references_and_option_flags() {
     );
     echo.fork = true;
     echo.approval = true;
+    echo.mode = false;
     router
         .replace(RouteSource::Mod("mod".into()), vec![hidden, echo])
         .unwrap();
@@ -144,18 +145,11 @@ fn sorted_declarations_enforce_local_schema_references_and_option_flags() {
     assert!(route.validate_params(&json!(3)).is_ok());
     assert!(route.validate_params(&json!("text")).is_err());
     let Tools::Function(chat) = &tools[1];
+    let validator = jsonschema::validator_for(chat.parameters.as_ref().unwrap()).unwrap();
     assert!(
-        chat.parameters
-            .as_ref()
-            .unwrap()
-            .pointer("/properties/approval")
-            .is_none()
+        validator.is_valid(&json!({"params":[{"kind":"text","content":"go"}],"approval":true}))
     );
-    assert!(
-        !jsonschema::validator_for(chat.parameters.as_ref().unwrap())
-            .unwrap()
-            .is_valid(&json!({"params":[]}))
-    );
+    assert!(!validator.is_valid(&json!({"params":[]})));
 }
 
 struct Remote;
@@ -265,7 +259,7 @@ async fn builtin_and_js_execute_the_same_business_arguments_after_override() {
     );
     assert!(
         router
-            .build(Some("echo"), &[], &stored("echo", Value::Null))
+            .build(&node("echo", "id", stored("echo", Value::Null)))
             .is_err()
     );
 }
@@ -281,6 +275,25 @@ fn stored(name: &str, params: Value) -> Vec<Message> {
     )]
 }
 
+fn node(route: &str, task_id: &str, input: Vec<Message>) -> Node {
+    Node {
+        id: 1,
+        parent: None,
+        children: Vec::new(),
+        route: Some(route.into()),
+        phase: Phase::Running,
+        job: None,
+        detached: false,
+        task_id: Some(task_id.into()),
+        task_pending: input,
+        contexts: Vec::new(),
+        pending: Vec::new(),
+        result: None,
+        delivered: false,
+        error: None,
+    }
+}
+
 #[test]
 fn restored_tool_input_cannot_launch_its_replacement_capability() {
     let mut router = Arc::new(host());
@@ -288,10 +301,10 @@ fn restored_tool_input_cannot_launch_its_replacement_capability() {
     Arc::make_mut(&mut router)
         .replace(source.clone(), vec![js("view", "module", json!(true))])
         .unwrap();
-    let pending = stored("view", json!(null));
-    assert!(router.build(Some("view"), &[], &pending).is_ok());
+    let view = node("view", "id", stored("view", json!(null)));
+    assert!(router.build(&view).is_ok());
     Arc::make_mut(&mut router).replace(source, vec![]).unwrap();
-    assert!(router.build(Some("view"), &[], &pending).is_err());
+    assert!(router.build(&view).is_err());
 }
 
 #[test]
@@ -303,20 +316,21 @@ fn restored_capability_continuation_cannot_launch_its_replacement_tool() {
         Role::Tool,
         vec![Content::new_tool_result("id", json!(true))],
     ));
-    assert!(router.build(Some("view"), &[], &continuation).is_ok());
+    let view = node("view", "id", continuation);
+    assert!(router.build(&view).is_ok());
     Arc::make_mut(&mut router)
         .replace(
             RouteSource::Mod("module".into()),
             vec![js("view", "module", json!(true))],
         )
         .unwrap();
-    assert!(router.build(Some("view"), &[], &continuation).is_err());
+    assert!(router.build(&view).is_err());
 }
 
 async fn execute(router: &Arc<Router>, name: &str, params: Value) -> Event {
     let (sender, mut receiver) = mpsc::channel(1);
     let task = router
-        .build(Some(name), &[], &stored(name, params))
+        .build(&node(name, "id", stored(name, params)))
         .unwrap();
     task.run(
         TaskContext {
@@ -359,12 +373,12 @@ async fn one_mod_owns_mcp_and_js_and_uses_the_registered_remote_name() {
     );
     assert!(
         router
-            .build(Some("view"), &[], &stored("alias", Value::Null))
+            .build(&node("view", "id", stored("alias", Value::Null)))
             .is_err()
     );
     assert!(
         router
-            .build(Some("read"), &[], &stored("read", Value::Null))
+            .build(&node("read", "id", stored("read", Value::Null)))
             .is_err()
     );
     Arc::make_mut(&mut router).replace(source, vec![]).unwrap();

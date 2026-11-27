@@ -4,7 +4,7 @@ use super::{
     has_tool_calls,
 };
 use crate::tool::plan::{CallDecision, PlannedCall, ToolPlan};
-use crate::tool::stored_call;
+use crate::tool::stored_request;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use wind_ai::{Content, Message, Role};
@@ -500,17 +500,30 @@ fn plan_matches(result: &Message, plan: &ToolPlan) -> bool {
 }
 
 fn approval_request(node: &Node) -> Result<TreeEvent, String> {
-    let (call_id, route, args) =
-        stored_call(&node.task_pending).map_err(|error| error.to_string())?;
-    if node.detached
-        || node.task_id.as_ref() != Some(&call_id)
-        || node.route.as_ref() != Some(&route)
-    {
-        return Err("stored approval does not match node".into());
+    let (Some(task_id), Some(route)) = (node.task_id.clone(), node.route.clone()) else {
+        return Err("suspended node is not a tool call".into());
+    };
+    if node.detached {
+        return Err("detached node cannot await approval".into());
     }
+    let args = match stored_request(&node.task_pending) {
+        Some((_, _, Some(arguments))) => serde_json::from_str(arguments)
+            .map_err(|error| format!("invalid stored tool arguments: {error}"))?,
+        Some((_, _, None)) => return Err("missing stored tool arguments".into()),
+        None if node.task_pending.is_empty() => {
+            return Err("stored approval input is missing".into());
+        }
+        None => serde_json::to_value(
+            node.task_pending
+                .iter()
+                .flat_map(|message| &message.content)
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|error| error.to_string())?,
+    };
     Ok(TreeEvent::ApprovalRequested {
         node: node.id,
-        task_id: call_id,
+        task_id,
         route,
         args,
     })
@@ -834,6 +847,75 @@ mod tests {
                 matches!(result.content.as_slice(), [Content::ToolCallRes {call_id,content}] if call_id == id && content == &value)
             );
         }
+    }
+
+    #[test]
+    fn a_capability_child_awaits_approval_with_its_own_contents() {
+        let mut tree = Tree::new();
+        enqueue(&mut tree, None, text("work"));
+        let root = tree.root().unwrap();
+        let input = vec![Content::new_text("describe"), Content::new_image("YWJj")];
+        let effects = complete(
+            &mut tree,
+            root,
+            call("ocr"),
+            vec![CallDecision::Suspend(PlannedCall {
+                route: "deepseek-ocr".into(),
+                input: input.clone(),
+                ..planned("ocr")
+            })],
+        );
+        let child = tree.node(root).unwrap().children[0];
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Publish(TreeEvent::ApprovalRequested { node, task_id, route, args })
+                    if *node == child && task_id == "ocr" && route == "deepseek-ocr" && *args == json!(input)
+            ))
+        );
+        assert!(!tree.node(child).unwrap().is_tool_child());
+        assert_eq!(
+            tree.node(child).unwrap().task_pending,
+            vec![Message::new(Role::User, input.clone())]
+        );
+        let effects = approve(&mut tree, child, "ocr");
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Launch { node } if *node == child))
+        );
+        assert_eq!(
+            tree.node(child).unwrap().task_pending,
+            vec![Message::new(Role::User, input)]
+        );
+    }
+
+    #[test]
+    fn a_delivered_capability_child_keeps_running_on_its_own() {
+        let mut tree = Tree::new();
+        enqueue(&mut tree, None, text("question"));
+        let root = tree.root().unwrap();
+        complete(
+            &mut tree,
+            root,
+            call("ask"),
+            vec![CallDecision::Allow(PlannedCall {
+                route: "deepseek-chat".into(),
+                input: text("sub task").content,
+                ..planned("ask")
+            })],
+        );
+        let child = tree.node(root).unwrap().children[0];
+        assert!(!tree.node(child).unwrap().is_tool_child());
+        finish(&mut tree, child, answer("first"));
+        assert!(tree.node(child).unwrap().delivered);
+        assert_eq!(tree.node(root).unwrap().task_pending.len(), 2);
+        enqueue(&mut tree, Some(child), text("again"));
+        assert_eq!(tree.node(child).unwrap().phase, Phase::Running);
+        finish(&mut tree, child, answer("second"));
+        assert!(tree.node(child).unwrap().result.is_none());
+        assert_eq!(tree.node(child).unwrap().phase, Phase::Done);
+        assert_eq!(tree.node(root).unwrap().task_pending.len(), 2);
     }
 
     #[test]

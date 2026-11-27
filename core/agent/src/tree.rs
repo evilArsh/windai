@@ -37,13 +37,13 @@ pub struct Node {
 }
 impl Node {
     pub(crate) fn is_tool_child(&self) -> bool {
-        let (Some(id), Some(route)) = (&self.task_id, &self.route) else {
+        let (Some(_), Some(_)) = (&self.task_id, &self.route) else {
             return false;
         };
-        let matches_input = |input: &[Message]| matches!(stored_request(input), Some((call_id, name, _)) if call_id == id && name == route);
-        matches_input(&self.task_pending)
+        let is_request = |input: &[Message]| stored_request(input).is_some();
+        is_request(&self.task_pending)
             || (self.phase.is_terminal()
-                && matches!(self.contexts.as_slice(), [.., input, _] if matches_input(std::slice::from_ref(input))))
+                && matches!(self.contexts.as_slice(), [.., input, _] if is_request(std::slice::from_ref(input))))
     }
 
     pub(crate) fn set_phase(&mut self, phase: Phase) {

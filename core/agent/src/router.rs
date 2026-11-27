@@ -1,10 +1,11 @@
 use super::error::{CoreError, Result};
 use super::jobs::{Task, dsocr::DsOcrJob, llm::LlmJob, toolcall::ToolCallJob};
 use super::tool::{stored_call, stored_request};
+use crate::tree::Node;
 pub use entry::{Route, RouteKind, RouteSource};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use wind_ai::{Adapter, Message, Tools, adapter_of};
+use wind_ai::{Adapter, Tools, adapter_of};
 
 mod entry;
 #[cfg(test)]
@@ -87,21 +88,16 @@ impl Router {
             .collect()
     }
 
-    pub(crate) fn build(
-        self: &Arc<Self>,
-        name: Option<&str>,
-        history: &[Message],
-        input: &[Message],
-    ) -> Result<Box<dyn Task>> {
-        if input.is_empty() {
+    pub(crate) fn build(self: &Arc<Self>, node: &Node) -> Result<Box<dyn Task>> {
+        if node.task_pending.is_empty() {
             return Err(CoreError::Denied("input content is empty".into()));
         }
-        let name = name.unwrap_or(&self.default);
+        let name = node.route.as_deref().unwrap_or(self.default.as_str());
         let route = self
             .resolve(name)
             .ok_or_else(|| CoreError::Denied(format!("unknown route: {name}")))?;
         if let RouteKind::Capability(model) = &route.kind {
-            if stored_request(input).is_some() {
+            if stored_request(&node.task_pending).is_some() {
                 return Err(CoreError::Denied(format!(
                     "stored tool request cannot launch capability {name}"
                 )));
@@ -109,13 +105,17 @@ impl Router {
             return match adapter_of(model.adapter) {
                 Adapter::Chat(chat) => Ok(Box::new(LlmJob::new(
                     chat,
-                    history.iter().chain(input).cloned().collect(),
+                    node.contexts
+                        .iter()
+                        .chain(&node.task_pending)
+                        .cloned()
+                        .collect(),
                     model.clone(),
                     Arc::clone(self),
                 ))),
                 Adapter::Ocr(ocr) => Ok(Box::new(DsOcrJob::new(
                     ocr,
-                    input
+                    node.task_pending
                         .iter()
                         .flat_map(|message| &message.content)
                         .cloned()
@@ -124,13 +124,21 @@ impl Router {
                 ))),
             };
         }
-        let (id, call_name, params) = stored_call(input)?;
+        let task_id = node
+            .task_id
+            .as_deref()
+            .ok_or_else(|| CoreError::Denied(format!("missing tool call ID for {name}")))?;
+        let (call_name, params) = stored_call(&node.task_pending)?;
         if call_name != name {
             return Err(CoreError::Denied(format!(
                 "stored tool {call_name} does not match route {name}"
             )));
         }
         route.validate_params(&params)?;
-        Ok(Box::new(ToolCallJob::new(id, Arc::clone(route), params)))
+        Ok(Box::new(ToolCallJob::new(
+            task_id.to_owned(),
+            Arc::clone(route),
+            params,
+        )))
     }
 }

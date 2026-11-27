@@ -149,7 +149,7 @@ flowchart TD
 | ----------- | ------------------------------------- | ----------------------------------------------- |
 | `Running`   | 当前 job 已启动，或恢复后等待重启     | `task_pending` 保留输入，实际启动后 `job` 有值  |
 | `Awaiting`  | 当前 LLM job 已返回工具请求，等待响应 | `task_pending` 保存请求及已有响应，`job = None` |
-| `Suspended` | 工具等待人工审批                      | `task_pending` 保存已校验参数，尚未分配 job     |
+| `Suspended` | 调用等待人工审批                      | `task_pending` 保存待执行输入，尚未分配 job     |
 | `Done`      | 当前任务正常结束                      | 输入已归档，可能存在待交付结果                  |
 | `Failed`    | 当前任务失败                          | 输入与失败输出已归档，可能存在待交付失败结果    |
 | `Aborted`   | 当前任务被取消                        | 当前输入与取消输出已归档，后续 `pending` 保留   |
@@ -191,7 +191,7 @@ stateDiagram-v2
 所有路由使用相同的组装入口：
 
 ```text
-Router.build(route, &contexts, &task_pending)
+Router.build(&node)
 ```
 
 | 执行类型           | Router 实际使用的数据                                     |
@@ -204,7 +204,7 @@ Router.build(route, &contexts, &task_pending)
 
 `Router` 是一个 Agent 及其整棵 Tree 共享的按名称注册表。默认能力由宿主配置；可见入口以统一的参数信封向模型声明。Host 提供模型能力和内建工具，Mod 按模块提供 MCP 工具与 JS 函数，External 提供外部配置的模型能力。MCP 工具来自 Mod 的 stdio、SSE 或本地实现，传输方式不影响 Tree；声明在注册前发现，不在模型 job 中发现。多个来源同名时按 Host < Mod < External 选择，同级以后注册者为准。
 
-`ToolPlan` 是模型最终消息中各次调用的决定列表。只有 `build_plan` 解开模型信封，检查可见性、业务参数和调度选项。Tree 先核对决定与调用 ID，再分派、拒绝或挂起。`Route.approval` 开启时，模型可以根据上下文传入 `approval = true` 请求本次调用的人工审批；传入 `false` 或省略时直接通过其他校验并执行。未开启的路由拒绝请求审批，`false` 与省略均不请求审批。工具子节点保存实际参数，审批通知与调用方读取同一份值。例如模型传入 `{"params":{"params":"a.txt"},"approval":true}`，审批通知和工具都收到 `{"params":"a.txt"}`。
+`ToolPlan` 是模型最终消息中各次调用的决定列表。只有 `build_plan` 解开模型信封，检查可见性、业务参数和调度选项。Tree 先核对决定与调用 ID，再分派、拒绝或挂起。`Route.approval` 开启时，模型可以根据上下文传入 `approval = true` 请求本次调用的人工审批；传入 `false` 或省略时直接通过其他校验并执行。未开启的路由拒绝请求审批，`false` 与省略均不请求审批。工具子节点保存实际参数，审批通知与调用方读取同一份值。例如模型传入 `{"params":{"params":"a.txt"},"approval":true}`，审批通知和工具都收到 `{"params":"a.txt"}`。能力子节点保存展开后的内容，审批通知展示同一组内容。
 
 ### 普通任务执行
 
@@ -402,7 +402,7 @@ sequenceDiagram
 | `Awaiting`                       | 领取已有子结果并等待剩余响应，不重复创建工具子节点   |
 | 终态且结果待领取                 | 尝试通知父节点领取；领取前自身后续任务保持排队       |
 | 终态且无待交付结果               | 根据已有输入继续正常调度                             |
-| `Suspended`                      | 使用保存的业务参数重发审批通知，不执行工具           |
+| `Suspended`                      | 使用保存的输入重发审批通知，不启动调用               |
 
 缺失执行输入失败后，失败结果和后续输入仍遵守正常交付规则。根节点没有交付阻塞，因此可能在记录失败后启动下一批 `pending`；这不是重放原任务。
 
@@ -467,7 +467,7 @@ sequenceDiagram
 
 ### 工具审批
 
-`Suspended` 仅用于待审批工具节点。宿主订阅 `ApprovalRequested` 查看节点 ID、调用 ID 和实际参数，回复时回传同一节点 ID 与调用 ID。`approve(node, task_id)` 使用原输入启动一次，`deny(node, task_id, reason)` 不启动 job，直接向父节点交付工具错误。节点处于 `Suspended` 且 `task_id` 与保存的调用 ID 一致时才接受回复；已处理节点因相位不再是 `Suspended` 而忽略重复回复，调用 ID 不一致的回复同样被忽略。审批身份只由节点 ID 与调用 ID 决定，恢复前后相同的一对标识按同一待审批调用处理。取消待审批节点不产生 `Stop`。两种审批方法的成功返回表示事件已入队，后续状态通过订阅通知观察。
+`Suspended` 仅用于待审批的工具节点与能力子节点。宿主订阅 `ApprovalRequested` 查看节点 ID、调用 ID 与待执行的参数或内容，回复时回传同一节点 ID 与调用 ID。`approve(node, task_id)` 使用原输入启动一次，`deny(node, task_id, reason)` 不启动 job，直接向父节点交付错误结果。节点处于 `Suspended` 且 `task_id` 与保存的调用 ID 一致时才接受回复；已处理节点因相位不再是 `Suspended` 而忽略重复回复，调用 ID 不一致的回复同样被忽略。审批身份只由节点 ID 与调用 ID 决定，恢复前后相同的一对标识按同一待审批调用处理。取消待审批节点不产生 `Stop`。两种审批方法的成功返回表示事件已入队，后续状态通过订阅通知观察。
 
 ### 取消时序
 
