@@ -1,7 +1,6 @@
 pub mod event;
 pub mod phase;
 pub mod reduce;
-use crate::tool::stored_request;
 pub use phase::Phase;
 use std::collections::BTreeMap;
 use std::mem;
@@ -36,16 +35,6 @@ pub struct Node {
     pub error: Option<String>,
 }
 impl Node {
-    pub(crate) fn is_tool_child(&self) -> bool {
-        let (Some(_), Some(_)) = (&self.task_id, &self.route) else {
-            return false;
-        };
-        let is_request = |input: &[Message]| stored_request(input).is_some();
-        is_request(&self.task_pending)
-            || (self.phase.is_terminal()
-                && matches!(self.contexts.as_slice(), [.., input, _] if is_request(std::slice::from_ref(input))))
-    }
-
     pub(crate) fn set_phase(&mut self, phase: Phase) {
         self.phase = phase;
     }
@@ -169,14 +158,8 @@ impl Tree {
         self.nodes.keys().copied().collect()
     }
 
-    /// 树安静
     pub fn is_quiescent(&self) -> bool {
-        self.nodes().all(|node| {
-            node.phase.is_terminal()
-                && node.pending.is_empty()
-                && node.task_pending.is_empty()
-                && node.result.is_none()
-        })
+        self.nodes().all(|node| node.phase.is_terminal())
     }
 
     /// 后台节点以外的全部同步子节点
@@ -294,9 +277,6 @@ impl Tree {
             self.node_seq = self.node_seq.max(id);
             self.job_seq = self.job_seq.max(node.job.unwrap_or_default());
             node.job = None;
-            if node.phase.is_suspended() || node.is_tool_child() {
-                node.pending.clear();
-            }
             self.nodes.insert(id, node);
             if parent.is_none() && self.root.is_none() {
                 self.root = Some(id);

@@ -231,19 +231,6 @@ impl Agent {
                 error: format!("Launch failed, job_id of {node_id} not found"),
             }];
         };
-        if node
-            .route
-            .as_deref()
-            .and_then(|name| self.router.get(name))
-            .is_some_and(|route| !route.is_capability())
-            && !node.is_tool_child()
-        {
-            return vec![Event::Failed {
-                node: node_id,
-                job: Some(job_id),
-                error: "stored tool input does not match node".into(),
-            }];
-        }
         let ctx = TaskContext {
             node: node_id,
             job: job_id,

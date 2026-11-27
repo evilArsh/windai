@@ -54,9 +54,6 @@ impl Tree {
                     log::warn!("[tree] enqueue for unknown node ignored: {node}");
                     return effects;
                 };
-                if current.phase.is_suspended() || current.is_tool_child() {
-                    return effects;
-                }
                 current.push_pending(input);
                 if !current.phase.is_terminal() {
                     return effects;
@@ -374,10 +371,7 @@ impl Tree {
         let Some(current) = self.node_mut(node) else {
             return Vec::new();
         };
-        if current.result.is_some()
-            || current.job.is_some()
-            || (current.phase.is_terminal() && current.is_tool_child())
-        {
+        if current.result.is_some() || current.job.is_some() {
             return Vec::new();
         }
         if current.task_pending.is_empty() {
@@ -431,7 +425,7 @@ impl Tree {
         let Some(current) = self.node_mut(node) else {
             return Vec::new();
         };
-        let tool_task = current.is_tool_child();
+        let tool_task = stored_request(&current.task_pending).is_some();
         if !tool_task {
             let call_ids: Vec<String> = current
                 .task_pending
@@ -631,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_cannot_replace_or_append_to_held_input() {
+    fn enqueue_on_held_input_keeps_the_approval_input_and_queues() {
         let (mut tree, _, held) = held_tree();
         enqueue(&mut tree, Some(held), call("injected"));
         enqueue(&mut tree, Some(held), text("injected"));
@@ -640,7 +634,7 @@ mod tests {
             held.task_pending,
             vec![Message::new(Role::User, planned("held").input)]
         );
-        assert!(held.pending.is_empty());
+        assert_eq!(held.pending, vec![text("injected")]);
         assert!(held.job.is_none());
     }
 
@@ -685,7 +679,6 @@ mod tests {
     #[test]
     fn recovered_approval_republishes_stored_args_and_launches_exactly_once() {
         let (mut tree, root, child) = held_tree();
-        tree.node_mut(child).unwrap().pending.push(call("stale"));
         let mut restored = Tree::new();
         restored.restore(tree.nodes.into_values().collect());
         assert!(restored.reduce(Event::Recovered { node: root }).is_empty());
@@ -702,6 +695,7 @@ mod tests {
             restored.node(child).unwrap().task_pending,
             vec![Message::new(Role::User, planned("held").input)]
         );
+        assert_eq!(restored.node(child).unwrap().pending, vec![text("inject")]);
         assert!(approve(&mut restored, child, "held").is_empty());
         assert!(deny(&mut restored, child, "held", "stale").is_empty());
         finish(
@@ -712,9 +706,10 @@ mod tests {
                 vec![Content::new_tool_result("held", json!(42))],
             ),
         );
-        enqueue(&mut restored, Some(child), text("again"));
-        assert!(restored.node(child).unwrap().job.is_none());
-        assert!(restored.node(child).unwrap().pending.is_empty());
+        let child = restored.node(child).unwrap();
+        assert_eq!(child.phase, Phase::Running);
+        assert_eq!(child.task_pending, vec![text("inject")]);
+        assert!(child.pending.is_empty());
         assert!(restored.node(root).unwrap().phase.is_running());
     }
 
@@ -867,7 +862,6 @@ mod tests {
                     if *node == child && task_id == "ocr" && route == "deepseek-ocr" && *args == json!(input)
             ))
         );
-        assert!(!tree.node(child).unwrap().is_tool_child());
         assert_eq!(
             tree.node(child).unwrap().task_pending,
             vec![Message::new(Role::User, input.clone())]
@@ -900,7 +894,6 @@ mod tests {
             })],
         );
         let child = tree.node(root).unwrap().children[0];
-        assert!(!tree.node(child).unwrap().is_tool_child());
         finish(&mut tree, child, answer("first"));
         assert!(tree.node(child).unwrap().delivered);
         assert_eq!(tree.node(root).unwrap().task_pending.len(), 2);
@@ -1162,8 +1155,9 @@ mod tests {
             [Content::Text { .. }]
         ));
         assert!(tree.node(child).unwrap().delivered);
+        assert_eq!(tree.node(child).unwrap().phase, Phase::Running);
+        assert_eq!(tree.node(child).unwrap().task_pending, vec![text("more")]);
         assert!(tree.node(child).unwrap().pending.is_empty());
-        assert!(tree.node(child).unwrap().job.is_none());
         assert_eq!(tree.node(root).unwrap().pending.len(), 1);
     }
 
@@ -1219,7 +1213,6 @@ mod tests {
             )
             .unwrap();
         tree.start_round(child);
-        enqueue(&mut tree, Some(child), text("later"));
         let original = tree.node(child).unwrap().task_pending.clone();
         let mut restored = Tree::new();
         restored.restore(tree.nodes.into_values().collect());
@@ -1629,6 +1622,22 @@ mod tests {
         let node = tree.node(root).unwrap();
         assert_eq!(node.output(), Some(&output));
         assert!(node.result.is_none());
+    }
+
+    #[test]
+    fn queued_input_does_not_keep_a_terminal_tree_awake() {
+        let mut tree = Tree::new();
+        enqueue(&mut tree, None, text("first"));
+        let root = tree.root().unwrap();
+        enqueue(&mut tree, Some(root), text("queued"));
+
+        let effects = tree.reduce(Event::Abort { node: root });
+
+        assert!(
+            matches!(effects.last(), Some(Effect::Publish(TreeEvent::Sealed { root: sealed })) if *sealed == root)
+        );
+        assert_eq!(tree.node(root).unwrap().pending, vec![text("queued")]);
+        assert!(tree.is_quiescent());
     }
 
     #[test]
