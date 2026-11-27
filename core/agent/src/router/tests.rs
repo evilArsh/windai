@@ -355,7 +355,7 @@ async fn one_mod_owns_mcp_and_js_and_uses_the_registered_remote_name() {
         matches!(execute(&router, "alias", nested.clone()).await, Event::Completed { node:3, job:7, result, plan } if plan.calls.is_empty() && result == Message::new(Role::Tool, vec![Content::new_tool_result("id", json!(["read", nested]))]))
     );
     assert!(
-        matches!(execute(&router, "view", Value::Null).await, Event::Failed { node:3, job:Some(7), error } if error.contains("JS runtime"))
+        matches!(execute(&router, "view", Value::Null).await, Event::Failed { node:3, job:Some(7), error } if error.contains("Mod runtime"))
     );
     assert!(
         router

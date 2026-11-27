@@ -106,7 +106,7 @@ impl Node {
     pub(crate) fn finish_job(&mut self, output: Message, phase: Phase, error: Option<String>) {
         self.contexts.append(&mut self.task_pending);
         self.push_context(output.clone());
-        
+
         if !self.delivered && self.parent.is_some() {
             self.set_result(if is_tool_result(&output) {
                 output

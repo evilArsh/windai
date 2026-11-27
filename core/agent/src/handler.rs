@@ -159,7 +159,7 @@ impl Agent {
                 biased;
                 () = self.cancel.cancelled() => break,
                 Some((command, reply)) = self.command_rx.recv() => {
-                    let result = self.handle_command(command).await;
+                    let result = self.handle_command(command);
                     let _ = reply.send(result);
                 }
                 event = self.event_rx.recv() => match event {
@@ -173,7 +173,7 @@ impl Agent {
         self.jobs.shutdown();
     }
 
-    async fn handle_command(&mut self, command: Command) -> Result<()> {
+    fn handle_command(&mut self, command: Command) -> Result<()> {
         if !self.tree.is_quiescent() {
             return Err(CoreError::Denied("tree is not quiescent".to_string()));
         }
@@ -300,8 +300,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn invalid_replacement_keeps_the_configured_default() {
+    #[test]
+    fn invalid_replacement_keeps_the_configured_default() {
         let mut router = Router::new("chat");
         router
             .replace(RouteSource::Host, vec![route("chat")])
@@ -316,15 +316,14 @@ mod tests {
                     RouteSource::Host,
                     vec![route("other")]
                 ))
-                .await
                 .is_err()
         );
         assert!(agent.router.get("chat").is_some());
         assert!(agent.router.get("other").is_none());
     }
 
-    #[tokio::test]
-    async fn a_subscriber_receives_the_published_events() {
+    #[test]
+    fn a_subscriber_receives_the_published_events() {
         let (mut agent, handle) = Agent::new(options());
         let mut events = handle.subscribe();
         agent.apply(Event::Enqueue {
@@ -338,8 +337,8 @@ mod tests {
         assert!(events.try_recv().is_ok());
     }
 
-    #[tokio::test]
-    async fn a_terminal_phase_change_is_preceded_by_done_carrying_the_output() {
+    #[test]
+    fn a_terminal_phase_change_is_preceded_by_done_carrying_the_output() {
         let (mut agent, handle) = Agent::new(options());
         let mut events = handle.subscribe();
         agent.apply(Event::Enqueue {
@@ -371,8 +370,8 @@ mod tests {
         assert!(matches!(seen.last(), Some(TreeEvent::Sealed { .. })));
     }
 
-    #[tokio::test]
-    async fn launch_preserves_active_input_until_completion_even_when_build_fails() {
+    #[test]
+    fn launch_preserves_active_input_until_completion_even_when_build_fails() {
         let (mut agent, _) = Agent::new(options());
         let input = Message::new(Role::User, vec![Content::new_file_source("input.pdf")]);
         agent.tree.reduce(Event::Enqueue {
@@ -395,8 +394,8 @@ mod tests {
         assert_eq!(node.contexts.len(), 2);
     }
 
-    #[tokio::test]
-    async fn restore_replaces_every_node_and_replays_recovery() {
+    #[test]
+    fn restore_replaces_every_node_and_replays_recovery() {
         let (mut agent, _) = Agent::new(options());
         agent.apply(Event::Enqueue {
             node: None,
@@ -409,7 +408,6 @@ mod tests {
         running.task_pending = vec![Message::new(Role::User, vec![Content::new_text("work")])];
         agent
             .handle_command(Command::Restore(vec![node(3, Phase::Done), running]))
-            .await
             .expect("restore the nodes");
 
         assert!(agent.tree.node(created).is_none());
@@ -422,66 +420,58 @@ mod tests {
         assert_eq!(recovered.contexts.len(), 2);
     }
 
-    #[tokio::test]
-    async fn restore_and_register_routes_are_denied_until_the_tree_settles() {
+    #[test]
+    fn restore_and_register_routes_are_denied_until_the_tree_settles() {
         let (mut agent, _) = Agent::new(options());
         agent
             .handle_command(Command::Restore(approval_nodes()))
-            .await
             .expect("restore an idle tree");
         assert!(matches!(
-            agent.handle_command(Command::Restore(Vec::new())).await,
+            agent.handle_command(Command::Restore(Vec::new())),
             Err(CoreError::Denied(_))
         ));
         assert!(matches!(
-            agent
-                .handle_command(Command::RegisterRoutes(
-                    RouteSource::Host,
-                    vec![route("late")]
-                ))
-                .await,
+            agent.handle_command(Command::RegisterRoutes(
+                RouteSource::Host,
+                vec![route("late")]
+            )),
             Err(CoreError::Denied(_))
         ));
         assert!(agent.tree.node(1).is_some());
         assert!(agent.router.get("late").is_none());
     }
 
-    #[tokio::test]
-    async fn register_routes_replaces_every_route() {
+    #[test]
+    fn register_routes_replaces_every_route() {
         let (mut agent, _) = Agent::new(options());
         agent
             .handle_command(Command::RegisterRoutes(
                 RouteSource::Host,
                 vec![route("chat"), route("second")],
             ))
-            .await
             .expect("register the routes");
         agent
             .handle_command(Command::RegisterRoutes(
                 RouteSource::Host,
                 vec![route("chat"), route("third")],
             ))
-            .await
             .expect("replace the routes");
         assert!(agent.router.get("chat").is_some());
         assert!(agent.router.get("second").is_none());
         assert!(agent.router.get("third").is_some());
     }
 
-    #[tokio::test]
-    async fn unloading_a_mod_requires_a_quiescent_tree() {
+    #[test]
+    fn unloading_a_mod_requires_a_quiescent_tree() {
         let (mut agent, _) = Agent::new(options());
         agent
             .handle_command(Command::Restore(approval_nodes()))
-            .await
             .expect("restore an idle tree");
         assert!(matches!(
-            agent
-                .handle_command(Command::RegisterRoutes(
-                    RouteSource::Mod("demo".into()),
-                    vec![]
-                ))
-                .await,
+            agent.handle_command(Command::RegisterRoutes(
+                RouteSource::Mod("demo".into()),
+                vec![]
+            )),
             Err(CoreError::Denied(_))
         ));
     }
@@ -513,7 +503,7 @@ mod tests {
         let mut events = handle.subscribe();
         let mut nodes = approval_nodes();
         nodes[1].phase = Phase::Running;
-        agent.handle_command(Command::Restore(nodes)).await.unwrap();
+        agent.handle_command(Command::Restore(nodes)).unwrap();
         let child = agent.tree.node(2).unwrap();
         assert_eq!(child.phase, Phase::Running);
         assert!(child.job.is_some());

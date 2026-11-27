@@ -203,11 +203,10 @@ pub(crate) fn stored_request(input: &[Message]) -> Option<(&str, &str, Option<&s
     Some((call_id, call_name, call_arguments.as_deref()))
 }
 
-
-/// wind_agent::tool::plan::decide 
-/// 
+/// wind_agent::tool::plan::decide
+///
 /// ```text
-/// input:  Message{Assistant,[ToolCallReq,ToolCallReq]} 
+/// input:  Message{Assistant,[ToolCallReq,ToolCallReq]}
 /// output: [Message{User,[ToolCallReq]}, Message{User,[ToolCallReq]}]
 /// ```
 pub(crate) fn stored_call(input: &[Message]) -> Result<(String, String, Value)> {
