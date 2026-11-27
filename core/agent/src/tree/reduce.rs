@@ -239,19 +239,16 @@ impl Tree {
 
     fn spawn(&mut self, parent: NodeId, call: PlannedCall, suspended: bool) -> Vec<Effect> {
         let detached = call.mode.is_background();
-        if suspended && detached {
-            self.push_pending_call_res(
-                parent,
-                &call.call_id,
-                json!("background calls cannot await approval"),
-            );
-            return Vec::new();
-        }
         if detached {
+            let status = if suspended {
+                "awaits approval"
+            } else {
+                "is running"
+            };
             self.push_pending_call_res(
                 parent,
                 &call.call_id,
-                running_marker(parent, &call.call_id),
+                background_marker(parent, &call.call_id, status),
             );
         }
         let Some(child) = self.insert_node(
@@ -503,9 +500,6 @@ fn approval_request(node: &Node) -> Result<TreeEvent, String> {
     let (Some(task_id), Some(route)) = (node.task_id.clone(), node.route.clone()) else {
         return Err("suspended node is not a tool call".into());
     };
-    if node.detached {
-        return Err("detached node cannot await approval".into());
-    }
     let args = match stored_request(&node.task_pending) {
         Some((_, _, Some(arguments))) => serde_json::from_str(arguments)
             .map_err(|error| format!("invalid stored tool arguments: {error}"))?,
@@ -529,8 +523,8 @@ fn approval_request(node: &Node) -> Result<TreeEvent, String> {
     })
 }
 
-fn running_marker(node_id: NodeId, call_id: &str) -> Value {
-    json!({ "status": format!("the task node is running in the background. node_id: {node_id}, task_id: {call_id}") })
+fn background_marker(node_id: NodeId, call_id: &str, status: &str) -> Value {
+    json!({ "status": format!("the task node {status} in the background. node_id: {node_id}, task_id: {call_id}") })
 }
 
 #[cfg(test)]
@@ -916,6 +910,64 @@ mod tests {
         assert!(tree.node(child).unwrap().result.is_none());
         assert_eq!(tree.node(child).unwrap().phase, Phase::Done);
         assert_eq!(tree.node(root).unwrap().task_pending.len(), 2);
+    }
+
+    #[test]
+    fn a_background_child_awaits_approval_and_delivers_its_result_later() {
+        for approved in [true, false] {
+            let mut tree = Tree::new();
+            enqueue(&mut tree, None, text("question"));
+            let root = tree.root().unwrap();
+            let effects = complete(
+                &mut tree,
+                root,
+                call("bg"),
+                vec![CallDecision::Suspend(PlannedCall {
+                    route: "deepseek-chat".into(),
+                    input: text("sub task").content,
+                    mode: Mode::Background,
+                    ..planned("bg")
+                })],
+            );
+            let child = tree.node(root).unwrap().children[0];
+            assert!(tree.node(child).unwrap().detached);
+            assert_eq!(tree.node(child).unwrap().phase, Phase::Suspended);
+            assert!(effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Publish(TreeEvent::ApprovalRequested { node, .. }) if *node == child
+            )));
+            assert!(
+                matches!(tree.node(root).unwrap().task_pending[1].content.as_slice(), [Content::ToolCallRes { call_id, .. }] if call_id == "bg")
+            );
+            assert!(
+                effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Launch { node } if *node == root))
+            );
+
+            if approved {
+                let effects = approve(&mut tree, child, "bg");
+                assert!(
+                    effects
+                        .iter()
+                        .any(|effect| matches!(effect, Effect::Launch { node } if *node == child))
+                );
+                assert_eq!(tree.node(child).unwrap().phase, Phase::Running);
+                assert!(tree.node(root).unwrap().pending.is_empty());
+            } else {
+                deny(&mut tree, child, "bg", "not allowed");
+                assert!(tree.node(child).unwrap().delivered);
+                let pending = tree.node(root).unwrap().pending.clone();
+                let [denial] = pending.as_slice() else {
+                    panic!("expected one denial message: {pending:?}");
+                };
+                assert_eq!(denial.role, Role::User);
+                assert!(
+                    matches!(denial.content.as_slice(), [Content::Text { content }] if content.contains("not allowed"))
+                );
+                assert_eq!(tree.node(root).unwrap().task_pending.len(), 2);
+            }
+        }
     }
 
     #[test]
@@ -1513,7 +1565,11 @@ mod tests {
                 true,
             )
             .unwrap();
-        tree.push_pending_call_res(root, "background", running_marker(root, "background"));
+        tree.push_pending_call_res(
+            root,
+            "background",
+            background_marker(root, "background", "is running"),
+        );
         tree.node_mut(root).unwrap().job = Some(1);
         tree.node_mut(background).unwrap().job = Some(2);
 

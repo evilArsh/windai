@@ -353,7 +353,7 @@ sequenceDiagram
 
 后台调用的协议响应与实际完成结果用途不同：
 
-- 分派时生成的运行标记是当前工具请求的 `ToolCallRes`，写入父节点 `task_pending`。
+- 分派时生成的后台标记是当前工具请求的 `ToolCallRes`，写入父节点 `task_pending`。
 - 实际完成后的首次结果由父节点领取，经 `to_text_content(Role::User)` 转为普通消息，写入父节点 `pending`。
 
 两者不能作为同一个 `call_id` 的两条 Tool 响应同时写入父节点历史。
@@ -365,10 +365,10 @@ sequenceDiagram
     participant Child as 后台子节点
     participant LLM as 父 LLM job
     Tree->>Parent: task_pending 保存 ToolCallReq
-    Tree->>Parent: task_pending 追加运行标记响应
+    Tree->>Parent: task_pending 追加后台标记响应
     Tree->>Child: spawn detached 子节点
     Note over Parent,Child: 父节点不等待后台任务完成
-    Tree->>LLM: 消费请求与运行标记
+    Tree->>LLM: 消费请求与后台标记
     Child-->>Tree: 首次任务完成
     Tree->>Child: 保存首次 result
     Tree->>Child: 领取 result，delivered = true
@@ -382,7 +382,7 @@ sequenceDiagram
     end
 ```
 
-模型选择 `approval = true` 的调用不支持后台执行。此类请求产生与调用 ID 对应的错误响应，不创建后台节点。路由开启 `approval` 且本次调用省略该参数或传入 `false` 时，仍可按运行模式配置执行后台任务。
+模型选择 `approval = true` 的后台调用先创建待审批节点，并向父节点写入后台标记；审批通过后转入后台执行，父节点不等待。被拒绝时，错误结果按后台结果规则转为父节点 `pending`，作为下一次运行的输入。路由开启 `approval` 且本次调用省略该参数或传入 `false` 时，仍可后台执行。
 
 ## 恢复与持久化边界
 

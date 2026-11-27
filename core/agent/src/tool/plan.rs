@@ -81,11 +81,6 @@ fn decide(
         )));
     }
     let mode = args.mode.unwrap_or_default();
-    if approval && mode.is_background() {
-        return Err(CoreError::Denied(format!(
-            "{name} cannot request approval in the background"
-        )));
-    }
     let input = if route.is_capability() {
         capability_input(args.params)?
     } else {
@@ -280,6 +275,23 @@ mod tests {
     }
 
     #[test]
+    fn a_background_call_can_await_approval() {
+        let message = Message::new(
+            Role::Assistant,
+            vec![request(
+                "background",
+                "read",
+                Some(r#"{"params":null,"mode":"background","approval":true}"#),
+            )],
+        );
+        let plan = build_plan(&router(), &message);
+        assert!(
+            matches!(plan.calls.as_slice(), [CallDecision::Suspend(call)] if call.mode.is_background()),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
     fn invalid_calls_are_denied_without_losing_their_ids() {
         let router = router();
         for (name, arguments) in [
@@ -292,10 +304,6 @@ mod tests {
             ("read", Some(r#"{"params":null,"extra":1}"#)),
             ("read", Some(r#"{"params":null,"mode":null}"#)),
             ("read", Some(r#"{"params":null,"mode":"later"}"#)),
-            (
-                "read",
-                Some(r#"{"params":null,"mode":"background","approval":true}"#),
-            ),
             ("read", Some(r#"{"params":null,"approval":null}"#)),
             ("read", Some(r#"{"params":null,"approval":"true"}"#)),
             ("read", Some(r#"{"params":null,"fork":false}"#)),
