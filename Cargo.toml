@@ -39,7 +39,7 @@ process-wrap = { version = "10.0", features = ["tokio1"] }
 url = "2"
 chrono = "0.4"
 utoipa = { version = "5" }
-rmcp = { version = "3.1", features = [
+rmcp = { version = "3.12", features = [
     "client",
     "transport-io",
     "transport-async-rw",
