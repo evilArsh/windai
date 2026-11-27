@@ -1,7 +1,6 @@
 use crate::error::{CoreError, Result};
 use crate::jobs::{Jobs, TaskContext};
-use crate::router::{Route, Router};
-use crate::tool::McpCaller;
+use crate::router::{Route, RouteSource, Router};
 use crate::tree::event::{Effect, Event, TreeEvent};
 use crate::tree::{Node, NodeId, Tree};
 use std::sync::Arc;
@@ -24,10 +23,7 @@ type Ack = oneshot::Sender<Result<()>>;
 enum Command {
     /// 覆盖全部节点
     Restore(Vec<Node>),
-    /// 覆盖全部路由
-    RegisterRoutes(Vec<Route>),
-    /// 替换 MCP 调用方
-    RegisterMcp(Arc<dyn McpCaller>),
+    RegisterRoutes(RouteSource, Vec<Route>),
 }
 
 #[derive(Clone)]
@@ -63,14 +59,35 @@ impl AgentHandle {
         self.send_command(Command::Restore(nodes)).await
     }
 
-    /// 仅当树静止时覆盖全部路由
-    pub async fn register_routes(&self, routes: Vec<Route>) -> Result<()> {
-        self.send_command(Command::RegisterRoutes(routes)).await
+    pub async fn register_routes(&self, source: RouteSource, routes: Vec<Route>) -> Result<()> {
+        self.send_command(Command::RegisterRoutes(source, routes))
+            .await
     }
 
-    /// 仅当树静止时替换 MCP 调用方
-    pub async fn register_mcp(&self, caller: Arc<dyn McpCaller>) -> Result<()> {
-        self.send_command(Command::RegisterMcp(caller)).await
+    pub async fn approve(&self, node: NodeId, task_id: impl Into<String>) -> Result<()> {
+        self.event_tx
+            .send(Event::Approve {
+                node,
+                task_id: task_id.into(),
+            })
+            .await
+            .map_err(|_| CoreError::Closed)
+    }
+
+    pub async fn deny(
+        &self,
+        node: NodeId,
+        task_id: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Result<()> {
+        self.event_tx
+            .send(Event::Deny {
+                node,
+                task_id: task_id.into(),
+                reason: reason.into(),
+            })
+            .await
+            .map_err(|_| CoreError::Closed)
     }
 
     async fn send_command(&self, command: Command) -> Result<()> {
@@ -93,6 +110,7 @@ impl AgentHandle {
 
 pub struct AgentOptions {
     pub cancel: CancellationToken,
+    pub router: Router,
 }
 
 pub struct Agent {
@@ -102,7 +120,7 @@ pub struct Agent {
     tree_tx: broadcast::Sender<TreeEvent>,
     cancel: CancellationToken,
     jobs: Jobs,
-    router: Router,
+    router: Arc<Router>,
 }
 impl Agent {
     pub fn new(options: AgentOptions) -> (Self, AgentHandle) {
@@ -123,7 +141,7 @@ impl Agent {
             tree_tx,
             cancel: options.cancel,
             jobs: Jobs::new(event_tx),
-            router: Router::new(),
+            router: Arc::new(options.router),
         };
 
         (agent, handle)
@@ -167,19 +185,14 @@ impl Agent {
                 }
                 Ok(())
             }
-            Command::RegisterRoutes(routes) => {
-                self.router.replace_routes(routes);
-                Ok(())
-            }
-            Command::RegisterMcp(caller) => {
-                self.router.register_mcp(caller);
-                Ok(())
+            Command::RegisterRoutes(source, routes) => {
+                Arc::make_mut(&mut self.router).replace(source, routes)
             }
         }
     }
 
     fn apply(&mut self, event: Event) {
-        let mut stack = vec![self.tree.reduce(event, &self.router).into_iter()];
+        let mut stack = vec![self.tree.reduce(event).into_iter()];
         while let Some(effects) = stack.last_mut() {
             let Some(effect) = effects.next() else {
                 stack.pop();
@@ -187,7 +200,7 @@ impl Agent {
             };
             let events = self.execute(effect);
             for event in events.into_iter().rev() {
-                stack.push(self.tree.reduce(event, &self.router).into_iter());
+                stack.push(self.tree.reduce(event).into_iter());
             }
         }
     }
@@ -218,21 +231,29 @@ impl Agent {
                 error: format!("Launch failed, job_id of {node_id} not found"),
             }];
         };
-        let input = node.task_pending.clone();
-        let route = node.route.clone();
+        if node
+            .route
+            .as_deref()
+            .and_then(|name| self.router.get(name))
+            .is_some_and(|route| !route.is_capability())
+            && !node.is_tool_child()
+        {
+            return vec![Event::Failed {
+                node: node_id,
+                job: Some(job_id),
+                error: "stored tool input does not match node".into(),
+            }];
+        }
         let ctx = TaskContext {
             node: node_id,
             job: job_id,
             cancel: self.cancel.child_token(),
         };
 
-        // input 消息进入上下文.
-        // input 消息类型
-        // 1. llm 请求 [Content::ToolCallReq, Content::ToolCallRes]
-        // 2. 独立的 [Content::ToolCallReq], 一次只能有一次工具调用,Tree必须确保独立分发给多个子节点
-        let mut contexts = node.contexts.clone();
-        contexts.extend(input.clone());
-        match self.router.build(route.as_deref(), contexts, input) {
+        match self
+            .router
+            .build(node.route.as_deref(), &node.contexts, &node.task_pending)
+        {
             Ok(task) => {
                 self.jobs.launch(ctx, task);
                 vec![]
@@ -247,7 +268,6 @@ impl Agent {
         }
     }
 
-    /// 终态相位先广播 Done，携带节点归档的输出；没有订阅者时不复制
     fn publish(&self, event: TreeEvent) {
         if self.tree_tx.receiver_count() > 0
             && let TreeEvent::PhaseChanged { node, to, .. } = &event
@@ -270,16 +290,42 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool::Spec;
     use crate::tree::Phase;
-    use serde_json::Value;
     use wind_ai::{AdapterType, Content, Model, Role};
+
+    fn options() -> AgentOptions {
+        AgentOptions {
+            cancel: CancellationToken::new(),
+            router: Router::new("chat"),
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_replacement_keeps_the_configured_default() {
+        let mut router = Router::new("chat");
+        router
+            .replace(RouteSource::Host, vec![route("chat")])
+            .unwrap();
+        let (mut agent, _) = Agent::new(AgentOptions {
+            router,
+            cancel: CancellationToken::new(),
+        });
+        assert!(
+            agent
+                .handle_command(Command::RegisterRoutes(
+                    RouteSource::Host,
+                    vec![route("other")]
+                ))
+                .await
+                .is_err()
+        );
+        assert!(agent.router.get("chat").is_some());
+        assert!(agent.router.get("other").is_none());
+    }
 
     #[tokio::test]
     async fn a_subscriber_receives_the_published_events() {
-        let (mut agent, handle) = Agent::new(AgentOptions {
-            cancel: CancellationToken::new(),
-        });
+        let (mut agent, handle) = Agent::new(options());
         let mut events = handle.subscribe();
         agent.apply(Event::Enqueue {
             node: None,
@@ -294,9 +340,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_terminal_phase_change_is_preceded_by_done_carrying_the_output() {
-        let (mut agent, handle) = Agent::new(AgentOptions {
-            cancel: CancellationToken::new(),
-        });
+        let (mut agent, handle) = Agent::new(options());
         let mut events = handle.subscribe();
         agent.apply(Event::Enqueue {
             node: None,
@@ -316,7 +360,7 @@ mod tests {
             .expect("receive the terminal phase change");
         assert!(
             matches!(&seen[failed - 1], TreeEvent::Done { node, content }
-            if *node == root && content.clone().to_text() == "internal error: no route found")
+            if *node == root && content.clone().to_text().contains("chat"))
         );
         assert_eq!(
             seen.iter()
@@ -329,17 +373,12 @@ mod tests {
 
     #[tokio::test]
     async fn launch_preserves_active_input_until_completion_even_when_build_fails() {
-        let (mut agent, _) = Agent::new(AgentOptions {
-            cancel: CancellationToken::new(),
-        });
+        let (mut agent, _) = Agent::new(options());
         let input = Message::new(Role::User, vec![Content::new_file_source("input.pdf")]);
-        agent.tree.reduce(
-            Event::Enqueue {
-                node: None,
-                input: input.clone(),
-            },
-            &agent.router,
-        );
+        agent.tree.reduce(Event::Enqueue {
+            node: None,
+            input: input.clone(),
+        });
         let root = agent.tree.root().unwrap();
         let events = agent.launch(root);
         assert_eq!(events.len(), 1);
@@ -358,9 +397,7 @@ mod tests {
 
     #[tokio::test]
     async fn restore_replaces_every_node_and_replays_recovery() {
-        let (mut agent, _) = Agent::new(AgentOptions {
-            cancel: CancellationToken::new(),
-        });
+        let (mut agent, _) = Agent::new(options());
         agent.apply(Event::Enqueue {
             node: None,
             input: Message::new(Role::User, vec![Content::new_text("hi")]),
@@ -371,14 +408,14 @@ mod tests {
         let mut running = node(7, Phase::Running);
         running.task_pending = vec![Message::new(Role::User, vec![Content::new_text("work")])];
         agent
-            .handle_command(Command::Restore(vec![node(3, Phase::Suspended), running]))
+            .handle_command(Command::Restore(vec![node(3, Phase::Done), running]))
             .await
             .expect("restore the nodes");
 
         assert!(agent.tree.node(created).is_none());
         assert_eq!(agent.tree.nodes().count(), 2);
         assert_eq!(agent.tree.root(), Some(3));
-        assert_eq!(agent.tree.node(3).unwrap().phase, Phase::Suspended);
+        assert_eq!(agent.tree.node(3).unwrap().phase, Phase::Done);
         let recovered = agent.tree.node(7).unwrap();
         assert_eq!(recovered.phase, Phase::Failed);
         assert!(recovered.job.is_none());
@@ -387,11 +424,9 @@ mod tests {
 
     #[tokio::test]
     async fn restore_and_register_routes_are_denied_until_the_tree_settles() {
-        let (mut agent, _) = Agent::new(AgentOptions {
-            cancel: CancellationToken::new(),
-        });
+        let (mut agent, _) = Agent::new(options());
         agent
-            .handle_command(Command::Restore(vec![node(1, Phase::Suspended)]))
+            .handle_command(Command::Restore(approval_nodes()))
             .await
             .expect("restore an idle tree");
         assert!(matches!(
@@ -400,103 +435,141 @@ mod tests {
         ));
         assert!(matches!(
             agent
-                .handle_command(Command::RegisterRoutes(vec![route("late")]))
+                .handle_command(Command::RegisterRoutes(
+                    RouteSource::Host,
+                    vec![route("late")]
+                ))
                 .await,
             Err(CoreError::Denied(_))
         ));
         assert!(agent.tree.node(1).is_some());
-        assert!(agent.router.routes().next().is_none());
+        assert!(agent.router.get("late").is_none());
     }
 
     #[tokio::test]
     async fn register_routes_replaces_every_route() {
-        let (mut agent, _) = Agent::new(AgentOptions {
-            cancel: CancellationToken::new(),
-        });
+        let (mut agent, _) = Agent::new(options());
         agent
-            .handle_command(Command::RegisterRoutes(vec![
-                route("first"),
-                route("second"),
-            ]))
+            .handle_command(Command::RegisterRoutes(
+                RouteSource::Host,
+                vec![route("chat"), route("second")],
+            ))
             .await
             .expect("register the routes");
         agent
-            .handle_command(Command::RegisterRoutes(vec![route("third")]))
+            .handle_command(Command::RegisterRoutes(
+                RouteSource::Host,
+                vec![route("chat"), route("third")],
+            ))
             .await
             .expect("replace the routes");
-        let names: Vec<&str> = agent
-            .router
-            .routes()
-            .map(|route| route.name.as_str())
-            .collect();
-        assert_eq!(names, vec!["third"]);
-        assert!(agent.router.spec("first").is_none());
-        assert!(agent.router.spec("third").is_some());
+        assert!(agent.router.get("chat").is_some());
+        assert!(agent.router.get("second").is_none());
+        assert!(agent.router.get("third").is_some());
     }
 
     #[tokio::test]
-    async fn register_mcp_follows_the_same_gate() {
-        let (mut agent, _) = Agent::new(AgentOptions {
-            cancel: CancellationToken::new(),
-        });
+    async fn unloading_a_mod_requires_a_quiescent_tree() {
+        let (mut agent, _) = Agent::new(options());
         agent
-            .handle_command(Command::RegisterMcp(Arc::new(Mcp)))
-            .await
-            .expect("register the mcp caller");
-        agent
-            .handle_command(Command::Restore(vec![node(1, Phase::Suspended)]))
+            .handle_command(Command::Restore(approval_nodes()))
             .await
             .expect("restore an idle tree");
         assert!(matches!(
             agent
-                .handle_command(Command::RegisterMcp(Arc::new(Mcp)))
+                .handle_command(Command::RegisterRoutes(
+                    RouteSource::Mod("demo".into()),
+                    vec![]
+                ))
                 .await,
             Err(CoreError::Denied(_))
         ));
     }
 
     #[tokio::test]
+    async fn restoring_a_running_call_does_not_request_approval_again() {
+        use crate::tool::Spec;
+        let mut options = options();
+        options
+            .router
+            .replace(RouteSource::Host, vec![route("chat")])
+            .unwrap();
+        let mut protected = Route::module(
+            Spec {
+                name: "read".into(),
+                description: String::new(),
+                parameters: None,
+            },
+            "files",
+            "read",
+            None,
+        );
+        protected.approval = true;
+        options
+            .router
+            .replace(RouteSource::Mod("files".into()), vec![protected])
+            .unwrap();
+        let (mut agent, handle) = Agent::new(options);
+        let mut events = handle.subscribe();
+        let mut nodes = approval_nodes();
+        nodes[1].phase = Phase::Running;
+        agent.handle_command(Command::Restore(nodes)).await.unwrap();
+        let child = agent.tree.node(2).unwrap();
+        assert_eq!(child.phase, Phase::Running);
+        assert!(child.job.is_some());
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, TreeEvent::ApprovalRequested { .. }));
+        }
+    }
+
+    #[tokio::test]
     async fn the_handle_reports_a_denied_command() {
-        let handle = Agent::start(AgentOptions {
-            cancel: CancellationToken::new(),
-        });
+        let handle = Agent::start(options());
         handle
-            .restore(vec![node(1, Phase::Suspended)])
+            .restore(approval_nodes())
             .await
             .expect("restore an idle tree");
-        match handle.register_routes(vec![route("late")]).await {
+        match handle
+            .register_routes(RouteSource::Host, vec![route("late")])
+            .await
+        {
             Err(CoreError::Denied(reason)) => assert_eq!(reason, "tree is not quiescent"),
             other => panic!("expected a denied command, got {other:?}"),
         }
         handle.shutdown();
     }
 
-    struct Mcp;
-
-    #[async_trait::async_trait]
-    impl McpCaller for Mcp {
-        async fn call(&self, _name: &str, _arguments: Value) -> Result<Value> {
-            Ok(Value::Null)
-        }
-
-        async fn list_tools(&self) -> Vec<Spec> {
-            Vec::new()
-        }
-    }
-
     fn route(name: &str) -> Route {
-        Route {
-            name: name.to_string(),
-            model: Model::new(
+        Route::capability(
+            name,
+            Model::new(
                 "model",
                 AdapterType::OpenAICompletion,
                 "http://localhost",
                 "key",
             ),
-            description: String::new(),
-            mode: false,
-            fork: false,
-        }
+        )
+    }
+
+    fn approval_nodes() -> Vec<Node> {
+        let call = Content::ToolCallReq {
+            call_id: "c1".into(),
+            call_name: "read".into(),
+            call_arguments: Some("{}".into()),
+        };
+        let mut root = node(1, Phase::Awaiting);
+        root.children.push(2);
+        root.task_pending
+            .push(Message::new(Role::Assistant, vec![call.clone()]));
+        let mut child = node(2, Phase::Suspended);
+        child.parent = Some(1);
+        child.task_id = Some("c1".into());
+        child.route = Some("read".into());
+        child.delivered = false;
+        child
+            .task_pending
+            .push(Message::new(Role::User, vec![call]));
+        vec![root, child]
     }
 
     fn node(id: NodeId, phase: Phase) -> Node {

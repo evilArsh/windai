@@ -159,6 +159,19 @@ impl Content {
         }
     }
 
+    #[inline]
+    pub fn new_tool_req(
+        call_id: impl Into<String>,
+        call_name: impl Into<String>,
+        call_arguments: Option<impl Into<String>>,
+    ) -> Self {
+        Self::ToolCallReq {
+            call_id: call_id.into(),
+            call_name: call_name.into(),
+            call_arguments: call_arguments.map(Into::into),
+        }
+    }
+
     pub fn input_schema() -> Schema {
         SchemaSettings::default()
             .with(|settings| settings.inline_subschemas = true)

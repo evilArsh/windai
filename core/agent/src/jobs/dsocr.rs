@@ -1,5 +1,6 @@
+use super::rule::{apply_rules_to_content, rules_of};
 use super::{Lines, Task, TaskContext};
-use crate::rule::{apply_rules_to_content, rules_of};
+use crate::tool::plan::ToolPlan;
 use crate::tree::event::Event;
 use tokio::sync::mpsc;
 use wind_ai::{Content, Model, Ocr};
@@ -60,7 +61,12 @@ impl Task for DsOcrJob {
             return;
         }
         let event = match adapter.once(&model, &input).await {
-            Ok(result) => Event::Completed { node, job, result },
+            Ok(result) => Event::Completed {
+                node,
+                job,
+                result,
+                plan: ToolPlan::default(),
+            },
             Err(error) => {
                 log::error!("[DsOcrTask] ocr run failed on node {node} job {job}: {error}");
                 Event::Failed {

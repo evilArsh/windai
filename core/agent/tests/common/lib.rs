@@ -2,7 +2,7 @@ use serde_json::{Map, Value, json};
 use std::str::FromStr;
 use tokio_util::sync::CancellationToken;
 use wind_agent::handler::{Agent, AgentHandle, AgentOptions};
-use wind_agent::router::Route;
+use wind_agent::router::{Route, RouteSource, Router};
 use wind_ai::{AdapterType, Content, Message, Model, Role};
 
 pub fn init() {
@@ -15,48 +15,50 @@ pub fn init() {
 pub fn ds_llm_flow_route() -> Vec<Route> {
     vec![
         Route {
-            name: "deepseek-chat".to_string(),
-            model: Model {
-                name: env("TEST_MODEL"),
-                adapter: adapter("TEST_ADAPTER"),
-                base_url: env("TEST_BASE_URL"),
-                api_key: env("TEST_KEY"),
-                endpoint: Some(env("TEST_ENDPOINT")),
-                config: Some(config(json!({"stream":env("TEST_STREAM") == "true"}))),
-                rule_str: None,
-            },
             description: "DeepSeek LLM capability".to_string(),
             mode: true,
             fork: true,
+            ..Route::capability(
+                "deepseek-chat",
+                Model {
+                    name: env("TEST_MODEL"),
+                    adapter: adapter("TEST_ADAPTER"),
+                    base_url: env("TEST_BASE_URL"),
+                    api_key: env("TEST_KEY"),
+                    endpoint: Some(env("TEST_ENDPOINT")),
+                    config: Some(config(json!({"stream":env("TEST_STREAM") == "true"}))),
+                    rule_str: None,
+                },
+            )
         },
         Route {
-            name: "deepseek-ocr".to_string(),
-            model: Model {
-                name: env("TEST_OCR_MODEL"),
-                adapter: adapter("TEST_OCR_ADAPTER"),
-                base_url: env("TEST_OCR_BASE_URL"),
-                api_key: env("TEST_OCR_KEY"),
-                endpoint: Some(env("TEST_OCR_ENDPOINT")),
-                config: None,
-                rule_str: None,
-            },
             description: "DeepSeek OCR capability".to_string(),
-            mode: false,
-            fork: false,
+            ..Route::capability(
+                "deepseek-ocr",
+                Model {
+                    name: env("TEST_OCR_MODEL"),
+                    adapter: adapter("TEST_OCR_ADAPTER"),
+                    base_url: env("TEST_OCR_BASE_URL"),
+                    api_key: env("TEST_OCR_KEY"),
+                    endpoint: Some(env("TEST_OCR_ENDPOINT")),
+                    config: None,
+                    rule_str: None,
+                },
+            )
         },
     ]
 }
 
 /// 挂上真实路由的 Agent
 pub async fn start(route: Vec<Route>) -> AgentHandle {
-    let handle = Agent::start(AgentOptions {
-        cancel: CancellationToken::new(),
-    });
-    handle
-        .register_routes(route)
-        .await
+    let mut router = Router::new("deepseek-chat");
+    router
+        .replace(RouteSource::Host, route)
         .expect("register the routes");
-    handle
+    Agent::start(AgentOptions {
+        router,
+        cancel: CancellationToken::new(),
+    })
 }
 
 /// 一条用户消息

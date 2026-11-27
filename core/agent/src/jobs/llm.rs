@@ -1,8 +1,9 @@
+use super::rule::{apply_rules, context_of, rules_of};
 use super::{Lines, Task, TaskContext};
 use crate::block::{BlockAbsorb, BlockDelta};
 use crate::error::Result;
-use crate::rule::{apply_rules, context_of, rules_of};
-use crate::tool::McpCaller;
+use crate::router::Router;
+use crate::tool::plan::build_plan;
 use crate::tree::event::Event;
 use async_stream::try_stream;
 use futures::{Stream, StreamExt, stream};
@@ -12,14 +13,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::time::{MissedTickBehavior, interval, sleep};
-use wind_ai::{Chat, Chunk, Content, Message, Model, ProviderError, Role, Tools};
+use tokio::time::{MissedTickBehavior, interval};
+use wind_ai::{Chat, Chunk, Message, Model, ProviderError, Role};
 use wind_rule::RuleSet;
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
-
-/// MCP 工具列表的最长等待时间
-const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 
 enum LlmEvent {
     Block(Vec<BlockDelta>),
@@ -33,42 +31,15 @@ fn rewrite_body(model: &Model, mut body: Value, rules: Option<&RuleSet>) -> Resu
     Ok(body)
 }
 
-/// 工具结果进 tool 消息, 其余进 user 消息
-pub(crate) fn messages_of(input: Vec<Content>) -> Vec<Message> {
-    let mut results = Vec::new();
-    let mut rest = Vec::new();
-    for content in input {
-        match content {
-            Content::ToolCallRes { .. } => results.push(content),
-            content => rest.push(content),
-        }
-    }
-    let mut messages = Vec::new();
-    if !results.is_empty() {
-        messages.push(Message::new(Role::Tool, results));
-    }
-    if !rest.is_empty() {
-        messages.push(Message::new(Role::User, rest));
-    }
-    messages
-}
-
 pub struct LlmJob {
     adapter: Chat,
     model: Model,
     contexts: Vec<Message>,
-    tools: Vec<Tools>,
-    mcp_caller: Option<Arc<dyn McpCaller>>,
+    router: Arc<Router>,
     rules: Option<RuleSet>,
 }
 impl LlmJob {
-    pub fn new(
-        adapter: Chat,
-        contexts: Vec<Message>,
-        model: Model,
-        tools: Vec<Tools>,
-        mcp_caller: Option<Arc<dyn McpCaller>>,
-    ) -> Self {
+    pub fn new(adapter: Chat, contexts: Vec<Message>, model: Model, router: Arc<Router>) -> Self {
         log::debug!(
             "[New LlmTask]\nmodel: {}\nadapter: {}\ncontexts: {}",
             model,
@@ -81,18 +52,16 @@ impl LlmJob {
             rules: rules_of(&model),
             model,
             contexts,
-            tools,
-            mcp_caller,
+            router,
         }
     }
 
-    fn run_inner(self, ctx: TaskContext) -> impl Stream<Item = Result<LlmEvent>> + Send {
+    fn run_inner(&self, ctx: TaskContext) -> impl Stream<Item = Result<LlmEvent>> + Send {
         let Self {
             adapter,
             model,
             contexts,
-            mut tools,
-            mcp_caller,
+            router,
             rules,
         } = self;
         let streaming = model
@@ -107,33 +76,18 @@ impl LlmJob {
         flush.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         try_stream! {
-            let specs = tokio::select! {
-                biased;
-                () = ctx.cancel.cancelled() => {
-                    yield LlmEvent::Finish(absorber.finish().into());
-                    return
-                }
-                specs = async {
-                    match &mcp_caller {
-                        Some(caller) => caller.list_tools().await,
-                        None => Vec::new(),
-                    }
-                } => specs,
-                () = sleep(MCP_LIST_TIMEOUT) => {
-                    log::warn!(
-                        "[LlmTask] wait for mcp tools timed out after {MCP_LIST_TIMEOUT:?}"
-                    );
-                    Vec::new()
-                },
-            };
-            tools.extend(specs.into_iter().map(|spec| spec.declaration()));
+            if ctx.cancel.is_cancelled() {
+                yield LlmEvent::Finish(absorber.finish().into());
+                return
+            }
+            let tools = router.tools();
             log::debug!("[LlmTask] tools: {}", Lines(&tools));
             let prepared = adapter.body(
-                &model,
-                &contexts,
+                model,
+                contexts,
                 (!tools.is_empty()).then_some(tools.as_slice()),
             )?;
-            let body = rewrite_body(&model, prepared, rules.as_ref())?;
+            let body = rewrite_body(model, prepared, rules.as_ref())?;
             let mut chunks: Pin<
                 Box<dyn Stream<Item = std::result::Result<Chunk, ProviderError>> + Send + '_>,
             > = if streaming {
@@ -143,7 +97,7 @@ impl LlmJob {
                         yield LlmEvent::Finish(absorber.finish().into());
                         return
                     },
-                    chunks = adapter.once_stream(&model, body) => chunks,
+                    chunks = adapter.once_stream(model, body) => chunks,
                 };
                 Box::pin(chunks?)
             } else {
@@ -153,14 +107,14 @@ impl LlmJob {
                         yield LlmEvent::Finish(absorber.finish().into());
                         return
                     },
-                    message = adapter.once(&model, body) => message,
+                    message = adapter.once(model, body) => message,
                 };
                 Box::pin(stream::iter([Ok(Chunk::Full(message?)), Ok(Chunk::Done)]))
             };
-            loop {
+            let outcome = loop {
                 tokio::select! {
                     biased;
-                    () = ctx.cancel.cancelled() => break,
+                    () = ctx.cancel.cancelled() => break Ok(()),
                     chunk = chunks.next() => match chunk {
                         Some(Ok(Chunk::Delta(delta))) => {
                             pending.extend(absorber.absorb_delta(delta));
@@ -172,25 +126,18 @@ impl LlmJob {
                             yield LlmEvent::Finish(message);
                             return
                         },
-                        Some(Ok(Chunk::Done)) | None => break,
-                        Some(Err(error)) => {
-                            if !pending.is_empty() {
-                                yield LlmEvent::Block(mem::take(&mut pending));
-                            }
-                            let mut message = absorber.finish();
-                            message.push_content(Content::new_text(error.to_string()));
-                            yield LlmEvent::Finish(message.into());
-                            return
-                        }
+                        Some(Ok(Chunk::Done)) | None => break Ok(()),
+                        Some(Err(error)) => break Err(error),
                     },
                     _ = flush.tick(), if !pending.is_empty() => {
                         yield LlmEvent::Block(mem::take(&mut pending));
                     }
                 }
-            }
+            };
             if !pending.is_empty() {
                 yield LlmEvent::Block(mem::take(&mut pending));
             }
+            outcome?;
             yield LlmEvent::Finish(absorber.finish().into());
         }
     }
@@ -202,47 +149,54 @@ impl Task for LlmJob {
         let node = ctx.node;
         let job = ctx.job;
         let mut events = Box::pin(self.run_inner(ctx));
-        let mut result = None;
-        let mut error = None;
         while let Some(event) = events.next().await {
             match event {
-                Ok(LlmEvent::Finish(message)) => {
-                    result = Some(message);
-                    break;
+                Ok(LlmEvent::Finish(result)) => {
+                    let plan = build_plan(&self.router, &result);
+                    let _ = event_tx
+                        .send(Event::Completed {
+                            node,
+                            job,
+                            result,
+                            plan,
+                        })
+                        .await;
+                    return;
                 }
                 Ok(LlmEvent::Block(delta)) => {
                     let _ = event_tx.send(Event::Partial { node, job, delta }).await;
                 }
                 Err(err) => {
                     log::error!("[jobs] llm run failed on node {node} job {job}: {err}");
-                    error = Some(err.to_string());
-                    break;
+                    let _ = event_tx
+                        .send(Event::Failed {
+                            node,
+                            job: Some(job),
+                            error: err.to_string(),
+                        })
+                        .await;
+                    return;
                 }
             }
         }
-
-        if let Some(error) = error {
-            let _ = event_tx
-                .send(Event::Failed {
-                    node,
-                    job: Some(job),
-                    error,
-                })
-                .await;
-            return;
-        };
-        if let Some(result) = result {
-            let _ = event_tx.send(Event::Completed { node, job, result }).await;
-        };
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{LlmJob, rewrite_body};
-    use crate::rule::compile_rules;
+    use crate::jobs::rule::compile_rules;
+    use crate::jobs::{Task, TaskContext};
+    use crate::router::{Route, RouteSource, Router};
+    use crate::tree::event::Event;
     use serde_json::json;
-    use wind_ai::{AdapterType, Chat, Model, adapter_of};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+    use wind_ai::{AdapterType, Chat, Content, Model, adapter_of};
     use wind_rule::RuleSet;
 
     fn model(rule_str: Option<&str>) -> Model {
@@ -286,16 +240,14 @@ mod tests {
             chat(),
             Vec::new(),
             model(Some(r#"[{"type": "remove", "path": "x"}]"#)),
-            Vec::new(),
-            None,
+            Arc::new(Router::new("chat")),
         );
         assert!(with_rules.rules.is_some());
         let broken = LlmJob::new(
             chat(),
             Vec::new(),
             model(Some("not json")),
-            Vec::new(),
-            None,
+            Arc::new(Router::new("chat")),
         );
         assert!(broken.rules.is_none());
     }
@@ -304,5 +256,57 @@ mod tests {
         adapter_of(AdapterType::OpenAICompletion)
             .into_chat()
             .expect("chat adapter")
+    }
+
+    #[tokio::test]
+    async fn a_broken_stream_flushes_the_tool_block_but_never_schedules_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut model = model(None);
+        model.base_url = format!("http://{}", listener.local_addr().unwrap());
+        model.config = Some([("stream".into(), json!(true))].into_iter().collect());
+        let mut router = Router::new("chat");
+        router
+            .replace(
+                RouteSource::Host,
+                vec![Route::capability("chat", model.clone())],
+            )
+            .unwrap();
+        let job = Box::new(LlmJob::new(chat(), Vec::new(), model, Arc::new(router)));
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut method = [0; 4];
+            socket.read_exact(&mut method).await.unwrap();
+            assert_eq!(&method, b"POST");
+            let call = json!({"index":0,"id":"call","type":"function","function":{
+                "name":"chat", "arguments":r#"{"params":[{"kind":"text","content":"go"}]}"#
+            }});
+            let frame = json!({"id":"x","object":"chat.completion.chunk","created":1,"model":"chat","choices":[{"index":0,"delta":{"tool_calls":[call]}}]});
+            let body = format!("data: {frame}\n\ndata: invalid-json\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket
+        };
+        let (send, mut events) = mpsc::channel(8);
+        let ctx = TaskContext {
+            node: 1,
+            job: 2,
+            cancel: Default::default(),
+        };
+        let ((), _socket) = timeout(Duration::from_secs(5), async {
+            tokio::join!(job.run(ctx, send), server)
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(events.recv().await, Some(Event::Partial { delta, .. }) if delta.iter().any(|block| matches!(&block.content, Content::ToolCallReq { call_id, .. } if call_id == "call")))
+        );
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::Failed { job: Some(2), .. })
+        ));
+        assert!(events.recv().await.is_none());
     }
 }

@@ -1,7 +1,7 @@
 pub mod event;
 pub mod phase;
 pub mod reduce;
-use crate::jobs::llm::messages_of;
+use crate::tool::stored_request;
 pub use phase::Phase;
 use std::collections::BTreeMap;
 use std::mem;
@@ -36,6 +36,16 @@ pub struct Node {
     pub error: Option<String>,
 }
 impl Node {
+    pub(crate) fn is_tool_child(&self) -> bool {
+        let (Some(id), Some(route)) = (&self.task_id, &self.route) else {
+            return false;
+        };
+        let matches_input = |input: &[Message]| matches!(stored_request(input), Some((call_id, name, _)) if call_id == id && name == route);
+        matches_input(&self.task_pending)
+            || (self.phase.is_terminal()
+                && matches!(self.contexts.as_slice(), [.., input, _] if matches_input(std::slice::from_ref(input))))
+    }
+
     pub(crate) fn set_phase(&mut self, phase: Phase) {
         self.phase = phase;
     }
@@ -96,8 +106,9 @@ impl Node {
     pub(crate) fn finish_job(&mut self, output: Message, phase: Phase, error: Option<String>) {
         self.contexts.append(&mut self.task_pending);
         self.push_context(output.clone());
+        
         if !self.delivered && self.parent.is_some() {
-            self.set_result(if has_tool_result(&output) {
+            self.set_result(if is_tool_result(&output) {
                 output
             } else if let Some(task_id) = &self.task_id {
                 Message::new(
@@ -283,6 +294,9 @@ impl Tree {
             self.node_seq = self.node_seq.max(id);
             self.job_seq = self.job_seq.max(node.job.unwrap_or_default());
             node.job = None;
+            if node.phase.is_suspended() || node.is_tool_child() {
+                node.pending.clear();
+            }
             self.nodes.insert(id, node);
             if parent.is_none() && self.root.is_none() {
                 self.root = Some(id);
@@ -291,23 +305,33 @@ impl Tree {
     }
 
     pub(crate) fn next_job_id(&mut self) -> JobId {
-        self.job_seq += 1;
+        self.job_seq = self.job_seq.saturating_add(1);
         self.job_seq
     }
 
     pub(crate) fn next_node_id(&mut self) -> NodeId {
-        self.node_seq += 1;
+        self.node_seq = self.node_seq.saturating_add(1);
         self.node_seq
     }
 }
 
-fn has_tool_result(message: &Message) -> bool {
+fn is_tool_result(message: &Message) -> bool {
     message.role == Role::Tool
         && !message.content.is_empty()
         && message
             .content
             .iter()
             .all(|content| matches!(content, Content::ToolCallRes { .. }))
+}
+
+fn messages_of(input: Vec<Content>) -> Vec<Message> {
+    let (results, rest): (Vec<_>, _) = input
+        .into_iter()
+        .partition(|content| matches!(content, Content::ToolCallRes { .. }));
+    [(Role::Tool, results), (Role::User, rest)]
+        .into_iter()
+        .filter_map(|(role, content)| (!content.is_empty()).then(|| Message::new(role, content)))
+        .collect()
 }
 
 /// 拥有 ToolCallReq
@@ -324,7 +348,7 @@ fn has_tool_calls(message: &Message) -> bool {
 fn pending_rank(message: &Message) -> u8 {
     if has_tool_calls(message) {
         0
-    } else if has_tool_result(message) {
+    } else if is_tool_result(message) {
         1
     } else if message.role == Role::User {
         3

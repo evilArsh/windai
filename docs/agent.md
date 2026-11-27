@@ -50,7 +50,7 @@ flowchart LR
     handle --> queue["Event 队列"]
     queue --> agent["Agent 事件循环"]
     agent --> tree["Tree.reduce"]
-    catalog["Catalog 工具目录"] --> tree
+    task -->|ToolPlan 随完成事件返回| queue
     tree --> nodes["Node 状态与消息"]
     tree --> effects["Effect 列表"]
     effects --> execute["Agent.execute"]
@@ -63,15 +63,14 @@ flowchart LR
     execute -->|Publish| notify["TreeEvent 通知"]
 ```
 
-| 组件      | 职责                                            | 边界                     |
-| --------- | ----------------------------------------------- | ------------------------ |
-| `Tree`    | 更新节点状态、移动消息、产生执行效果            | 不直接请求模型或执行工具 |
-| `Node`    | 保存输入、历史、首次结果和交付状态              | 不直接创建异步任务       |
-| `Agent`   | 串行处理事件、执行效果、构建请求副本            | 父子状态转换由 Tree 决定 |
-| `Router`  | 按路由与输入构建 `Task`，并移交上下文所有权     | 不持有节点状态           |
-| `Jobs`    | 管理异步任务及 `(NodeId, JobId)` 对应的取消令牌 | 不决定结果交付规则       |
-| `Task`    | 组装请求、拉取 MCP 工具声明并执行，产生事件     | 不直接修改 Tree          |
-| `Catalog` | 保存路由与 builtin 的工具声明，按名称查询       | 不保存节点执行进度       |
+| 组件     | 职责                                                       | 边界                     |
+| -------- | ---------------------------------------------------------- | ------------------------ |
+| `Tree`   | 更新节点状态、移动消息、产生执行效果                       | 不直接请求模型或执行工具 |
+| `Node`   | 保存输入、历史、首次结果和交付状态                         | 不直接创建异步任务       |
+| `Agent`  | 串行处理事件、执行效果、构建请求副本                       | 父子状态转换由 Tree 决定 |
+| `Router` | 按路由与输入构建 `Task`，并移交上下文所有权                | 不持有节点状态           |
+| `Jobs`   | 管理异步任务及 `(NodeId, JobId)` 对应的取消令牌            | 不决定结果交付规则       |
+| `Task`   | 执行请求并产生事件；模型任务按注册表生成工具声明与调用决定 | 不直接修改 Tree          |
 
 `Tree.reduce` 完成当前事件的状态更新后返回 `Effect`。`Agent` 按顺序执行效果；任务构建等同步步骤产生的新事件，会在后续原有效果之前处理。异步任务事件通过队列返回。
 
@@ -88,7 +87,7 @@ flowchart LR
 | `id: NodeId`              | 节点身份，在节点后续执行过程中保持不变                          |
 | `parent: Option<NodeId>`  | 父节点；根节点为 `None`                                         |
 | `children: Vec<NodeId>`   | 历史创建的子节点，包括已经交付的子节点                          |
-| `route: Option<String>`   | 执行路由；缺省时由 Router 选择可用 Chat 路由                    |
+| `route: Option<String>`   | 共享注册表中的入口名；缺省时使用配置的默认模型能力              |
 | `phase: Phase`            | 当前执行状态                                                    |
 | `job: Option<JobId>`      | 当前运行实例；结束、暂停及恢复加载时清除                        |
 | `task_id: Option<String>` | 父节点分配的任务关联标识，通常等于工具请求的 `call_id`          |
@@ -135,14 +134,14 @@ flowchart TD
 ### 必须保持的约束
 
 - job 执行期间，已有 `task_pending` 不被新输入替换；新输入进入 `pending`。
-- `Agent::launch` 只复制 `task_pending` 和 `contexts`，不提前归档输入。
+- 启动 job 时只读取 `task_pending` 和 `contexts`，不提前归档输入。
 - 工具链尚未结束时，即使 `pending` 非空，也不能将其并入当前工具链。
 - `result` 非空时，不开始下一项任务；后续输入继续排队。
 - `delivered` 仅允许从 `false` 变为 `true`，后续不会重置。
 - 已交付节点后续完成时不再设置 `result`，不再唤醒父节点。
 - 已交付子节点可以继续运行，其运行状态不再参与父节点同步等待。
 - 根节点没有结果领取者，创建时设置 `delivered = true`。
-- 工具请求输出按协议约定为纯 `ToolCallReq` 消息，不混入其他内容类型；当前识别函数遵循此约定。
+- 从最终消息中按顺序提取 `ToolCallReq`；文本等其他块按原样归档。
 
 ## 状态与调度条件
 
@@ -150,7 +149,7 @@ flowchart TD
 | ----------- | ------------------------------------- | ----------------------------------------------- |
 | `Running`   | 当前 job 已启动，或恢复后等待重启     | `task_pending` 保留输入，实际启动后 `job` 有值  |
 | `Awaiting`  | 当前 LLM job 已返回工具请求，等待响应 | `task_pending` 保存请求及已有响应，`job = None` |
-| `Suspended` | 当前执行暂停                          | 输入保留，`job = None`，自动调度不推进          |
+| `Suspended` | 工具等待人工审批                      | `task_pending` 保存已校验参数，尚未分配 job     |
 | `Done`      | 当前任务正常结束                      | 输入已归档，可能存在待交付结果                  |
 | `Failed`    | 当前任务失败                          | 输入与失败输出已归档，可能存在待交付失败结果    |
 | `Aborted`   | 当前任务被取消                        | 当前输入与取消输出已归档，后续 `pending` 保留   |
@@ -163,9 +162,9 @@ stateDiagram-v2
     Awaiting --> Running: 响应齐备且同步等待结束
     Running --> Done: 返回最终输出
     Running --> Failed: 执行或构建失败
-    Running --> Suspended: 当前 job 暂停
-    Suspended --> Running: 显式 Resume 并具备执行输入
-    Suspended --> Awaiting: 显式 Resume 后继续工具等待
+    [*] --> Suspended: 创建待审批子节点
+    Suspended --> Running: Approve
+    Suspended --> Failed: Deny
     Running --> Aborted: Abort
     Awaiting --> Aborted: Abort
     Suspended --> Aborted: Abort
@@ -192,20 +191,20 @@ stateDiagram-v2
 所有路由使用相同的组装入口：
 
 ```text
-input = clone(task_pending)
-request_contexts = clone(contexts) + clone(task_pending)
-Router.build(route, request_contexts, input)
+Router.build(route, &contexts, &task_pending)
 ```
 
-| 执行类型         | Router 实际使用的数据                                   |
-| ---------------- | ------------------------------------------------------- |
-| LLM              | 完整 `request_contexts`                                 |
-| OCR 等一次性能力 | 当前 `input`；当前 OCR 实现仅取第一个内容项             |
-| builtin / MCP    | 当前 `input` 中的原始工具请求，解析名称、调用 ID 和参数 |
+| 执行类型           | Router 实际使用的数据                                     |
+| ------------------ | --------------------------------------------------------- |
+| LLM                | `contexts` 后接 `task_pending`，构成完整请求副本          |
+| OCR 等一次性能力   | 当前 `task_pending`；当前 OCR 实现仅取第一个内容项        |
+| Builtin / MCP / JS | `task_pending` 中已解包的工具请求，读取调用 ID 和业务参数 |
 
-完整上下文副本统一组装，但并非每种任务都消费历史。后续增加 video 等能力时，应遵循相同的输入边界。
+仅 LLM 任务复制完整历史，工具执行不复制与该次调用无关的对话。
 
-`Router.build` 取得上下文所有权并转交 `Task`，请求体在任务内组装。MCP 工具声明不进入 `Catalog`：LLM 任务在开始时向 `McpCaller` 拉取工具列表，拼进本次请求，事件循环不等待 MCP。分派工具调用时，`Catalog` 未声明的名称按 MCP 处理。
+`Router` 是一个 Agent 及其整棵 Tree 共享的按名称注册表。默认能力由宿主配置；可见入口以统一的参数信封向模型声明。Host 提供模型能力和内建工具，Mod 按模块提供 MCP 工具与 JS 函数，External 提供外部配置的模型能力。MCP 工具来自 Mod 的 stdio、SSE 或本地实现，传输方式不影响 Tree；声明在注册前发现，不在模型 job 中发现。多个来源同名时按 Host < Mod < External 选择，同级以后注册者为准。
+
+`ToolPlan` 是模型最终消息中各次调用的决定列表。只有 `build_plan` 解开模型信封，检查可见性、业务参数和调度选项。Tree 先核对决定与调用 ID，再分派、拒绝或挂起。`Route.approval` 开启时，模型可以根据上下文传入 `approval = true` 请求本次调用的人工审批；传入 `false` 或省略时直接通过其他校验并执行。未开启的路由拒绝请求审批，`false` 与省略均不请求审批。工具子节点保存实际参数，审批通知与调用方读取同一份值。例如模型传入 `{"params":{"params":"a.txt"},"approval":true}`，审批通知和工具都收到 `{"params":"a.txt"}`。
 
 ### 普通任务执行
 
@@ -269,7 +268,7 @@ sequenceDiagram
     participant LLM as 父 LLM job
     participant Child as 工具子节点
     participant Tool as 工具 job
-    LLM-->>Tree: Completed(ToolCallReq)
+    LLM-->>Tree: Completed(原始消息, ToolPlan)
     Tree->>Parent: 旧 task_pending 移入 contexts
     Tree->>Parent: 新请求放入 task_pending，进入 Awaiting
     Tree->>Child: spawn，设置 task_id
@@ -383,13 +382,13 @@ sequenceDiagram
     end
 ```
 
-父节点 `Suspended` 时自动领取被暂停，后台结果仍保存在子节点 `result` 中。恢复父节点调度后再领取。后台子节点同样遵守“首次结果未领取前不执行下一项任务”的规则。
+模型选择 `approval = true` 的调用不支持后台执行。此类请求产生与调用 ID 对应的错误响应，不创建后台节点。路由开启 `approval` 且本次调用省略该参数或传入 `false` 时，仍可按运行模式配置执行后台任务。
 
 ## 恢复与持久化边界
 
 ### 恢复入口与判定
 
-恢复输入通过 `AgentHandle::restore` 提供。该方法用给定的节点集合覆盖全部树节点，随后逐个处理 `Recovered`。路由通过 `AgentHandle::register_routes` 提供，覆盖全部路由及其工具声明；MCP 调用方通过 `AgentHandle::register_mcp` 替换。
+恢复输入通过 `AgentHandle::restore` 提供。该方法用给定的节点集合覆盖全部树节点，随后逐个处理 `Recovered`。`AgentHandle::register_routes(source, routes)` 原子替换指定来源的全部路由；以空集合卸载该来源。Mod 的 MCP 与 JS 路由在同一批次提交。工具发现失败时不提交，避免被误认为卸载。恢复使用当前注册表，不保留跨进程的路由版本。
 
 这些方法都经过 Agent 的事件循环串行执行，仅当树静止时被接受，否则返回 `CoreError::Denied`。静止的判定与 `TreeEvent::Sealed` 相同：没有节点，或全部节点为终态且不存在排队输入和未领取结果。正在执行的节点因此不会被覆盖。
 
@@ -403,7 +402,7 @@ sequenceDiagram
 | `Awaiting`                       | 领取已有子结果并等待剩余响应，不重复创建工具子节点   |
 | 终态且结果待领取                 | 尝试通知父节点领取；领取前自身后续任务保持排队       |
 | 终态且无待交付结果               | 根据已有输入继续正常调度                             |
-| `Suspended`                      | 保持暂停，等待显式 Resume                            |
+| `Suspended`                      | 使用保存的业务参数重发审批通知，不执行工具           |
 
 缺失执行输入失败后，失败结果和后续输入仍遵守正常交付规则。根节点没有交付阻塞，因此可能在记录失败后启动下一批 `pending`；这不是重放原任务。
 
@@ -434,12 +433,12 @@ sequenceDiagram
         else 终态且结果待领取
             Tree->>Tree: 按一次性交付规则推进父子节点
         else Suspended
-            Tree-->>Agent: 保持暂停
+            Tree-->>Agent: ApprovalRequested
         end
     end
 ```
 
-builtin 与外部 MCP 调用按原始 `ToolCallReq` 直接重试。`call_id` 和参数保持不变，运行实例使用新的 `job`。重试可能重复外部副作用，本设计不保证外部操作恰好执行一次。
+恢复运行态工具时，按当前路由核对输入并使用保存的业务参数重试。`Route.approval` 仅允许模型按次申请审批，不使运行态节点重新挂起；待审批节点仍按原状态重新发布审批请求。`call_id` 保持不变，运行实例使用新的 `job`。重试可能重复外部副作用，本设计不保证跨重启恰好执行一次。
 
 父节点领取结果后尚未完成自身 job 时，结果已存在父节点 `task_pending`，子节点 `delivered` 已为 `true`。恢复父节点只需重用当前输入，不再次向子节点索取结果。
 
@@ -462,15 +461,13 @@ builtin 与外部 MCP 调用按原始 `ToolCallReq` 直接重试。`call_id` 和
 
 任务构建失败与执行失败都通过 `Failed` 返回 Tree。当前输入和失败消息归档，节点进入 `Failed`；存在父任务关联时构造对应工具失败响应，避免父节点永久等待。
 
-带 job ID 的 `Completed`、`Failed`、`Partial` 和 `Suspended`，仅在节点为 `Running` 且 `node.job` 匹配时处理。已结束、取消或重试前的旧 job 事件不能覆盖新状态。
+带 job ID 的 `Completed`、`Failed` 和 `Partial`，仅在节点为 `Running` 且 `node.job` 匹配时处理。已结束、取消或重试前的旧 job 事件不能覆盖新状态。
 
 `Partial` 只发布增量通知，不提前归档输入，也不完成结果交付。
 
-### 暂停
+### 工具审批
 
-`Suspended` 保留 `task_pending`，清除当前 `job`，停止自动推进。显式 `Resume` 根据当前输入判断继续原执行还是继续工具等待。`Recovered` 不会自动解除暂停。
-
-暂停保留尚未结束的当前输入；取消则将当前输入及取消输出归档。
+`Suspended` 仅用于待审批工具节点。宿主订阅 `ApprovalRequested` 查看节点 ID、调用 ID 和实际参数，回复时回传同一节点 ID 与调用 ID。`approve(node, task_id)` 使用原输入启动一次，`deny(node, task_id, reason)` 不启动 job，直接向父节点交付工具错误。节点处于 `Suspended` 且 `task_id` 与保存的调用 ID 一致时才接受回复；已处理节点因相位不再是 `Suspended` 而忽略重复回复，调用 ID 不一致的回复同样被忽略。审批身份只由节点 ID 与调用 ID 决定，恢复前后相同的一对标识按同一待审批调用处理。取消待审批节点不产生 `Stop`。两种审批方法的成功返回表示事件已入队，后续状态通过订阅通知观察。
 
 ### 取消时序
 
@@ -508,7 +505,7 @@ sequenceDiagram
 
 原先混用 `pending` 时，取消需要从中取走当前工具请求与响应，并保留其他输入。采用本文的数据分离后，当前工具请求与响应位于 `task_pending`，取消消费该字段，整体保留后续 `pending`。当前实现不迁移旧数据中混入 `pending` 的在途工具消息；恢复数据必须符合新的字段职责。
 
-当前 `Abort` 入口对终态目标直接返回，因此不提供“对已结束父节点继续取消所有仍运行后代”的行为。`Aborted` 也不是永久禁用状态：后续 Enqueue、Resume 或恢复调度仍可能启动保留输入。
+当前 `Abort` 入口对终态目标直接返回，因此不提供对已结束父节点继续取消所有仍运行后代的行为。可接收后续输入的能力节点仍可按正常规则调度；一次工具调用的节点不接受新的执行参数。
 
 `AgentHandle::shutdown` 取消 Agent 和运行任务，不执行逐节点 `Abort` 归档，两者不能等同。若随后从保存的运行态节点恢复，仍按[恢复入口与判定](#恢复入口与判定)处理。
 
@@ -517,11 +514,11 @@ sequenceDiagram
 | 输入事件    | Tree 的主要行为                                    |
 | ----------- | -------------------------------------------------- |
 | `Enqueue`   | 追加 `pending`；节点允许执行时尝试开始新任务       |
-| `Resume`    | 显式解除暂停并尝试调度；其他状态按普通恢复调度处理 |
+| `Approve`   | 节点 ID 与调用 ID 匹配时启动待审批子节点           |
+| `Deny`      | 拒绝匹配的待审批子节点，不执行调用并返回错误结果   |
 | `Completed` | 校验 job，归档本次输入，进入工具等待或最终结束流程 |
 | `Failed`    | 校验有效执行，归档失败并参与首次交付               |
 | `Partial`   | 校验 job 后发布增量通知                            |
-| `Suspended` | 校验 job，保存当前输入并暂停                       |
 | `Abort`     | 后序取消目标子树，归档当前任务并产生停止效果       |
 | `Recovered` | 根据恢复字段重试、等待、交付或保持暂停             |
 
@@ -557,7 +554,7 @@ result 为空
 | 同文件的 `Node::take_result`                              | 一次性领取结果并永久设置 `delivered`         |
 | 同文件的 `Tree::restore`                                  | 覆盖全部节点、校正 ID、清除旧 job            |
 | [reduce.rs](core/agent/src/tree/reduce.rs) 的 `completed` | 区分工具链继续与最终结束                     |
-| 同文件的 `dispatch_tool_call`                             | 解析工具参数、生成子节点或直接错误响应       |
+| `plan.rs` 的 `build_plan`                                 | 解开模型信封并为各工具调用生成决定           |
 | 同文件的 `collect_results`                                | 将同步结果送入当前输入、后台结果送入后续输入 |
 | 同文件的 `resume`、`start_round`                          | 检查阻塞条件、准备当前输入并启动 job         |
 | 同文件的 `abort_node`、`reenter_parent_if_ready`          | 取消归档及未交付节点的父节点推进             |
@@ -583,4 +580,4 @@ cargo test -p wind-agent
 cargo test --workspace --no-fail-fast
 ```
 
-当前 MCP 任务仍存在“外部连接尚未接入”的实现限制；本文描述的是其节点生命周期与重试规则，不表示外部 MCP 通信已经实现。持久化和公开事件总线同样需按现有实现边界理解。
+Agent 通过 Mod 注册的调用方执行 MCP 工具，不负责实现网络传输、启动 MCP 服务或加载 JS 引擎。数据库持久化不在当前实现范围内。

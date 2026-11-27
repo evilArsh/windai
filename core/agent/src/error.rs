@@ -29,8 +29,8 @@ pub enum CoreError {
     #[error("the resource services are closed")]
     ResourcesClosed,
 
-    #[error("tool name conflict: {name}")]
-    ToolNameConflict { name: String },
+    #[error("route name conflict: {name}")]
+    RouteNameConflict { name: String },
 
     #[error("internal error: {0}")]
     Internal(String),

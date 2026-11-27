@@ -1,5 +1,5 @@
 use super::{TOOL_CALL_TIMEOUT, Task, TaskContext};
-use crate::tool::BuiltinCaller;
+use crate::router::Route;
 use crate::tree::event::Event;
 use serde_json::Value;
 use std::sync::Arc;
@@ -7,25 +7,17 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 use wind_ai::{Content, Message, Role};
 
-/// 进程内工具调用
 pub struct ToolCallJob {
     call_id: String,
-    caller: Arc<dyn BuiltinCaller>,
-    /// 工具参数
+    route: Arc<Route>,
     arguments: Value,
 }
 
 impl ToolCallJob {
-    pub fn new(call_id: String, caller: Arc<dyn BuiltinCaller>, arguments: Value) -> Self {
-        log::debug!(
-            "[New ToolCallJob]\ncall_id: {}\nname: {}\narguments: {}",
-            call_id,
-            caller.name(),
-            arguments
-        );
+    pub fn new(call_id: String, route: Arc<Route>, arguments: Value) -> Self {
         Self {
             call_id,
-            caller,
+            route,
             arguments,
         }
     }
@@ -37,30 +29,21 @@ impl Task for ToolCallJob {
         let node = ctx.node;
         let job = ctx.job;
 
-        log::debug!(
-            "[ToolCallJob]\ncall_id: {:?}, name: {:?}, arguments: {:?}",
-            self.caller.name(),
-            self.call_id,
-            self.arguments
-        );
-
         let Self {
             call_id,
-            caller,
+            route,
             arguments,
         } = *self;
-
-        let event = match timeout(TOOL_CALL_TIMEOUT, caller.call(arguments)).await {
+        let name = &route.name;
+        let event = match timeout(TOOL_CALL_TIMEOUT, route.call(arguments)).await {
             Ok(Ok(value)) => Event::Completed {
                 node,
                 job,
                 result: Message::new(Role::Tool, vec![Content::new_tool_result(call_id, value)]),
+                plan: Default::default(),
             },
             Ok(Err(error)) => {
-                log::error!(
-                    "[ToolCallJob] tool {} failed on node {node} job {job}: {error}",
-                    caller.name()
-                );
+                log::error!("tool {name} failed on node {node} job {job}: {error}");
                 Event::Failed {
                     node,
                     job: Some(job),
@@ -68,10 +51,7 @@ impl Task for ToolCallJob {
                 }
             }
             Err(_) => {
-                let error = format!(
-                    "tool {} timed out after {TOOL_CALL_TIMEOUT:?}",
-                    caller.name()
-                );
+                let error = format!("tool {name} timed out after {TOOL_CALL_TIMEOUT:?}");
                 log::error!("[ToolCallJob] {error} on node {node} job {job}");
                 Event::Failed {
                     node,

@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 pub mod dsocr;
 pub mod llm;
-pub mod mcpcall;
+mod rule;
 pub mod toolcall;
 
 /// 单次工具调用的最长等待时间

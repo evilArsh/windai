@@ -1,5 +1,7 @@
 use super::{JobId, NodeId, Phase};
 use crate::block::BlockDelta;
+use crate::tool::plan::ToolPlan;
+use serde_json::Value;
 use wind_ai::Message;
 
 /// 对外事件
@@ -8,6 +10,12 @@ pub enum TreeEvent {
     NodeCreated {
         node: NodeId,
         parent: Option<NodeId>,
+    },
+    ApprovalRequested {
+        node: NodeId,
+        task_id: String,
+        route: String,
+        args: Value,
     },
     PhaseChanged {
         node: NodeId,
@@ -33,21 +41,24 @@ pub enum Event {
         node: Option<NodeId>,
         input: Message,
     },
-    Resume {
+    Approve {
         node: NodeId,
+        task_id: String,
+    },
+    Deny {
+        node: NodeId,
+        task_id: String,
+        reason: String,
     },
     Abort {
         node: NodeId,
     },
 
-    Suspended {
-        node: NodeId,
-        job: JobId,
-    },
     Completed {
         node: NodeId,
         job: JobId,
         result: Message,
+        plan: ToolPlan,
     },
     Failed {
         node: NodeId,
@@ -70,9 +81,9 @@ impl Event {
     pub fn node(&self) -> Option<NodeId> {
         match self {
             Event::Enqueue { node, .. } => *node,
-            Event::Resume { node, .. }
-            | Event::Abort { node, .. }
-            | Event::Suspended { node, .. }
+            Event::Abort { node, .. }
+            | Event::Approve { node, .. }
+            | Event::Deny { node, .. }
             | Event::Completed { node, .. }
             | Event::Failed { node, .. }
             | Event::Partial { node, .. }
