@@ -27,7 +27,11 @@ pub fn ds_llm_flow_route() -> Vec<Route> {
                     base_url: env("TEST_BASE_URL"),
                     api_key: env("TEST_KEY"),
                     endpoint: Some(env("TEST_ENDPOINT")),
-                    config: Some(config(json!({"stream":env("TEST_STREAM") == "true"}))),
+                    config: Some(config(json!({
+                        "stream": env("TEST_STREAM") == "true",
+                        "reasoning": {"effort": "high"}
+                    }))),
+                    // {"reasoning": {"effort": "none/low/high/max"}}
                     rule_str: None,
                 },
             )
