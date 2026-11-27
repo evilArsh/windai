@@ -24,18 +24,9 @@ pub struct ChatCompletionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<bool>,
     /// 聊天完成中可以生成的最大 token 数量
-    ///
-    /// OpenAI 弃用[max_tokens]并改用该字段
-    /// # TODO
-    /// 适配器调整
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_completion_tokens: Option<i32>,
     /// 聊天完成中可以生成的最大 token 数量
-    ///
-    /// OpenAI 已弃用，使用[Self::max_completion_tokens]
-    /// 国内模型使用该字段
-    /// # TODO
-    /// 适配器调整
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<i32>,
     /// Hash<String, String>
@@ -71,16 +62,6 @@ pub struct ChatCompletionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_options: Option<PromptCacheOptions>,
     /// 开启推理模式
-    ///
-    /// TODO:
-    /// DeepSeek 中需要转换为
-    /// ```json
-    /// {thinking:{type:"enabled"|"disabled"}}
-    /// ```
-    ///Siliconflow 中为
-    /// ```json
-    /// {enable_thinking:boolean}
-    /// ```
     ///
     /// OpenAI 中可选值为[none], [minimal], [low], [medium], [high],[xhigh],[max]
     #[serde(skip_serializing_if = "Option::is_none")]
