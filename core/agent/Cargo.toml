@@ -7,12 +7,7 @@ repository.workspace = true
 
 [dependencies]
 wind-ai = { path = "../ai" }
-# wind-event = { path = "../event" }
 wind-rule = { path = "../rule" }
-# wind-storage = { path = "../storage" }
-# wind-mod = { path = "../mod" }
-# wind-mcp = { path = "../mcp" }
-# wind-script = { path = "../script" }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }

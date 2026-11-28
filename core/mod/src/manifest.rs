@@ -1,0 +1,353 @@
+use crate::error::{ModError, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Component, Path};
+use url::Url;
+
+/// 清单文件名
+pub const MOD_MANIFEST: &str = "mod.json";
+/// 默认的 mcp 子根目录
+pub const MOD_MCP_DIR: &str = "./mcp";
+/// 默认的 skills 子根目录
+pub const MOD_SKILLS_DIR: &str = "./skills";
+/// 默认的 prompts 子根目录
+pub const MOD_PROMPTS_DIR: &str = "./prompts";
+/// 可作为 prompt 读取的扩展名
+pub const MOD_PROMPT_EXTS: [&str; 3] = ["md", "txt", "html"];
+
+/// 名字的字符集为 `^[a-z][a-z0-9_-]{1,62}$`
+const NAME_HINT: &str = "must start with a lowercase letter and hold 2 to 63 characters from \
+                         lowercase letters, digits, underscores and hyphens";
+/// 标识符的字符集为 `^[a-zA-Z_][a-zA-Z0-9_-]{0,62}$`
+const SYMBOL_HINT: &str = "must start with a letter or an underscore and hold at most 63 \
+                           letters, digits, underscores or hyphens";
+/// 命令行的每个词都不能向上跳出所在目录
+const COMMAND_HINT: &str = "must not contain a `..` path component";
+const MAX_DESCRIPTION_LEN: usize = 500;
+const MIN_URL_LEN: usize = 8;
+
+/// The manifest read from `mod.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    /// Unique mod name, matching `^[a-z][a-z0-9_-]{1,62}$`.
+    #[schemars(regex(pattern = "^[a-z][a-z0-9_-]{1,62}$"), length(min = 2, max = 63))]
+    pub name: String,
+    /// Monotonically increasing version, at least 1.
+    #[schemars(range(min = 1))]
+    pub version: u32,
+    /// Human readable description, at most 500 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Sub-root holding skills, relative to the mod directory.
+    #[serde(default = "default_skills")]
+    pub skills: SubRoot,
+    /// Sub-root holding prompts, relative to the mod directory.
+    #[serde(default = "default_prompts")]
+    pub prompts: SubRoot,
+    /// Sub-root holding mcp servers, relative to the mod directory.
+    #[serde(default = "default_mcp")]
+    pub mcp: SubRoot,
+    /// MCP servers started for this mod.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_servers: BTreeMap<String, McpServer>,
+}
+
+/// A relative path inside the mod directory. Absolute paths and `..` are rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(try_from = "String")]
+pub struct SubRoot(String);
+
+impl SubRoot {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for SubRoot {
+    type Error = String;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        let inside = !value.is_empty()
+            && Path::new(&value)
+                .components()
+                .all(|component| matches!(component, Component::CurDir | Component::Normal(_)));
+        if inside {
+            Ok(Self(value))
+        } else {
+            Err(format!(
+                "{value:?} is not a relative path inside the mod directory"
+            ))
+        }
+    }
+}
+
+/// One MCP server declared in `mod.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpServer {
+    /// Command line whose first word is the program; a word starting with `./` is a file under
+    /// `<mcp>/<server name>/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Extra arguments appended after the words of `command`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Absolute URL of a streamable http server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+impl Manifest {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let manifest: Manifest = serde_json::from_str(raw)
+            .map_err(|error| ModError::ManifestShape(error.to_string()))?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        check(name_ok(&self.name), "name", NAME_HINT)?;
+        check(
+            self.version >= 1,
+            "version",
+            "must be an integer greater than zero",
+        )?;
+        if let Some(description) = &self.description {
+            check(
+                description.chars().count() <= MAX_DESCRIPTION_LEN,
+                "description",
+                format!("must be at most {MAX_DESCRIPTION_LEN} characters"),
+            )?;
+        }
+        for (key, server) in &self.mcp_servers {
+            let field = format!("mcp_servers.{key}");
+            check(symbol_ok(key), &field, SYMBOL_HINT)?;
+            match (&server.command, &server.url) {
+                (Some(command), None) => {
+                    check(
+                        command.split_whitespace().next().is_some(),
+                        format!("{field}.command"),
+                        "must name a program",
+                    )?;
+                    for word in command.split_whitespace() {
+                        check(path_word_ok(word), format!("{field}.command"), COMMAND_HINT)?;
+                    }
+                    for word in &server.args {
+                        check(path_word_ok(word), format!("{field}.args"), COMMAND_HINT)?;
+                    }
+                }
+                (None, Some(url)) => {
+                    check(url.len() >= MIN_URL_LEN, &field, "the url is too short")?;
+                    check(
+                        Url::parse(url).is_ok(),
+                        &field,
+                        "the url is not a valid absolute uri",
+                    )?;
+                    check(
+                        server.args.is_empty(),
+                        &field,
+                        "a remote server must not declare args",
+                    )?;
+                }
+                _ => {
+                    return Err(ModError::ManifestField {
+                        field,
+                        reason: "exactly one of command or url must be given".to_string(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_skills() -> SubRoot {
+    SubRoot(MOD_SKILLS_DIR.to_owned())
+}
+
+fn default_prompts() -> SubRoot {
+    SubRoot(MOD_PROMPTS_DIR.to_owned())
+}
+
+fn default_mcp() -> SubRoot {
+    SubRoot(MOD_MCP_DIR.to_owned())
+}
+
+fn check(ok: bool, field: impl ToString, reason: impl ToString) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(ModError::ManifestField {
+            field: field.to_string(),
+            reason: reason.to_string(),
+        })
+    }
+}
+
+fn name_ok(value: &str) -> bool {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() => {}
+        _ => return false,
+    }
+    (2..=63).contains(&value.len())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+fn symbol_ok(value: &str) -> bool {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    value.len() <= 63
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn path_word_ok(value: &str) -> bool {
+    !value.is_empty()
+        && !Path::new(value)
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Manifest, McpServer};
+    use crate::error::ModError;
+    use std::collections::BTreeMap;
+
+    fn manifest(raw: &str) -> Manifest {
+        Manifest::parse(raw).expect("parse the manifest")
+    }
+
+    fn server(command: Option<&str>, args: &[&str], url: Option<&str>) -> McpServer {
+        McpServer {
+            command: command.map(str::to_owned),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            url: url.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn omitted_sub_roots_take_the_defaults() {
+        let manifest = manifest(r#"{"name":"demo","version":1}"#);
+        assert_eq!(manifest.skills.as_str(), "./skills");
+        assert_eq!(manifest.prompts.as_str(), "./prompts");
+        assert_eq!(manifest.mcp.as_str(), "./mcp");
+        assert!(manifest.mcp_servers.is_empty());
+        assert_eq!(manifest.description, None);
+    }
+
+    #[test]
+    fn invalid_names_are_rejected() {
+        for name in ["", "Demo", "1demo", "d", "demo.x", "demo!"] {
+            let raw = format!(r#"{{"name":"{name}","version":1}}"#);
+            assert!(Manifest::parse(&raw).is_err(), "{name} must be rejected");
+        }
+    }
+
+    #[test]
+    fn a_version_below_one_is_rejected() {
+        let result = Manifest::parse(r#"{"name":"demo","version":0}"#);
+        assert!(matches!(result, Err(ModError::ManifestField { .. })));
+    }
+
+    #[test]
+    fn a_long_description_is_rejected() {
+        let description = "x".repeat(501);
+        let raw = format!(r#"{{"name":"demo","version":1,"description":"{description}"}}"#);
+        assert!(Manifest::parse(&raw).is_err());
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let result = Manifest::parse(r#"{"name":"demo","version":1,"dependencies":{}}"#);
+        assert!(matches!(result, Err(ModError::ManifestShape(_))));
+    }
+
+    #[test]
+    fn a_sub_root_must_stay_inside_the_mod_directory() {
+        for sub_root in ["../skills", "/skills", "skills/../..", ""] {
+            let raw = format!(r#"{{"name":"demo","version":1,"skills":"{sub_root}"}}"#);
+            let result = Manifest::parse(&raw);
+            assert!(
+                matches!(result, Err(ModError::ManifestShape(_))),
+                "{sub_root} must be rejected"
+            );
+        }
+        let raw = r#"{"name":"demo","version":1,"skills":"./shared/skills"}"#;
+        assert_eq!(manifest(raw).skills.as_str(), "./shared/skills");
+    }
+
+    #[test]
+    fn a_mcp_server_needs_exactly_one_of_command_and_url() {
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "both".to_string(),
+            server(Some("node"), &[], Some("https://a/b")),
+        );
+        let mut raw = manifest(r#"{"name":"demo","version":1}"#);
+        raw.mcp_servers = servers;
+        assert!(raw.validate().is_err());
+
+        let mut servers = BTreeMap::new();
+        servers.insert("neither".to_string(), server(None, &[], None));
+        let mut raw = manifest(r#"{"name":"demo","version":1}"#);
+        raw.mcp_servers = servers;
+        assert!(raw.validate().is_err());
+    }
+
+    #[test]
+    fn a_remote_server_must_not_declare_args() {
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "remote".to_string(),
+            server(None, &["--port"], Some("https://a/sse")),
+        );
+        let mut raw = manifest(r#"{"name":"demo","version":1}"#);
+        raw.mcp_servers = servers;
+        assert!(raw.validate().is_err());
+    }
+
+    #[test]
+    fn an_invalid_url_is_rejected() {
+        let mut servers = BTreeMap::new();
+        servers.insert("remote".to_string(), server(None, &[], Some("not a url")));
+        let mut raw = manifest(r#"{"name":"demo","version":1}"#);
+        raw.mcp_servers = servers;
+        assert!(raw.validate().is_err());
+    }
+
+    #[test]
+    fn command_words_must_not_climb_out_of_the_server_directory() {
+        for args in [&["../x"][..], &["./a/../../x"][..]] {
+            let mut servers = BTreeMap::new();
+            servers.insert("fetch".to_string(), server(Some("node"), args, None));
+            let mut raw = manifest(r#"{"name":"demo","version":1}"#);
+            raw.mcp_servers = servers;
+            assert!(raw.validate().is_err(), "{args:?} must be rejected");
+        }
+
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "fetch".to_string(),
+            server(Some("node"), &["./index.js"], None),
+        );
+        let mut raw = manifest(r#"{"name":"demo","version":1}"#);
+        raw.mcp_servers = servers;
+        assert!(raw.validate().is_ok());
+    }
+
+    #[test]
+    fn a_mcp_server_name_must_be_a_symbol() {
+        let mut servers = BTreeMap::new();
+        servers.insert("mcp fetch".to_string(), server(Some("node"), &[], None));
+        let mut raw = manifest(r#"{"name":"demo","version":1}"#);
+        raw.mcp_servers = servers;
+        assert!(raw.validate().is_err());
+    }
+}

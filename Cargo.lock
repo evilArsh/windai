@@ -3483,6 +3483,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wind-mod"
+version = "0.3.0"
+dependencies = [
+ "log",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "url",
+ "wind-mcp",
+ "yaml-rust2",
+]
+
+[[package]]
 name = "wind-rule"
 version = "0.3.0"
 dependencies = [
