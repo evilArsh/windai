@@ -678,7 +678,7 @@ mod tests {
 
     #[test]
     fn recovered_approval_republishes_stored_args_and_launches_exactly_once() {
-        let (mut tree, root, child) = held_tree();
+        let (tree, root, child) = held_tree();
         let mut restored = Tree::new();
         restored.restore(tree.nodes.into_values().collect());
         assert!(restored.reduce(Event::Recovered { node: root }).is_empty());

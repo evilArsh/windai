@@ -29,7 +29,11 @@ pub fn ds_llm_flow_route() -> Vec<Route> {
                     endpoint: Some(env("TEST_ENDPOINT")),
                     config: Some(config(json!({
                         "stream": env("TEST_STREAM") == "true",
-                        "reasoning": {"effort": "high"}
+                        "reasoning": {"effort": "high"},
+                        // "tools": [
+                        //     {"type": "deepseek_web_search", "name": "deepseek_web_search"},
+                        //     {"type": "deepseek_read_url", "name": "deepseek_read_url"}
+                        // ],
                     }))),
                     // {"reasoning": {"effort": "none/low/high/max"}}
                     rule_str: None,
