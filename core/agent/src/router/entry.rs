@@ -106,20 +106,21 @@ impl Route {
         description: impl Into<String>,
         model: Model,
     ) -> Self {
-        Self::new(
-            name.into(),
-            description.into(),
-            RouteKind::Capability(model),
-        )
+        Self {
+            fork: true,
+            ..Self::new(
+                name.into(),
+                description.into(),
+                RouteKind::Capability(model),
+            )
+        }
     }
 
     pub fn builtin(caller: Arc<dyn BuiltinCaller>) -> Self {
-        let mode = caller.mode();
-        let fork = caller.fork();
         let input = ToolInput::new(caller.parameters());
         Self {
-            mode,
-            fork,
+            mode: true,
+            fork: false,
             ..Self::new(
                 caller.name().to_owned(),
                 caller.description().to_owned(),
@@ -129,13 +130,11 @@ impl Route {
     }
 
     pub fn mcp(spec: Spec, caller: Arc<dyn McpCaller>) -> Self {
-        let mode = caller.mode();
-        let fork = caller.fork();
         let tool = spec.name.clone();
         let input = ToolInput::new(spec.parameters.map(Into::into));
         Self {
-            mode,
-            fork,
+            mode: true,
+            fork: false,
             ..Self::new(
                 spec.name,
                 spec.description,

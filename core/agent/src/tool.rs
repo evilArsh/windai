@@ -16,16 +16,6 @@ pub trait BuiltinCaller: Send + Sync {
     fn description(&self) -> &str;
     fn parameters(&self) -> Option<Value>;
     async fn call(&self, arguments: Value) -> Result<Value>;
-
-    /// 是否允许智能选择运行模式
-    fn mode(&self) -> bool {
-        true
-    }
-
-    /// 是否允许 fork 父 Agent 上下文
-    fn fork(&self) -> bool {
-        false
-    }
 }
 
 /// mcp 工具
@@ -33,18 +23,7 @@ pub trait BuiltinCaller: Send + Sync {
 pub trait McpCaller: Send + Sync {
     /// 返回值成为工具结果内容
     async fn call(&self, name: &str, arguments: Value) -> Result<Value>;
-
     async fn list_tools(&self) -> Result<Vec<Spec>>;
-
-    /// 是否允许智能选择运行模式
-    fn mode(&self) -> bool {
-        true
-    }
-
-    /// 是否允许 fork 父 Agent 上下文
-    fn fork(&self) -> bool {
-        false
-    }
 }
 
 #[async_trait]
