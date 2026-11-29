@@ -274,8 +274,19 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool::{ModRuntime, Spec};
     use crate::tree::Phase;
+    use serde_json::Value;
     use wind_ai::{AdapterType, Content, Model, Role};
+
+    struct NoMod;
+
+    #[async_trait::async_trait]
+    impl ModRuntime for NoMod {
+        async fn call(&self, _: &str, _: &str, _: Value) -> Result<Value> {
+            unreachable!("the route must not execute")
+        }
+    }
 
     fn options() -> AgentOptions {
         AgentOptions {
@@ -462,7 +473,6 @@ mod tests {
 
     #[tokio::test]
     async fn restoring_a_running_call_does_not_request_approval_again() {
-        use crate::tool::Spec;
         let mut options = options();
         options
             .router
@@ -476,7 +486,7 @@ mod tests {
             },
             "files",
             "read",
-            None,
+            Arc::new(NoMod),
         );
         protected.approval = true;
         options

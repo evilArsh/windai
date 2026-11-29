@@ -61,7 +61,7 @@ pub enum RouteKind {
         input: ToolInput,
     },
     Mod {
-        runtime: Option<Arc<dyn ModRuntime>>,
+        runtime: Arc<dyn ModRuntime>,
         module: String,
         function: String,
         input: ToolInput,
@@ -161,7 +161,7 @@ impl Route {
         spec: Spec,
         module: impl Into<String>,
         function: impl Into<String>,
-        runtime: Option<Arc<dyn ModRuntime>>,
+        runtime: Arc<dyn ModRuntime>,
     ) -> Self {
         Self::new(
             spec.name,
@@ -256,14 +256,11 @@ impl Route {
             RouteKind::Builtin { caller, .. } => caller.call(arguments).await,
             RouteKind::Mcp { caller, tool, .. } => caller.call(tool, arguments).await,
             RouteKind::Mod {
-                runtime: Some(runtime),
+                runtime,
                 module,
                 function,
                 ..
             } => runtime.call(module, function, arguments).await,
-            RouteKind::Mod { runtime: None, .. } => {
-                Err(CoreError::Internal("Mod runtime is not implemented".into()))
-            }
             RouteKind::Capability(_) => Err(CoreError::Internal(
                 "capability cannot execute a JSON tool call".into(),
             )),

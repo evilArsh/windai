@@ -58,7 +58,7 @@ fn missing_resource_directories_yield_empty_lists() {
 }
 
 #[test]
-fn skills_carry_their_metadata_and_absolute_directory() {
+fn skills_carry_their_metadata_and_absolute_file_path() {
     let (tmp, package) = package(r#"{"name":"demo","version":1}"#);
     let direct = tmp.path().join("skills").join("alpha");
     write(
@@ -76,9 +76,15 @@ fn skills_carry_their_metadata_and_absolute_directory() {
     assert_eq!(skills[0].name, "alpha");
     assert_eq!(skills[0].description, "first skill");
     assert_eq!(skills[0].license.as_deref(), Some("MIT"));
-    assert_eq!(skills[0].skill_dir, canonical(&direct).to_string_lossy());
+    assert_eq!(
+        skills[0].path,
+        canonical(&direct.join("SKILL.md")).to_string_lossy()
+    );
     assert_eq!(skills[1].name, "beta");
-    assert_eq!(skills[1].skill_dir, canonical(&nested).to_string_lossy());
+    assert_eq!(
+        skills[1].path,
+        canonical(&nested.join("SKILL.md")).to_string_lossy()
+    );
 }
 
 #[test]

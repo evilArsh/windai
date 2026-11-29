@@ -18,8 +18,8 @@ const COMPATIBILITY_MAX: usize = 500;
 /// Metadata of one skill, read from the frontmatter of its `SKILL.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct SkillsMeta {
-    /// Absolute path of the directory holding `SKILL.md`.
-    pub skill_dir: String,
+    /// Absolute path of `SKILL.md`.
+    pub path: String,
     /// At most 64 characters.
     pub name: String,
     /// At most 1024 characters.
@@ -93,7 +93,7 @@ fn from_dir(dir: &Path) -> std::result::Result<SkillsMeta, SkillError> {
         fs::read_to_string(&skill_file).map_err(|error| SkillError::Io(error.to_string()))?;
     let frontmatter = extract_frontmatter(&content)?;
     let mut meta = parse_frontmatter(&frontmatter)?;
-    meta.skill_dir = fs::canonicalize(dir)
+    meta.path = fs::canonicalize(&skill_file)
         .map_err(|error| SkillError::Io(error.to_string()))?
         .to_string_lossy()
         .into_owned();
@@ -120,7 +120,7 @@ fn parse_frontmatter(frontmatter: &str) -> std::result::Result<SkillsMeta, Skill
     }
 
     Ok(SkillsMeta {
-        skill_dir: String::new(),
+        path: String::new(),
         name: truncate(name, NAME_MAX),
         description: truncate(description, DESCRIPTION_MAX),
         license: get_str(hash, "license").map(str::to_string),
@@ -216,9 +216,9 @@ mod tests {
             Some("wind")
         );
         assert_eq!(
-            meta.skill_dir,
-            fs::canonicalize(&dir)
-                .expect("canonicalize the skill dir")
+            meta.path,
+            fs::canonicalize(dir.join("SKILL.md"))
+                .expect("canonicalize the skill file")
                 .to_string_lossy()
         );
     }

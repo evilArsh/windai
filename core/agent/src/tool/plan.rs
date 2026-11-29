@@ -135,9 +135,19 @@ fn capability_input(params: Value) -> Result<Vec<Content>> {
 mod tests {
     use super::*;
     use crate::router::{Route, RouteSource};
-    use crate::tool::Spec;
-    use serde_json::json;
+    use crate::tool::{ModRuntime, Spec};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
     use wind_ai::{AdapterType, Model, Role};
+
+    struct NoMod;
+
+    #[async_trait::async_trait]
+    impl ModRuntime for NoMod {
+        async fn call(&self, _: &str, _: &str, _: Value) -> Result<Value> {
+            unreachable!("the route must not execute")
+        }
+    }
 
     fn router() -> Router {
         let mut router = Router::new("chat");
@@ -164,7 +174,7 @@ mod tests {
                 },
                 "module",
                 name,
-                None,
+                Arc::new(NoMod),
             )
         };
         let mut read = route("read");

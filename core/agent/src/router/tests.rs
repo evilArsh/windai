@@ -26,7 +26,7 @@ fn js(name: &str, module: &str, schema: Value) -> Route {
         },
         module,
         name,
-        None,
+        Arc::new(Local),
     )
 }
 
@@ -246,7 +246,7 @@ async fn builtin_and_js_execute_the_same_business_arguments_after_override() {
         },
         "local",
         "invoke",
-        Some(Arc::new(Local)),
+        Arc::new(Local),
     );
     router.replace(source.clone(), vec![entry]).unwrap();
     let mut router = Arc::new(router);
@@ -369,7 +369,7 @@ async fn one_mod_owns_mcp_and_js_and_uses_the_registered_remote_name() {
         matches!(execute(&router, "alias", nested.clone()).await, Event::Completed { node:3, job:7, result, plan } if plan.calls.is_empty() && result == Message::new(Role::Tool, vec![Content::new_tool_result("id", json!(["read", nested]))]))
     );
     assert!(
-        matches!(execute(&router, "view", Value::Null).await, Event::Failed { node:3, job:Some(7), error } if error.contains("Mod runtime"))
+        matches!(execute(&router, "view", Value::Null).await, Event::Completed { node:3, job:7, result, plan } if plan.calls.is_empty() && result == Message::new(Role::Tool, vec![Content::new_tool_result("id", json!(["module", "view", Value::Null]))]))
     );
     assert!(
         router
