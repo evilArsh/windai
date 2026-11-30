@@ -1,5 +1,6 @@
 use super::error::{CoreError, Result};
 use super::jobs::{Task, dsocr::DsOcrJob, llm::LlmJob, toolcall::ToolCallJob};
+use super::prompt;
 use super::tools::{
     BuiltinContext, BuiltinHost, ModHost, Tool, ToolHost, check_name, stored_call, stored_request,
 };
@@ -7,7 +8,7 @@ use crate::tree::Node;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use wind_ai::{Adapter, Content, Model, Tools, adapter_of};
+use wind_ai::{Adapter, Content, Message, Model, Tools, adapter_of};
 
 /// 一次模型请求的入口
 #[derive(Clone)]
@@ -197,6 +198,21 @@ impl Router {
         fallback
     }
 
+    /// contexts 为空且路由是 Chat 能力时, 首轮请求前写入的 System 消息
+    pub(crate) fn system_message(&self, node: &Node) -> Option<Message> {
+        if !node.contexts().is_empty() {
+            return None;
+        }
+        let Resolved::Capability(capability) = self.resolve(node.route()?)? else {
+            return None;
+        };
+        if !matches!(adapter_of(capability.model.adapter), Adapter::Chat(_)) {
+            return None;
+        }
+        let module = self.module.as_deref()?;
+        prompt::system_message(module.prompts(), module.skills())
+    }
+
     pub(crate) async fn call(&self, name: &str, params: Value) -> Result<Value> {
         match self.resolve(name) {
             Some(Resolved::Builtin(host, _)) => host.call(name, params).await,
@@ -304,4 +320,113 @@ impl<'a> Resolved<'a> {
 
 fn conflict(name: &str) -> CoreError {
     CoreError::Denied(format!("builtin and capability both declare tool {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Capability, Router};
+    use crate::tools::{BuiltinHost, ModHost, Skill, Tool, ToolHost};
+    use crate::tree::{Node, Phase};
+    use async_trait::async_trait;
+    use serde_json::Value;
+    use std::sync::Arc;
+    use wind_ai::{AdapterType, Model, Role};
+
+    struct Mod;
+
+    #[async_trait]
+    impl ToolHost for Mod {
+        async fn call(&self, _: &str, _: Value) -> crate::error::Result<Value> {
+            unreachable!("the host only provides skills")
+        }
+
+        fn list_tools(&self) -> Vec<Tool> {
+            Vec::new()
+        }
+
+        fn get(&self, _: &str) -> Option<&Tool> {
+            None
+        }
+    }
+
+    impl ModHost for Mod {
+        fn skills(&self) -> Vec<Skill> {
+            vec![Skill {
+                name: "alpha".into(),
+                description: "does things".into(),
+                path: "/skills/alpha/SKILL.md".into(),
+                source: None,
+                license: None,
+                compatibility: None,
+                metadata: None,
+                allowed_tools: None,
+            }]
+        }
+
+        fn prompts(&self) -> Vec<String> {
+            vec!["mod prompt".into()]
+        }
+    }
+
+    fn capability(name: &str, adapter: AdapterType) -> Capability {
+        Capability {
+            name: name.into(),
+            description: format!("{name} capability"),
+            model: Model::new("model", adapter, "http://localhost", "key"),
+        }
+    }
+
+    fn node(route: &str) -> Node {
+        let mut node = Node::new(1, None, Phase::Running);
+        node.set_route(Some(route.into()));
+        node
+    }
+
+    fn router() -> Router {
+        let mut router = Router::new();
+        router
+            .capability(capability("chat", AdapterType::OpenAICompletion))
+            .unwrap()
+            .capability(capability("ocr", AdapterType::DeepSeekOcr))
+            .unwrap()
+            .builtin(Some(BuiltinHost::new()))
+            .module(Some(Arc::new(Mod)));
+        router
+    }
+
+    #[test]
+    fn an_empty_node_opens_its_chat_request_with_the_mod_message() {
+        let router = router();
+        let mut node = node("chat");
+        let message = router
+            .system_message(&node)
+            .expect("build the system message");
+        assert_eq!(message.role, Role::System);
+        let text = message
+            .content
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+        assert!(text.starts_with("mod prompt\n\n"));
+        assert!(text.contains("name: alpha"));
+
+        node.push_context(message);
+        assert!(router.system_message(&node).is_none());
+    }
+
+    #[test]
+    fn tools_and_ocr_routes_get_no_system_message() {
+        let router = router();
+        assert!(router.system_message(&node("fs_read")).is_none());
+        assert!(router.system_message(&node("ocr")).is_none());
+    }
+
+    #[test]
+    fn a_chat_capability_without_a_module_gets_no_system_message() {
+        let mut router = Router::new();
+        router
+            .capability(capability("chat", AdapterType::OpenAICompletion))
+            .unwrap();
+        assert!(router.system_message(&node("chat")).is_none());
+    }
 }

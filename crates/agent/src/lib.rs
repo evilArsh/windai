@@ -1,6 +1,7 @@
 pub mod block;
 pub mod error;
 pub mod handler;
+mod prompt;
 pub mod router;
 pub mod tools;
 pub mod tree;

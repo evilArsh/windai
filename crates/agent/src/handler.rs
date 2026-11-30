@@ -251,6 +251,7 @@ impl Agent {
                 error: format!("Launch failed, job_id of {node_id} not found"),
             }];
         };
+        // 根节点选择默认route
         if node.parent().is_none() && node.route().is_none() {
             let Some(route) = self.router.pick_route() else {
                 return vec![Event::Failed {
@@ -263,6 +264,19 @@ impl Agent {
                 node.set_route(Some(route));
             }
         }
+
+        // 注入skills,prompts
+        // todo: 移出 event loop
+        let opening = self
+            .tree
+            .node(node_id)
+            .and_then(|node| self.router.system_message(node));
+        if let Some(message) = opening
+            && let Some(node) = self.tree.node_mut(node_id)
+        {
+            node.push_context(message);
+        }
+
         let Some(node) = self.tree.node(node_id) else {
             return vec![];
         };
@@ -632,6 +646,32 @@ mod tests {
             .expect("clear the module");
         let skills = blocking_call(&agent, "skills_list");
         assert_eq!(skills["skills"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_first_llm_job_stores_the_mod_system_message_in_contexts() {
+        let mut options = options();
+        options
+            .router
+            .capability(capability("chat"))
+            .unwrap()
+            .module(Some(Arc::new(NoSkills)));
+        let (mut agent, _) = Agent::new(options);
+        agent.apply(Event::Enqueue {
+            node: None,
+            input: Message::new(Role::User, vec![Content::new_text("hi")]),
+        });
+        let root = agent.tree.root().unwrap();
+        let contexts = agent.tree.node(root).unwrap().contexts();
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].role, Role::System);
+        assert!(
+            contexts[0]
+                .content
+                .iter()
+                .any(|content| content.to_string().contains("description: skill a"))
+        );
+        agent.jobs.shutdown();
     }
 
     fn blocking_call(agent: &Agent, name: &str) -> Value {
