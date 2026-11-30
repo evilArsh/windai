@@ -3,8 +3,8 @@ use super::{
     event::{Effect, Event, TreeEvent},
     has_tool_calls,
 };
-use crate::tool::plan::{CallDecision, PlannedCall, ToolPlan};
-use crate::tool::stored_request;
+use crate::tools::plan::{CallDecision, PlannedCall, ToolPlan};
+use crate::tools::stored_request;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use wind_ai::{Content, Message, Role};
@@ -524,7 +524,7 @@ fn background_marker(node_id: NodeId, call_id: &str, status: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool::Mode;
+    use crate::tools::Mode;
 
     fn text(value: &str) -> Message {
         Message::new(Role::User, vec![Content::new_text(value)])

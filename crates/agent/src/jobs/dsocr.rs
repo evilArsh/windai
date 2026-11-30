@@ -1,6 +1,6 @@
 use super::rule::{apply_rules_to_content, rules_of};
 use super::{Lines, Task, TaskContext};
-use crate::tool::plan::ToolPlan;
+use crate::tools::plan::ToolPlan;
 use crate::tree::event::Event;
 use tokio::sync::mpsc;
 use wind_ai::{Content, Model, Ocr};

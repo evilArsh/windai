@@ -1,6 +1,6 @@
 use super::error::{CoreError, Result};
 use super::jobs::{Task, dsocr::DsOcrJob, llm::LlmJob, toolcall::ToolCallJob};
-use super::tool::{stored_call, stored_request};
+use super::tools::{stored_call, stored_request};
 use crate::tree::Node;
 pub use entry::{Route, RouteKind, RouteSource};
 use std::collections::{BTreeMap, HashSet};

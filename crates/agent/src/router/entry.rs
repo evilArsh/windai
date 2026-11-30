@@ -1,6 +1,6 @@
 use crate::error::{CoreError, Result};
 use crate::jobs::TOOL_CALL_TIMEOUT;
-use crate::tool::{BuiltinCaller, McpCaller, ModRuntime, Spec, arguments_schema, check_name};
+use crate::tools::{BuiltinCaller, McpCaller, ModRuntime, Spec, arguments_schema, check_name};
 use jsonschema::Validator;
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};

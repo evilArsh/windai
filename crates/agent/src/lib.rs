@@ -2,7 +2,7 @@ pub mod block;
 pub mod error;
 pub mod handler;
 pub mod router;
-pub mod tool;
+pub mod tools;
 pub mod tree;
 
 mod jobs;

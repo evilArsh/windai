@@ -1,7 +1,7 @@
 use super::*;
 use crate::jobs::TaskContext;
-use crate::tool::Spec;
-use crate::tool::{BuiltinCaller, McpCaller, ModRuntime};
+use crate::tools::Spec;
+use crate::tools::{BuiltinCaller, McpCaller, ModRuntime};
 use crate::tree::event::Event;
 use crate::tree::{Node, Phase};
 use serde_json::{Value, json};

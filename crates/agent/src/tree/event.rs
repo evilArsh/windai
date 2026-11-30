@@ -1,6 +1,6 @@
 use super::{JobId, NodeId, Phase};
 use crate::block::BlockDelta;
-use crate::tool::plan::ToolPlan;
+use crate::tools::plan::ToolPlan;
 use serde_json::Value;
 use wind_ai::Message;
 

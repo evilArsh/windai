@@ -274,7 +274,7 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool::{ModRuntime, Spec};
+    use crate::tools::{ModRuntime, Spec};
     use crate::tree::Phase;
     use serde_json::Value;
     use wind_ai::{AdapterType, Content, Model, Role};

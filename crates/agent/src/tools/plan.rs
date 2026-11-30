@@ -135,7 +135,7 @@ fn capability_input(params: Value) -> Result<Vec<Content>> {
 mod tests {
     use super::*;
     use crate::router::{Route, RouteSource};
-    use crate::tool::{ModRuntime, Spec};
+    use crate::tools::{ModRuntime, Spec};
     use serde_json::{Value, json};
     use std::sync::Arc;
     use wind_ai::{AdapterType, Model, Role};

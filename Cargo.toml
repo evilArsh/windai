@@ -1,5 +1,11 @@
 [workspace]
-members = ["core/*"]
+members = [
+    "crates/agent",
+    "crates/ai",
+    "crates/mcp",
+    "crates/mod",
+    "crates/rule",
+]
 resolver = "3"
 
 [workspace.package]

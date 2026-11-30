@@ -8,7 +8,7 @@ use tokio::time::timeout;
 use wind_agent::error::Result;
 use wind_agent::handler::{Agent, AgentOptions};
 use wind_agent::router::{Route, RouteSource, Router};
-use wind_agent::tool::{McpCaller, Spec};
+use wind_agent::tools::{McpCaller, Spec};
 use wind_agent::tree::event::TreeEvent;
 use wind_ai::{AdapterType, Content, Message, Model, Role};
 

@@ -3,7 +3,7 @@ use super::{Lines, Task, TaskContext};
 use crate::block::{BlockAbsorb, BlockDelta};
 use crate::error::Result;
 use crate::router::Router;
-use crate::tool::plan::build_plan;
+use crate::tools::plan::build_plan;
 use crate::tree::event::Event;
 use async_stream::try_stream;
 use futures::{Stream, StreamExt, stream};
