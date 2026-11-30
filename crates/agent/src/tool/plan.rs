@@ -28,7 +28,7 @@ impl CallDecision {
 #[derive(Clone, Debug)]
 pub struct PlannedCall {
     pub call_id: String,
-    pub route: String,
+    pub call_name: String,
     pub input: Vec<Content>,
     pub mode: Mode,
     pub fork: bool,
@@ -93,7 +93,7 @@ fn decide(
     };
     let call = PlannedCall {
         call_id: call_id.into(),
-        route: name.into(),
+        call_name: name.into(),
         input,
         mode,
         fork: args.fork.unwrap_or_default(),
@@ -225,7 +225,7 @@ mod tests {
         };
         assert_eq!(call_id, "unknown");
         assert_eq!(
-            (read.call_id.as_str(), read.route.as_str()),
+            (read.call_id.as_str(), read.call_name.as_str()),
             ("read-id", "read")
         );
         assert_eq!(read.mode, Mode::Sync);
@@ -275,7 +275,7 @@ mod tests {
             panic!("unexpected decisions: {plan:?}");
         };
         assert!(background.mode.is_background());
-        assert_eq!(capability.route, "chat");
+        assert_eq!(capability.call_name, "chat");
         assert_eq!(
             capability.input,
             [Content::Text {
@@ -360,7 +360,7 @@ mod tests {
         let [CallDecision::Allow(call)] = plan.calls.as_slice() else {
             panic!("unexpected decision: {plan:?}")
         };
-        assert_eq!(call.route, "chat");
+        assert_eq!(call.call_name, "chat");
         assert_eq!(call.mode, Mode::Background);
         assert!(call.fork);
         let [

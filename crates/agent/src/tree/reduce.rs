@@ -256,7 +256,7 @@ impl Tree {
                 Phase::Running
             },
             Some(call.call_id),
-            Some(call.route),
+            Some(call.call_name),
             Some(call.input),
             call.fork,
             detached,
@@ -548,7 +548,7 @@ mod tests {
     fn planned(id: &str) -> PlannedCall {
         PlannedCall {
             call_id: id.into(),
-            route: "tool".into(),
+            call_name: "tool".into(),
             input: vec![Content::ToolCallReq {
                 call_id: id.into(),
                 call_name: "tool".into(),
@@ -849,7 +849,7 @@ mod tests {
             root,
             call("ocr"),
             vec![CallDecision::Suspend(PlannedCall {
-                route: "deepseek-ocr".into(),
+                call_name: "deepseek-ocr".into(),
                 input: input.clone(),
                 ..planned("ocr")
             })],
@@ -888,7 +888,7 @@ mod tests {
             root,
             call("ask"),
             vec![CallDecision::Allow(PlannedCall {
-                route: "deepseek-chat".into(),
+                call_name: "deepseek-chat".into(),
                 input: text("sub task").content,
                 ..planned("ask")
             })],
@@ -916,7 +916,7 @@ mod tests {
                 root,
                 call("bg"),
                 vec![CallDecision::Suspend(PlannedCall {
-                    route: "deepseek-chat".into(),
+                    call_name: "deepseek-chat".into(),
                     input: text("sub task").content,
                     mode: Mode::Background,
                     ..planned("bg")
@@ -995,7 +995,7 @@ mod tests {
             call("first"),
             vec![CallDecision::Allow(PlannedCall {
                 input: text("child work").content,
-                route: "chat".into(),
+                call_name: "chat".into(),
                 ..planned("first")
             })],
         );
