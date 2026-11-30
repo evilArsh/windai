@@ -244,7 +244,7 @@ impl Agent {
             log::error!("Launch failed, node {node_id} not found");
             return vec![];
         };
-        let Some(job_id) = node.job else {
+        let Some(job_id) = node.job() else {
             return vec![Event::Failed {
                 node: node_id,
                 job: None,
@@ -329,22 +329,9 @@ mod tests {
     }
 
     fn node(id: NodeId, phase: Phase) -> Node {
-        Node {
-            id,
-            parent: None,
-            children: Vec::new(),
-            route: None,
-            phase,
-            job: None,
-            detached: false,
-            task_id: None,
-            task_pending: Vec::new(),
-            contexts: Vec::new(),
-            pending: Vec::new(),
-            result: None,
-            delivered: true,
-            error: None,
-        }
+        let mut node = Node::new(id, None, phase);
+        node.set_delivered(true);
+        node
     }
 
     fn approval_nodes() -> Vec<Node> {
@@ -354,17 +341,13 @@ mod tests {
             call_arguments: Some("{}".into()),
         };
         let mut root = node(1, Phase::Awaiting);
-        root.children.push(2);
-        root.task_pending
-            .push(Message::new(Role::Assistant, vec![call.clone()]));
-        let mut child = node(2, Phase::Suspended);
-        child.parent = Some(1);
-        child.task_id = Some("c1".into());
-        child.route = Some("read".into());
-        child.delivered = false;
-        child
-            .task_pending
-            .push(Message::new(Role::User, vec![call]));
+        root.push_child(2);
+        root.push_task_pending(Message::new(Role::Assistant, vec![call.clone()]));
+        let mut child = Node::new(2, Some(1), Phase::Suspended);
+        child.set_task_id(Some("c1".into()));
+        child.set_route(Some("read".into()));
+        child.set_delivered(false);
+        child.push_task_pending(Message::new(Role::User, vec![call]));
         vec![root, child]
     }
 
@@ -489,8 +472,8 @@ mod tests {
             input: Message::new(Role::User, vec![Content::new_text("hi")]),
         });
         let root = agent.tree.root().unwrap();
-        assert_eq!(agent.tree.node(root).unwrap().phase, Phase::Failed);
-        assert!(agent.tree.node(root).unwrap().route.is_none());
+        assert_eq!(agent.tree.node(root).unwrap().phase(), Phase::Failed);
+        assert!(agent.tree.node(root).unwrap().route().is_none());
         let mut failed = false;
         while let Ok(event) = events.try_recv() {
             if matches!(
@@ -514,23 +497,17 @@ mod tests {
             input: Message::new(Role::User, vec![Content::new_text("hi")]),
         });
         let root = agent.tree.root().unwrap();
-        assert_eq!(
-            agent.tree.node(root).unwrap().route.as_deref(),
-            Some("chat")
-        );
+        assert_eq!(agent.tree.node(root).unwrap().route(), Some("chat"));
         agent.apply(Event::Failed {
             node: root,
-            job: agent.tree.node(root).unwrap().job,
+            job: agent.tree.node(root).unwrap().job(),
             error: "stop".into(),
         });
         agent.apply(Event::Enqueue {
             node: Some(root),
             input: Message::new(Role::User, vec![Content::new_text("again")]),
         });
-        assert_eq!(
-            agent.tree.node(root).unwrap().route.as_deref(),
-            Some("chat")
-        );
+        assert_eq!(agent.tree.node(root).unwrap().route(), Some("chat"));
         agent.jobs.shutdown();
     }
 
@@ -544,10 +521,7 @@ mod tests {
             input: Message::new(Role::User, vec![Content::new_text("hi")]),
         });
         let root = agent.tree.root().unwrap();
-        assert_eq!(
-            agent.tree.node(root).unwrap().route.as_deref(),
-            Some("chat")
-        );
+        assert_eq!(agent.tree.node(root).unwrap().route(), Some("chat"));
         agent.jobs.shutdown();
     }
 
@@ -561,19 +535,13 @@ mod tests {
             input: Message::new(Role::User, vec![Content::new_text("hi")]),
         });
         let root = agent.tree.root().unwrap();
-        assert_eq!(
-            agent.tree.node(root).unwrap().route.as_deref(),
-            Some("chat")
-        );
+        assert_eq!(agent.tree.node(root).unwrap().route(), Some("chat"));
         agent.apply(Event::Failed {
             node: root,
-            job: agent.tree.node(root).unwrap().job,
+            job: agent.tree.node(root).unwrap().job(),
             error: "boom".into(),
         });
-        assert_eq!(
-            agent.tree.node(root).unwrap().route.as_deref(),
-            Some("chat")
-        );
+        assert_eq!(agent.tree.node(root).unwrap().route(), Some("chat"));
         agent.jobs.shutdown();
     }
 
@@ -588,7 +556,7 @@ mod tests {
             .unwrap();
         let (mut agent, _) = Agent::new(options);
         let mut restored = node(5, Phase::Done);
-        restored.route = Some("chat".into());
+        restored.set_route(Some("chat".into()));
         agent
             .handle_command(Command::Restore(vec![restored]))
             .unwrap();
@@ -596,7 +564,7 @@ mod tests {
             node: Some(5),
             input: Message::new(Role::User, vec![Content::new_text("hi")]),
         });
-        assert_eq!(agent.tree.node(5).unwrap().route.as_deref(), Some("chat"));
+        assert_eq!(agent.tree.node(5).unwrap().route(), Some("chat"));
         agent.jobs.shutdown();
     }
 
@@ -604,16 +572,15 @@ mod tests {
     fn a_child_without_a_route_fails() {
         let (mut agent, _) = Agent::new(options());
         let mut parent = node(1, Phase::Running);
-        parent.children.push(2);
-        let mut child = node(2, Phase::Running);
-        child.parent = Some(1);
-        child.job = Some(1);
-        child.task_pending = vec![Message::new(Role::User, vec![Content::new_text("orphan")])];
+        parent.push_child(2);
+        let mut child = Node::new(2, Some(1), Phase::Running);
+        child.set_job(Some(1));
+        child.push_task_pending(Message::new(Role::User, vec![Content::new_text("orphan")]));
         agent
             .handle_command(Command::Restore(vec![parent, child]))
             .unwrap();
-        assert_eq!(agent.tree.node(2).unwrap().phase, Phase::Failed);
-        assert!(agent.tree.node(2).unwrap().route.is_none());
+        assert_eq!(agent.tree.node(2).unwrap().phase(), Phase::Failed);
+        assert!(agent.tree.node(2).unwrap().route().is_none());
     }
 
     #[test]
@@ -695,9 +662,11 @@ mod tests {
                 false,
             )
             .unwrap();
-        agent.tree.node_mut(first_node).unwrap().job = Some(1);
-        agent.tree.node_mut(first_node).unwrap().task_pending =
-            tool_call("c1", "read", json!({"path": "a.txt"}));
+        agent.tree.node_mut(first_node).unwrap().set_job(Some(1));
+        let first = agent.tree.node_mut(first_node).unwrap();
+        for message in tool_call("c1", "read", json!({"path": "a.txt"})) {
+            first.push_task_pending(message);
+        }
         assert!(agent.launch(first_node).is_empty());
         agent
             .handle_command(Command::SetModule(Some(second)))
@@ -723,9 +692,11 @@ mod tests {
                 false,
             )
             .unwrap();
-        agent.tree.node_mut(next_node).unwrap().job = Some(1);
-        agent.tree.node_mut(next_node).unwrap().task_pending =
-            tool_call("c2", "read", json!({"path": "b.txt"}));
+        agent.tree.node_mut(next_node).unwrap().set_job(Some(1));
+        let next = agent.tree.node_mut(next_node).unwrap();
+        for message in tool_call("c2", "read", json!({"path": "b.txt"})) {
+            next.push_task_pending(message);
+        }
         assert!(agent.launch(next_node).is_empty());
         let event = agent.event_rx.recv().await.unwrap();
         assert!(
@@ -751,11 +722,11 @@ mod tests {
         let (mut agent, handle) = Agent::new(options);
         let mut events = handle.subscribe();
         let mut nodes = approval_nodes();
-        nodes[1].phase = Phase::Running;
+        nodes[1].set_phase(Phase::Running);
         agent.handle_command(Command::Restore(nodes)).unwrap();
         let child = agent.tree.node(2).unwrap();
-        assert_eq!(child.phase, Phase::Running);
-        assert!(child.job.is_some());
+        assert_eq!(child.phase(), Phase::Running);
+        assert!(child.job().is_some());
         while let Ok(event) = events.try_recv() {
             assert!(!matches!(event, TreeEvent::ApprovalRequested { .. }));
         }

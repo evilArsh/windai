@@ -8,6 +8,7 @@ pub enum CancelOrigin {
 }
 
 #[derive(
+    Default,
     Debug,
     Clone,
     Copy,
@@ -26,6 +27,7 @@ pub enum Phase {
     Running,
     Suspended,
     Awaiting,
+    #[default]
     Done,
     Failed,
     Aborted,

@@ -2,45 +2,145 @@ pub mod event;
 pub mod phase;
 pub mod reduce;
 pub use phase::Phase;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::mem;
 use wind_ai::{Content, Message, Role};
 pub type NodeId = i64;
 pub type JobId = i64;
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Node {
-    pub id: NodeId,
-    pub parent: Option<NodeId>,
-    pub children: Vec<NodeId>,
-    pub route: Option<String>,
-    pub phase: Phase,
-    pub job: Option<JobId>,
+    id: NodeId,
+    parent: Option<NodeId>,
+    children: Vec<NodeId>,
+    route: Option<String>,
+    phase: Phase,
+    job: Option<JobId>,
     /// 后台节点
-    pub detached: bool,
+    detached: bool,
 
     /// 父节点分配的id, 用于配对父任务和结果, 父节点可同时分配多个子任务
     ///
     /// tool_call_id ∈ task_id
-    pub task_id: Option<String>,
+    task_id: Option<String>,
     /// 在途消费列表
-    pub task_pending: Vec<Message>,
+    task_pending: Vec<Message>,
     /// LLM 请求上下文
-    pub contexts: Vec<Message>,
+    contexts: Vec<Message>,
     /// 待消费列表
-    pub pending: Vec<Message>,
+    pending: Vec<Message>,
     /// 请求结果
-    pub result: Option<Message>,
+    result: Option<Message>,
     /// 子节点结果只会被父节点取一次
-    pub delivered: bool,
-    pub error: Option<String>,
+    delivered: bool,
+    error: Option<String>,
 }
 impl Node {
+    pub(crate) fn new(id: NodeId, parent: Option<NodeId>, phase: Phase) -> Self {
+        Self {
+            id,
+            parent,
+            phase,
+            ..Self::default()
+        }
+    }
+
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+
+    pub fn parent(&self) -> Option<NodeId> {
+        self.parent
+    }
+
+    pub fn children(&self) -> &[NodeId] {
+        &self.children
+    }
+
+    pub fn route(&self) -> Option<&str> {
+        self.route.as_deref()
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    pub fn job(&self) -> Option<JobId> {
+        self.job
+    }
+
+    pub fn detached(&self) -> bool {
+        self.detached
+    }
+
+    pub fn task_id(&self) -> Option<&str> {
+        self.task_id.as_deref()
+    }
+
+    pub fn task_pending(&self) -> &[Message] {
+        &self.task_pending
+    }
+
+    pub fn contexts(&self) -> &[Message] {
+        &self.contexts
+    }
+
+    pub fn pending(&self) -> &[Message] {
+        &self.pending
+    }
+
+    pub fn result(&self) -> Option<&Message> {
+        self.result.as_ref()
+    }
+
+    pub fn delivered(&self) -> bool {
+        self.delivered
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub(crate) fn push_child(&mut self, child: NodeId) {
+        self.children.push(child);
+    }
+
     pub(crate) fn set_phase(&mut self, phase: Phase) {
         self.phase = phase;
     }
 
     pub(crate) fn set_job(&mut self, job: Option<JobId>) {
         self.job = job;
+    }
+
+    pub(crate) fn set_route(&mut self, route: Option<String>) {
+        self.route = route;
+    }
+
+    pub(crate) fn set_detached(&mut self, detached: bool) {
+        self.detached = detached;
+    }
+
+    pub(crate) fn set_task_id(&mut self, task_id: Option<String>) {
+        self.task_id = task_id;
+    }
+
+    pub(crate) fn set_delivered(&mut self, delivered: bool) {
+        self.delivered = delivered;
+    }
+
+    pub(crate) fn set_error(&mut self, error: Option<String>) {
+        self.error = error;
+    }
+
+    pub(crate) fn push_task_pending(&mut self, message: Message) {
+        self.task_pending.push(message);
+    }
+
+    pub(crate) fn take_task_pending(&mut self) -> Vec<Message> {
+        mem::take(&mut self.task_pending)
     }
 
     pub(crate) fn push_context(&mut self, message: Message) {
@@ -159,7 +259,7 @@ impl Tree {
     }
 
     pub fn is_quiescent(&self) -> bool {
-        self.nodes().all(|node| node.phase.is_terminal())
+        self.nodes().all(|node| node.phase().is_terminal())
     }
 
     /// 后台节点以外的全部同步子节点
@@ -167,12 +267,12 @@ impl Tree {
         let Some(node) = self.node(id) else {
             return Vec::new();
         };
-        node.children
+        node.children()
             .iter()
             .copied()
             .filter(|child| {
                 self.node(*child)
-                    .is_none_or(|node| !node.detached && !node.delivered)
+                    .is_none_or(|node| !node.detached() && !node.delivered())
             })
             .collect()
     }
@@ -181,13 +281,14 @@ impl Tree {
         let Some(node) = self.node(id) else {
             return true;
         };
-        self.all_terminal(&node.children)
+        self.all_terminal(node.children())
     }
 
     fn all_terminal(&self, children: &[NodeId]) -> bool {
         children.iter().all(|child| {
-            self.node(*child)
-                .is_none_or(|node| node.detached || node.delivered || node.phase.is_terminal())
+            self.node(*child).is_none_or(|node| {
+                node.detached() || node.delivered() || node.phase().is_terminal()
+            })
         })
     }
 
@@ -201,7 +302,7 @@ impl Tree {
             }
             stack.push((id, true));
             if let Some(node) = self.node(id) {
-                for child in node.children.iter().rev() {
+                for child in node.children().iter().rev() {
                     stack.push((*child, false));
                 }
             }
@@ -226,36 +327,24 @@ impl Tree {
             return None;
         }
         let node_id = self.next_node_id();
-        let contexts = match parent {
-            Some(parent_id) if fork => self
-                .node(parent_id)
-                .map(|node| node.contexts.clone())
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        self.nodes.insert(
-            node_id,
-            Node {
-                id: node_id,
-                phase,
-                task_id,
-                parent,
-                route,
-                children: Vec::new(),
-                job: None,
-                detached,
-                task_pending: vec![],
-                pending: pending.map(messages_of).unwrap_or_default(),
-                contexts,
-                result: None,
-                delivered: parent.is_none(),
-                error: None,
-            },
-        );
+        let mut node = Node::new(node_id, parent, phase);
+        node.set_task_id(task_id);
+        node.set_route(route);
+        node.set_detached(detached);
+        node.set_delivered(parent.is_none());
+        if fork && let Some(parent) = parent.and_then(|parent| self.nodes.get(&parent)) {
+            for message in parent.contexts() {
+                node.push_context(message.clone());
+            }
+        }
+        for message in pending.map(messages_of).unwrap_or_default() {
+            node.push_pending(message);
+        }
+        self.nodes.insert(node_id, node);
         match parent {
             Some(parent_id) => {
-                if let Some(node) = self.node_mut(parent_id) {
-                    node.children.push(node_id);
+                if let Some(parent) = self.nodes.get_mut(&parent_id) {
+                    parent.push_child(node_id);
                 }
             }
             None => {
@@ -273,10 +362,10 @@ impl Tree {
         self.node_seq = 0;
         self.job_seq = 0;
         for mut node in nodes {
-            let Node { id, parent, .. } = node;
+            let (id, parent) = (node.id(), node.parent());
             self.node_seq = self.node_seq.max(id);
-            self.job_seq = self.job_seq.max(node.job.unwrap_or_default());
-            node.job = None;
+            self.job_seq = self.job_seq.max(node.job().unwrap_or_default());
+            node.set_job(None);
             self.nodes.insert(id, node);
             if parent.is_none() && self.root.is_none() {
                 self.root = Some(id);
