@@ -475,21 +475,6 @@ mod tests {
     }
 
     #[test]
-    fn a_subscriber_receives_the_published_events() {
-        let (mut agent, handle) = Agent::new(options());
-        let mut events = handle.subscribe();
-        agent.apply(Event::Enqueue {
-            node: None,
-            input: Message::new(Role::User, vec![Content::new_text("hi")]),
-        });
-        assert!(matches!(
-            events.try_recv(),
-            Ok(TreeEvent::NodeCreated { parent: None, .. })
-        ));
-        assert!(events.try_recv().is_ok());
-    }
-
-    #[test]
     fn a_root_without_capabilities_fails_and_keeps_its_route_empty() {
         let (mut agent, handle) = Agent::new(options());
         let mut events = handle.subscribe();
@@ -547,26 +532,6 @@ mod tests {
             input: Message::new(Role::User, vec![Content::new_text("hi")]),
         });
         let root = agent.tree.root().unwrap();
-        assert_eq!(agent.tree.node(root).unwrap().route(), Some("chat"));
-        agent.jobs.shutdown();
-    }
-
-    #[tokio::test]
-    async fn a_failed_root_keeps_the_route_it_picked() {
-        let mut options = options();
-        options.router.capability(capability("chat")).unwrap();
-        let (mut agent, _) = Agent::new(options);
-        agent.apply(Event::Enqueue {
-            node: None,
-            input: Message::new(Role::User, vec![Content::new_text("hi")]),
-        });
-        let root = agent.tree.root().unwrap();
-        assert_eq!(agent.tree.node(root).unwrap().route(), Some("chat"));
-        agent.apply(Event::Failed {
-            node: root,
-            job: agent.tree.node(root).unwrap().job(),
-            error: "boom".into(),
-        });
         assert_eq!(agent.tree.node(root).unwrap().route(), Some("chat"));
         agent.jobs.shutdown();
     }

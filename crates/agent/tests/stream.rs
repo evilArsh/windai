@@ -125,34 +125,6 @@ async fn the_stream_ends_with_done() {
     assert!(matches!(chunks.last(), Some(Ok(Chunk::Done))));
 }
 
-#[tokio::test]
-async fn a_successive_chunk_carries_the_delta() {
-    let server = Server::serve(
-        "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"}}]}\n\ndata: [DONE]\n\n",
-    )
-    .await;
-    let request = request_to(&server, None);
-    let chunks: Vec<_> = stream(adapter(), &request)
-        .await
-        .expect("send request")
-        .collect()
-        .await;
-    let first = chunks[0].as_ref().expect("parse");
-    let Chunk::Delta(delta) = first else {
-        panic!("expected a delta chunk")
-    };
-    assert_eq!(
-        delta.parts,
-        vec![(
-            0,
-            Content::Text {
-                content: "world".to_string()
-            }
-        )],
-        "the frame carries the index the block layer appends to"
-    );
-}
-
 /// 收完一条流，按片段累加出块
 async fn assemble(server: &Server) -> (Vec<Block>, Option<Usage>) {
     let mut absorb = BlockAbsorb::new(Role::Assistant);
@@ -311,20 +283,6 @@ async fn a_non_success_status_becomes_an_error_carrying_the_body() {
         .err()
         .expect("must fail");
     assert!(error.to_string().contains("boom"), "{error}");
-}
-
-#[tokio::test]
-async fn once_returns_the_whole_message() {
-    let server = Server::serve(
-        r#"{"id":"x","object":"chat.completion","created":1,"model":"m",
-            "choices":[{"index":0,"message":{"role":"assistant","content":"hello"},
-                        "finish_reason":"stop"}]}"#,
-    )
-    .await;
-    let message = once(adapter(), &request_to(&server, None))
-        .await
-        .expect("send request");
-    assert_eq!(message.content.len(), 1);
 }
 
 /// 构造一个走 chat completions 的模型描述

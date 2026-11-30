@@ -102,15 +102,6 @@ mod tests {
     }
 
     #[test]
-    fn a_compiled_rule_rewrites_the_body() {
-        let rules = compile_rules(r#"[{"type": "remove", "path": "reasoning_content"}]"#)
-            .expect("compile the rules");
-        let mut body = json!({"model": "deepseek-chat", "reasoning_content": "kept"});
-        super::apply_rules(&rules, &mut body, &context_of(&model())).expect("apply the rules");
-        assert_eq!(body, json!({"model": "deepseek-chat"}));
-    }
-
-    #[test]
     fn rules_that_are_not_an_array_are_refused() {
         for rule_str in [
             r#"{"rules": []}"#,

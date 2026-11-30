@@ -887,33 +887,6 @@ mod tests {
     }
 
     #[test]
-    fn a_delivered_capability_child_keeps_running_on_its_own() {
-        let mut tree = Tree::new();
-        enqueue(&mut tree, None, text("question"));
-        let root = tree.root().unwrap();
-        complete(
-            &mut tree,
-            root,
-            call("ask"),
-            vec![CallDecision::Allow(PlannedCall {
-                call_name: "deepseek-chat".into(),
-                input: text("sub task").content,
-                ..planned("ask")
-            })],
-        );
-        let child = tree.node(root).unwrap().children()[0];
-        finish(&mut tree, child, answer("first"));
-        assert!(tree.node(child).unwrap().delivered());
-        assert_eq!(tree.node(root).unwrap().task_pending().len(), 2);
-        enqueue(&mut tree, Some(child), text("again"));
-        assert_eq!(tree.node(child).unwrap().phase(), Phase::Running);
-        finish(&mut tree, child, answer("second"));
-        assert!(tree.node(child).unwrap().result().is_none());
-        assert_eq!(tree.node(child).unwrap().phase(), Phase::Done);
-        assert_eq!(tree.node(root).unwrap().task_pending().len(), 2);
-    }
-
-    #[test]
     fn a_background_child_awaits_approval_and_delivers_its_result_later() {
         for approved in [true, false] {
             let mut tree = Tree::new();

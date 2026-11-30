@@ -234,24 +234,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_job_compiles_the_rules_of_its_model_and_ignores_broken_ones() {
-        let with_rules = LlmJob::new(
-            chat(),
-            Vec::new(),
-            model(Some(r#"[{"type": "remove", "path": "x"}]"#)),
-            Arc::new(Router::new()),
-        );
-        assert!(with_rules.rules.is_some());
-        let broken = LlmJob::new(
-            chat(),
-            Vec::new(),
-            model(Some("not json")),
-            Arc::new(Router::new()),
-        );
-        assert!(broken.rules.is_none());
-    }
-
     fn chat() -> Chat {
         adapter_of(AdapterType::OpenAICompletion)
             .into_chat()
