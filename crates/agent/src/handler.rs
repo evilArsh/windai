@@ -251,7 +251,19 @@ impl Agent {
                 error: format!("Launch failed, job_id of {node_id} not found"),
             }];
         };
-        let Some(node) = self.tree.node_mut(node_id) else {
+        if node.parent().is_none() && node.route().is_none() {
+            let Some(route) = self.router.pick_route() else {
+                return vec![Event::Failed {
+                    node: node_id,
+                    job: Some(job_id),
+                    error: "no capability can serve the root node".into(),
+                }];
+            };
+            if let Some(node) = self.tree.node_mut(node_id) {
+                node.set_route(Some(route));
+            }
+        }
+        let Some(node) = self.tree.node(node_id) else {
             return vec![];
         };
         let ctx = TaskContext {

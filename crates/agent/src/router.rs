@@ -210,37 +210,29 @@ impl Router {
         }
     }
 
-    pub(crate) fn build(self: &Arc<Self>, node: &mut Node) -> Result<Box<dyn Task>> {
-        if node.task_pending.is_empty() {
+    pub(crate) fn build(self: &Arc<Self>, node: &Node) -> Result<Box<dyn Task>> {
+        let task_pending = node.task_pending();
+        if task_pending.is_empty() {
             return Err(CoreError::Denied("input content is empty".into()));
         }
-        if node.route.is_none() {
-            if node.parent.is_some() {
-                return Err(CoreError::Denied(format!("node {} has no route", node.id)));
-            }
-            node.route = Some(self.pick_route().ok_or_else(|| {
-                CoreError::Denied("no capability can serve the root node".into())
-            })?);
-        }
         let name = node
-            .route
-            .as_deref()
-            .ok_or_else(|| CoreError::Denied(format!("node {} has no route", node.id)))?;
+            .route()
+            .ok_or_else(|| CoreError::Denied(format!("node {} has no route", node.id())))?;
         let resolved = self
             .resolve(name)
             .ok_or_else(|| CoreError::Denied(format!("unknown route: {name}")))?;
         resolved.check()?;
         match resolved {
             Resolved::Capability(capability) => {
-                if stored_request(&node.task_pending).is_some() {
+                if stored_request(task_pending).is_some() {
                     return Err(CoreError::Denied(format!(
                         "stored tool request cannot launch capability {name}"
                     )));
                 }
                 let contexts = node
-                    .contexts
+                    .contexts()
                     .iter()
-                    .chain(&node.task_pending)
+                    .chain(task_pending)
                     .cloned()
                     .collect();
                 match adapter_of(capability.model.adapter) {
@@ -252,7 +244,7 @@ impl Router {
                     ))),
                     Adapter::Ocr(ocr) => Ok(Box::new(DsOcrJob::new(
                         ocr,
-                        node.task_pending
+                        task_pending
                             .iter()
                             .flat_map(|message| &message.content)
                             .cloned()
@@ -263,10 +255,9 @@ impl Router {
             }
             Resolved::Builtin(_, tool) | Resolved::Module(_, tool) | Resolved::Mcp(_, tool) => {
                 let task_id = node
-                    .task_id
-                    .as_deref()
+                    .task_id()
                     .ok_or_else(|| CoreError::Denied(format!("missing tool call ID for {name}")))?;
-                let (call_name, params) = stored_call(&node.task_pending)?;
+                let (call_name, params) = stored_call(task_pending)?;
                 if call_name != name {
                     return Err(CoreError::Denied(format!(
                         "stored tool {call_name} does not match route {name}"
