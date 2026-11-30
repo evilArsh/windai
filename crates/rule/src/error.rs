@@ -13,9 +13,6 @@ pub enum Error {
 
     #[error("condition: {0}")]
     Condition(String),
-
-    #[error("type mismatch: {0}")]
-    Type(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

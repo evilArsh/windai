@@ -9,20 +9,12 @@ pub enum AdapterError {
         message: String,
         code: Option<String>,
     },
-    #[error("unknown content type: {0}")]
-    ContentType(String),
-    #[error("invalid adapter type")]
-    Kind(#[from] strum::ParseError),
     #[error("transfer failed: {0}")]
     Transfer(String),
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
     #[error("the file cannot be attached: {0}")]
     File(#[from] FileError),
     #[error("the endpoint cannot accept this content: {0}")]
     Unsupported(String),
-    #[error("Unsupported adapter: {0}")]
-    UnknownAdapter(String),
 }
 
 #[derive(Debug, thiserror::Error)]

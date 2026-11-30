@@ -11,7 +11,7 @@ pub mod llm;
 mod rule;
 pub mod toolcall;
 
-pub(crate) struct Lines<'a, T>(pub &'a [T]);
+struct Lines<'a, T>(pub &'a [T]);
 
 impl<T: fmt::Display> fmt::Display for Lines<'_, T> {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
