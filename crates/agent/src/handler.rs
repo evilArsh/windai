@@ -1,6 +1,7 @@
 use crate::error::{CoreError, Result};
 use crate::jobs::{Jobs, TaskContext};
-use crate::router::{Route, RouteSource, Router};
+use crate::router::Router;
+use crate::tools::{BuiltinHost, ModHost, ToolHost};
 use crate::tree::event::{Effect, Event, TreeEvent};
 use crate::tree::{Node, NodeId, Tree};
 use std::sync::Arc;
@@ -23,7 +24,9 @@ type Ack = oneshot::Sender<Result<()>>;
 enum Command {
     /// 覆盖全部节点
     Restore(Vec<Node>),
-    RegisterRoutes(RouteSource, Vec<Route>),
+    SetBuiltin(Option<BuiltinHost>),
+    SetModule(Option<Arc<dyn ModHost>>),
+    SetMcp(Option<Arc<dyn ToolHost>>),
 }
 
 #[derive(Clone)]
@@ -59,9 +62,16 @@ impl AgentHandle {
         self.send_command(Command::Restore(nodes)).await
     }
 
-    pub async fn register_routes(&self, source: RouteSource, routes: Vec<Route>) -> Result<()> {
-        self.send_command(Command::RegisterRoutes(source, routes))
-            .await
+    pub async fn set_builtin(&self, builtin: Option<BuiltinHost>) -> Result<()> {
+        self.send_command(Command::SetBuiltin(builtin)).await
+    }
+
+    pub async fn set_module(&self, module: Option<Arc<dyn ModHost>>) -> Result<()> {
+        self.send_command(Command::SetModule(module)).await
+    }
+
+    pub async fn set_mcp(&self, mcp: Option<Arc<dyn ToolHost>>) -> Result<()> {
+        self.send_command(Command::SetMcp(mcp)).await
     }
 
     pub async fn approve(&self, node: NodeId, task_id: impl Into<String>) -> Result<()> {
@@ -122,6 +132,7 @@ pub struct Agent {
     jobs: Jobs,
     router: Arc<Router>,
 }
+
 impl Agent {
     pub fn new(options: AgentOptions) -> (Self, AgentHandle) {
         let (event_tx, event_rx) = mpsc::channel(EVENT_CAPACITY);
@@ -174,19 +185,28 @@ impl Agent {
     }
 
     fn handle_command(&mut self, command: Command) -> Result<()> {
-        if !self.tree.is_quiescent() {
-            return Err(CoreError::Denied("tree is not quiescent".to_string()));
-        }
         match command {
             Command::Restore(nodes) => {
+                if !self.tree.is_quiescent() {
+                    return Err(CoreError::Denied("tree is not quiescent".to_string()));
+                }
                 self.tree.restore(nodes);
                 for node in self.tree.all_node_ids() {
                     self.apply(Event::Recovered { node });
                 }
                 Ok(())
             }
-            Command::RegisterRoutes(source, routes) => {
-                Arc::make_mut(&mut self.router).replace(source, routes)
+            Command::SetBuiltin(builtin) => {
+                Arc::make_mut(&mut self.router).builtin(builtin);
+                Ok(())
+            }
+            Command::SetModule(module) => {
+                Arc::make_mut(&mut self.router).module(module);
+                Ok(())
+            }
+            Command::SetMcp(mcp) => {
+                Arc::make_mut(&mut self.router).mcp(mcp);
+                Ok(())
             }
         }
     }
@@ -231,6 +251,9 @@ impl Agent {
                 error: format!("Launch failed, job_id of {node_id} not found"),
             }];
         };
+        let Some(node) = self.tree.node_mut(node_id) else {
+            return vec![];
+        };
         let ctx = TaskContext {
             node: node_id,
             job: job_id,
@@ -274,266 +297,54 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::{ModRuntime, Spec};
+    use crate::tools::{Skill, Tool};
     use crate::tree::Phase;
-    use serde_json::Value;
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use wind_ai::{AdapterType, Content, Model, Role};
 
-    struct NoMod;
+    fn model() -> Model {
+        Model::new(
+            "model",
+            AdapterType::OpenAICompletion,
+            "http://127.0.0.1:1",
+            "key",
+        )
+    }
 
-    #[async_trait::async_trait]
-    impl ModRuntime for NoMod {
-        async fn call(&self, _: &str, _: &str, _: Value) -> Result<Value> {
-            unreachable!("the route must not execute")
+    fn capability(name: &str) -> crate::router::Capability {
+        crate::router::Capability {
+            name: name.into(),
+            description: format!("{name} capability"),
+            model: model(),
         }
     }
 
     fn options() -> AgentOptions {
         AgentOptions {
             cancel: CancellationToken::new(),
-            router: Router::new("chat"),
+            router: Router::new(),
         }
     }
 
-    #[test]
-    fn invalid_replacement_keeps_the_configured_default() {
-        let mut router = Router::new("chat");
-        router
-            .replace(RouteSource::Host, vec![route("chat")])
-            .unwrap();
-        let (mut agent, _) = Agent::new(AgentOptions {
-            router,
-            cancel: CancellationToken::new(),
-        });
-        assert!(
-            agent
-                .handle_command(Command::RegisterRoutes(
-                    RouteSource::Host,
-                    vec![route("other")]
-                ))
-                .is_err()
-        );
-        assert!(agent.router.get("chat").is_some());
-        assert!(agent.router.get("other").is_none());
-    }
-
-    #[test]
-    fn a_subscriber_receives_the_published_events() {
-        let (mut agent, handle) = Agent::new(options());
-        let mut events = handle.subscribe();
-        agent.apply(Event::Enqueue {
-            node: None,
-            input: Message::new(Role::User, vec![Content::new_text("hi")]),
-        });
-        assert!(matches!(
-            events.try_recv(),
-            Ok(TreeEvent::NodeCreated { parent: None, .. })
-        ));
-        assert!(events.try_recv().is_ok());
-    }
-
-    #[test]
-    fn a_terminal_phase_change_is_preceded_by_done_carrying_the_output() {
-        let (mut agent, handle) = Agent::new(options());
-        let mut events = handle.subscribe();
-        agent.apply(Event::Enqueue {
-            node: None,
-            input: Message::new(Role::User, vec![Content::new_text("hi")]),
-        });
-        let mut seen = Vec::new();
-        while let Ok(event) = events.try_recv() {
-            seen.push(event);
+    fn node(id: NodeId, phase: Phase) -> Node {
+        Node {
+            id,
+            parent: None,
+            children: Vec::new(),
+            route: None,
+            phase,
+            job: None,
+            detached: false,
+            task_id: None,
+            task_pending: Vec::new(),
+            contexts: Vec::new(),
+            pending: Vec::new(),
+            result: None,
+            delivered: true,
+            error: None,
         }
-        // 根节点没有路由, 任务构建失败, 直接进入 Failed 并静止
-        let root = agent.tree.root().unwrap();
-        let failed = seen
-            .iter()
-            .position(|event| {
-                matches!(event, TreeEvent::PhaseChanged { node, to: Phase::Failed, .. } if *node == root)
-            })
-            .expect("receive the terminal phase change");
-        assert!(
-            matches!(&seen[failed - 1], TreeEvent::Done { node, content }
-            if *node == root && content.clone().to_text().contains("chat"))
-        );
-        assert_eq!(
-            seen.iter()
-                .filter(|event| matches!(event, TreeEvent::Done { .. }))
-                .count(),
-            1
-        );
-        assert!(matches!(seen.last(), Some(TreeEvent::Sealed { .. })));
-    }
-
-    #[test]
-    fn launch_preserves_active_input_until_completion_even_when_build_fails() {
-        let (mut agent, _) = Agent::new(options());
-        let input = Message::new(Role::User, vec![Content::new_file_source("input.pdf")]);
-        agent.tree.reduce(Event::Enqueue {
-            node: None,
-            input: input.clone(),
-        });
-        let root = agent.tree.root().unwrap();
-        let events = agent.launch(root);
-        assert_eq!(events.len(), 1);
-        let node = agent.tree.node(root).unwrap();
-        assert!(node.contexts.is_empty());
-        assert_eq!(node.task_pending, vec![input.clone()]);
-        assert!(node.pending.is_empty());
-        for event in events {
-            agent.apply(event);
-        }
-        let node = agent.tree.node(root).unwrap();
-        assert!(node.task_pending.is_empty());
-        assert_eq!(node.contexts[0], input);
-        assert_eq!(node.contexts.len(), 2);
-    }
-
-    #[test]
-    fn restore_replaces_every_node_and_replays_recovery() {
-        let (mut agent, _) = Agent::new(options());
-        agent.apply(Event::Enqueue {
-            node: None,
-            input: Message::new(Role::User, vec![Content::new_text("hi")]),
-        });
-        let created = agent.tree.root().unwrap();
-        assert_eq!(agent.tree.node(created).unwrap().phase, Phase::Failed);
-
-        let mut running = node(7, Phase::Running);
-        running.task_pending = vec![Message::new(Role::User, vec![Content::new_text("work")])];
-        agent
-            .handle_command(Command::Restore(vec![node(3, Phase::Done), running]))
-            .expect("restore the nodes");
-
-        assert!(agent.tree.node(created).is_none());
-        assert_eq!(agent.tree.nodes().count(), 2);
-        assert_eq!(agent.tree.root(), Some(3));
-        assert_eq!(agent.tree.node(3).unwrap().phase, Phase::Done);
-        let recovered = agent.tree.node(7).unwrap();
-        assert_eq!(recovered.phase, Phase::Failed);
-        assert!(recovered.job.is_none());
-        assert_eq!(recovered.contexts.len(), 2);
-    }
-
-    #[test]
-    fn restore_and_register_routes_are_denied_until_the_tree_settles() {
-        let (mut agent, _) = Agent::new(options());
-        agent
-            .handle_command(Command::Restore(approval_nodes()))
-            .expect("restore an idle tree");
-        assert!(matches!(
-            agent.handle_command(Command::Restore(Vec::new())),
-            Err(CoreError::Denied(_))
-        ));
-        assert!(matches!(
-            agent.handle_command(Command::RegisterRoutes(
-                RouteSource::Host,
-                vec![route("late")]
-            )),
-            Err(CoreError::Denied(_))
-        ));
-        assert!(agent.tree.node(1).is_some());
-        assert!(agent.router.get("late").is_none());
-    }
-
-    #[test]
-    fn register_routes_replaces_every_route() {
-        let (mut agent, _) = Agent::new(options());
-        agent
-            .handle_command(Command::RegisterRoutes(
-                RouteSource::Host,
-                vec![route("chat"), route("second")],
-            ))
-            .expect("register the routes");
-        agent
-            .handle_command(Command::RegisterRoutes(
-                RouteSource::Host,
-                vec![route("chat"), route("third")],
-            ))
-            .expect("replace the routes");
-        assert!(agent.router.get("chat").is_some());
-        assert!(agent.router.get("second").is_none());
-        assert!(agent.router.get("third").is_some());
-    }
-
-    #[test]
-    fn unloading_a_mod_requires_a_quiescent_tree() {
-        let (mut agent, _) = Agent::new(options());
-        agent
-            .handle_command(Command::Restore(approval_nodes()))
-            .expect("restore an idle tree");
-        assert!(matches!(
-            agent.handle_command(Command::RegisterRoutes(
-                RouteSource::Mod("demo".into()),
-                vec![]
-            )),
-            Err(CoreError::Denied(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn restoring_a_running_call_does_not_request_approval_again() {
-        let mut options = options();
-        options
-            .router
-            .replace(RouteSource::Host, vec![route("chat")])
-            .unwrap();
-        let mut protected = Route::module(
-            Spec {
-                name: "read".into(),
-                description: String::new(),
-                parameters: None,
-            },
-            "files",
-            "read",
-            Arc::new(NoMod),
-        );
-        protected.approval = true;
-        options
-            .router
-            .replace(RouteSource::Mod("files".into()), vec![protected])
-            .unwrap();
-        let (mut agent, handle) = Agent::new(options);
-        let mut events = handle.subscribe();
-        let mut nodes = approval_nodes();
-        nodes[1].phase = Phase::Running;
-        agent.handle_command(Command::Restore(nodes)).unwrap();
-        let child = agent.tree.node(2).unwrap();
-        assert_eq!(child.phase, Phase::Running);
-        assert!(child.job.is_some());
-        while let Ok(event) = events.try_recv() {
-            assert!(!matches!(event, TreeEvent::ApprovalRequested { .. }));
-        }
-    }
-
-    #[tokio::test]
-    async fn the_handle_reports_a_denied_command() {
-        let handle = Agent::start(options());
-        handle
-            .restore(approval_nodes())
-            .await
-            .expect("restore an idle tree");
-        match handle
-            .register_routes(RouteSource::Host, vec![route("late")])
-            .await
-        {
-            Err(CoreError::Denied(reason)) => assert_eq!(reason, "tree is not quiescent"),
-            other => panic!("expected a denied command, got {other:?}"),
-        }
-        handle.shutdown();
-    }
-
-    fn route(name: &str) -> Route {
-        Route::capability(
-            name,
-            format!("{name} capability"),
-            Model::new(
-                "model",
-                AdapterType::OpenAICompletion,
-                "http://localhost",
-                "key",
-            ),
-        )
     }
 
     fn approval_nodes() -> Vec<Node> {
@@ -557,22 +368,411 @@ mod tests {
         vec![root, child]
     }
 
-    fn node(id: NodeId, phase: Phase) -> Node {
-        Node {
-            id,
-            parent: None,
-            children: Vec::new(),
-            route: None,
-            phase,
-            job: None,
-            detached: false,
-            task_id: None,
-            task_pending: Vec::new(),
-            contexts: Vec::new(),
-            pending: Vec::new(),
-            result: None,
-            delivered: true,
-            error: None,
+    fn tool_call(call_id: &str, name: &str, params: Value) -> Vec<Message> {
+        vec![Message::new(
+            Role::User,
+            vec![Content::ToolCallReq {
+                call_id: call_id.into(),
+                call_name: name.into(),
+                call_arguments: Some(params.to_string()),
+            }],
+        )]
+    }
+
+    struct Echo {
+        value: &'static str,
+        calls: Arc<AtomicUsize>,
+        gate: Option<Arc<tokio::sync::Notify>>,
+        tool: Tool,
+    }
+
+    impl Echo {
+        fn new(value: &'static str, calls: Arc<AtomicUsize>) -> Self {
+            Self {
+                value,
+                calls,
+                gate: None,
+                tool: Tool {
+                    name: "read".into(),
+                    description: "read a value".into(),
+                    input: None,
+                    mode: true,
+                    fork: false,
+                    approval: false,
+                },
+            }
         }
+    }
+
+    #[async_trait]
+    impl ToolHost for Echo {
+        async fn call(&self, _tool: &str, arguments: Value) -> crate::error::Result<Value> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            }
+            Ok(json!([self.value, arguments]))
+        }
+
+        fn list_tools(&self) -> Vec<Tool> {
+            vec![self.tool.clone()]
+        }
+
+        fn get(&self, name: &str) -> Option<&Tool> {
+            (self.tool.name == name).then_some(&self.tool)
+        }
+    }
+
+    impl ModHost for Echo {
+        fn skills(&self) -> Vec<Skill> {
+            Vec::new()
+        }
+        fn prompts(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    struct NoSkills;
+
+    #[async_trait]
+    impl ToolHost for NoSkills {
+        async fn call(&self, _tool: &str, _: Value) -> crate::error::Result<Value> {
+            unreachable!("the host only provides skills")
+        }
+        fn list_tools(&self) -> Vec<Tool> {
+            Vec::new()
+        }
+        fn get(&self, _: &str) -> Option<&Tool> {
+            None
+        }
+    }
+
+    impl ModHost for NoSkills {
+        fn skills(&self) -> Vec<Skill> {
+            vec![Skill {
+                name: "a".into(),
+                description: "skill a".into(),
+                path: "/tmp/a/SKILL.md".into(),
+                source: None,
+                license: None,
+                compatibility: None,
+                metadata: None,
+                allowed_tools: None,
+            }]
+        }
+        fn prompts(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn a_subscriber_receives_the_published_events() {
+        let (mut agent, handle) = Agent::new(options());
+        let mut events = handle.subscribe();
+        agent.apply(Event::Enqueue {
+            node: None,
+            input: Message::new(Role::User, vec![Content::new_text("hi")]),
+        });
+        assert!(matches!(
+            events.try_recv(),
+            Ok(TreeEvent::NodeCreated { parent: None, .. })
+        ));
+        assert!(events.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_root_without_capabilities_fails_and_keeps_its_route_empty() {
+        let (mut agent, handle) = Agent::new(options());
+        let mut events = handle.subscribe();
+        agent.apply(Event::Enqueue {
+            node: None,
+            input: Message::new(Role::User, vec![Content::new_text("hi")]),
+        });
+        let root = agent.tree.root().unwrap();
+        assert_eq!(agent.tree.node(root).unwrap().phase, Phase::Failed);
+        assert!(agent.tree.node(root).unwrap().route.is_none());
+        let mut failed = false;
+        while let Ok(event) = events.try_recv() {
+            if matches!(
+                event,
+                TreeEvent::PhaseChanged { node, to: Phase::Failed, ref error }
+                    if node == root && error.as_deref().is_some_and(|error| error.contains("no capability"))
+            ) {
+                failed = true;
+            }
+        }
+        assert!(failed);
+    }
+
+    #[tokio::test]
+    async fn a_root_keeps_its_route_across_rounds() {
+        let mut options = options();
+        options.router.capability(capability("chat")).unwrap();
+        let (mut agent, _) = Agent::new(options);
+        agent.apply(Event::Enqueue {
+            node: None,
+            input: Message::new(Role::User, vec![Content::new_text("hi")]),
+        });
+        let root = agent.tree.root().unwrap();
+        assert_eq!(
+            agent.tree.node(root).unwrap().route.as_deref(),
+            Some("chat")
+        );
+        agent.apply(Event::Failed {
+            node: root,
+            job: agent.tree.node(root).unwrap().job,
+            error: "stop".into(),
+        });
+        agent.apply(Event::Enqueue {
+            node: Some(root),
+            input: Message::new(Role::User, vec![Content::new_text("again")]),
+        });
+        assert_eq!(
+            agent.tree.node(root).unwrap().route.as_deref(),
+            Some("chat")
+        );
+        agent.jobs.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_root_without_a_route_picks_an_uncovered_capability() {
+        let mut options = options();
+        options.router.capability(capability("chat")).unwrap();
+        let (mut agent, _) = Agent::new(options);
+        agent.apply(Event::Enqueue {
+            node: None,
+            input: Message::new(Role::User, vec![Content::new_text("hi")]),
+        });
+        let root = agent.tree.root().unwrap();
+        assert_eq!(
+            agent.tree.node(root).unwrap().route.as_deref(),
+            Some("chat")
+        );
+        agent.jobs.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_failed_root_keeps_the_route_it_picked() {
+        let mut options = options();
+        options.router.capability(capability("chat")).unwrap();
+        let (mut agent, _) = Agent::new(options);
+        agent.apply(Event::Enqueue {
+            node: None,
+            input: Message::new(Role::User, vec![Content::new_text("hi")]),
+        });
+        let root = agent.tree.root().unwrap();
+        assert_eq!(
+            agent.tree.node(root).unwrap().route.as_deref(),
+            Some("chat")
+        );
+        agent.apply(Event::Failed {
+            node: root,
+            job: agent.tree.node(root).unwrap().job,
+            error: "boom".into(),
+        });
+        assert_eq!(
+            agent.tree.node(root).unwrap().route.as_deref(),
+            Some("chat")
+        );
+        agent.jobs.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_restored_root_keeps_its_saved_route() {
+        let mut options = options();
+        options
+            .router
+            .capability(capability("chat"))
+            .unwrap()
+            .capability(capability("other"))
+            .unwrap();
+        let (mut agent, _) = Agent::new(options);
+        let mut restored = node(5, Phase::Done);
+        restored.route = Some("chat".into());
+        agent
+            .handle_command(Command::Restore(vec![restored]))
+            .unwrap();
+        agent.apply(Event::Enqueue {
+            node: Some(5),
+            input: Message::new(Role::User, vec![Content::new_text("hi")]),
+        });
+        assert_eq!(agent.tree.node(5).unwrap().route.as_deref(), Some("chat"));
+        agent.jobs.shutdown();
+    }
+
+    #[test]
+    fn a_child_without_a_route_fails() {
+        let (mut agent, _) = Agent::new(options());
+        let mut parent = node(1, Phase::Running);
+        parent.children.push(2);
+        let mut child = node(2, Phase::Running);
+        child.parent = Some(1);
+        child.job = Some(1);
+        child.task_pending = vec![Message::new(Role::User, vec![Content::new_text("orphan")])];
+        agent
+            .handle_command(Command::Restore(vec![parent, child]))
+            .unwrap();
+        assert_eq!(agent.tree.node(2).unwrap().phase, Phase::Failed);
+        assert!(agent.tree.node(2).unwrap().route.is_none());
+    }
+
+    #[test]
+    fn restore_requires_quiescence_but_host_replacement_does_not() {
+        let (mut agent, _) = Agent::new(options());
+        agent
+            .handle_command(Command::Restore(approval_nodes()))
+            .expect("restore an idle tree");
+        assert!(matches!(
+            agent.handle_command(Command::Restore(Vec::new())),
+            Err(CoreError::Denied(_))
+        ));
+        agent
+            .handle_command(Command::SetBuiltin(Some(BuiltinHost::new())))
+            .expect("replace the builtin host while the tree is active");
+        agent
+            .handle_command(Command::SetModule(Some(Arc::new(NoSkills))))
+            .expect("replace the module host while the tree is active");
+        agent
+            .handle_command(Command::SetMcp(None))
+            .expect("clear the mcp host while the tree is active");
+    }
+
+    #[test]
+    fn host_slots_are_set_in_any_order_and_none_clears_them() {
+        let (mut agent, _) = Agent::new(options());
+        agent
+            .handle_command(Command::SetModule(Some(Arc::new(NoSkills))))
+            .expect("set the module before the builtin");
+        agent
+            .handle_command(Command::SetBuiltin(Some(BuiltinHost::new())))
+            .expect("mount the builtin");
+        let skills = blocking_call(&agent, "skills_list");
+        assert_eq!(skills["skills"][0]["name"], json!("a"));
+        agent
+            .handle_command(Command::SetModule(None))
+            .expect("clear the module");
+        let skills = blocking_call(&agent, "skills_list");
+        assert_eq!(skills["skills"], json!([]));
+    }
+
+    fn blocking_call(agent: &Agent, name: &str) -> Value {
+        let router = &agent.router;
+        let Some(crate::router::Resolved::Builtin(host, _)) = router.resolve(name) else {
+            panic!("builtin tool {name} is not resolvable");
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(ToolHost::call(host, name, json!({})))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_launched_tool_keeps_its_router_when_the_host_is_replaced() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let first = Arc::new(Echo {
+            gate: Some(Arc::clone(&gate)),
+            ..Echo::new("first", Arc::clone(&calls))
+        });
+        let second = Arc::new(Echo::new("second", Arc::clone(&calls)));
+        let mut router = Router::new();
+        router.module(Some(first));
+        let (mut agent, _) = Agent::new(AgentOptions {
+            cancel: CancellationToken::new(),
+            router,
+        });
+        let first_node = agent
+            .tree
+            .insert_node(
+                None,
+                Phase::Running,
+                Some("c1".into()),
+                Some("read".into()),
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        agent.tree.node_mut(first_node).unwrap().job = Some(1);
+        agent.tree.node_mut(first_node).unwrap().task_pending =
+            tool_call("c1", "read", json!({"path": "a.txt"}));
+        assert!(agent.launch(first_node).is_empty());
+        agent
+            .handle_command(Command::SetModule(Some(second)))
+            .expect("replace the module while the tool runs");
+        gate.notify_one();
+        let event = agent.event_rx.recv().await.unwrap();
+        assert!(
+            matches!(&event, Event::Completed { result, .. }
+                if result.content == [Content::new_tool_result("c1", json!(["first", {"path":"a.txt"}]))]),
+            "{event:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let next_node = agent
+            .tree
+            .insert_node(
+                None,
+                Phase::Running,
+                Some("c2".into()),
+                Some("read".into()),
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        agent.tree.node_mut(next_node).unwrap().job = Some(1);
+        agent.tree.node_mut(next_node).unwrap().task_pending =
+            tool_call("c2", "read", json!({"path": "b.txt"}));
+        assert!(agent.launch(next_node).is_empty());
+        let event = agent.event_rx.recv().await.unwrap();
+        assert!(
+            matches!(&event, Event::Completed { result, .. }
+                if result.content == [Content::new_tool_result("c2", json!(["second", {"path":"b.txt"}]))]),
+            "{event:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        agent.jobs.shutdown();
+    }
+
+    #[tokio::test]
+    async fn restoring_a_running_call_does_not_request_approval_again() {
+        let mut options = options();
+        options
+            .router
+            .capability(capability("chat"))
+            .unwrap()
+            .module(Some(Arc::new(Echo::new(
+                "ok",
+                Arc::new(AtomicUsize::new(0)),
+            ))));
+        let (mut agent, handle) = Agent::new(options);
+        let mut events = handle.subscribe();
+        let mut nodes = approval_nodes();
+        nodes[1].phase = Phase::Running;
+        agent.handle_command(Command::Restore(nodes)).unwrap();
+        let child = agent.tree.node(2).unwrap();
+        assert_eq!(child.phase, Phase::Running);
+        assert!(child.job.is_some());
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, TreeEvent::ApprovalRequested { .. }));
+        }
+        agent.jobs.shutdown();
+    }
+
+    #[tokio::test]
+    async fn the_handle_reports_a_denied_command() {
+        let handle = Agent::start(options());
+        handle
+            .restore(approval_nodes())
+            .await
+            .expect("restore an idle tree");
+        match handle.restore(Vec::new()).await {
+            Err(CoreError::Denied(reason)) => assert_eq!(reason, "tree is not quiescent"),
+            other => panic!("expected a denied command, got {other:?}"),
+        }
+        handle.shutdown();
     }
 }

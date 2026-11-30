@@ -13,8 +13,9 @@ use wind_agent::tree::event::TreeEvent;
 #[path = "common/lib.rs"]
 mod common;
 
-/// 一句话就能回答的任务, 读日志时可以核对
-const TASK: &str = "用一句话回答: 2+2 等于几;然后识别https://raw.giteeusercontent.com/pcio/windflow/raw/main/docs/preview.png中的内容.";
+const TASK: &str = "用一句话回答: 2+2 等于几;
+识别https://raw.giteeusercontent.com/pcio/windflow/raw/main/docs/preview.png中的内容.";
+// const TASK: &str = "查看本机操作系统信息";
 
 /// 一次往返的最长等待时间
 const FLOW_TIMEOUT: Duration = Duration::from_secs(180);
@@ -23,7 +24,7 @@ const FLOW_TIMEOUT: Duration = Duration::from_secs(180);
 #[tokio::test]
 async fn a_real_llm_flow_test() {
     common::init();
-    let handle = common::start(common::ds_llm_flow_route()).await;
+    let handle = common::start(common::ds_llm_flow_router()).await;
     let mut events = handle.subscribe();
 
     handle

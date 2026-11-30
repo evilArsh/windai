@@ -3,7 +3,6 @@ use super::tree::{JobId, NodeId};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -11,9 +10,6 @@ pub mod dsocr;
 pub mod llm;
 mod rule;
 pub mod toolcall;
-
-/// 单次工具调用的最长等待时间
-pub(crate) const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct Lines<'a, T>(pub &'a [T]);
 

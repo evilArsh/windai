@@ -68,9 +68,9 @@ flowchart LR
 | `Tree`   | 更新节点状态、移动消息、产生执行效果                       | 不直接请求模型或执行工具 |
 | `Node`   | 保存输入、历史、首次结果和交付状态                         | 不直接创建异步任务       |
 | `Agent`  | 串行处理事件、执行效果、构建请求副本                       | 父子状态转换由 Tree 决定 |
-| `Router` | 按路由与输入构建 `Task`，并移交上下文所有权                | 不持有节点状态           |
+| `Router` | 解析工具名称与输入，构建 `Task`，并移交上下文所有权        | 不持有节点状态           |
 | `Jobs`   | 管理异步任务及 `(NodeId, JobId)` 对应的取消令牌            | 不决定结果交付规则       |
-| `Task`   | 执行请求并产生事件；模型任务按注册表生成工具声明与调用决定 | 不直接修改 Tree          |
+| `Task`   | 执行请求并产生事件；模型任务按 Router 声明生成调用决定     | 不直接修改 Tree          |
 
 `Tree.reduce` 完成当前事件的状态更新后返回 `Effect`。`Agent` 按顺序执行效果；任务构建等同步步骤产生的新事件，会在后续原有效果之前处理。异步任务事件通过队列返回。
 
@@ -87,7 +87,7 @@ flowchart LR
 | `id: NodeId`              | 节点身份，在节点后续执行过程中保持不变                          |
 | `parent: Option<NodeId>`  | 父节点；根节点为 `None`                                         |
 | `children: Vec<NodeId>`   | 历史创建的子节点，包括已经交付的子节点                          |
-| `route: Option<String>`   | 共享注册表中的入口名；缺省时使用配置的默认模型能力              |
+| `route: Option<String>`   | 节点使用的工具名称；根节点首次启动时确定，之后保持              |
 | `phase: Phase`            | 当前执行状态                                                    |
 | `job: Option<JobId>`      | 当前运行实例；结束、暂停及恢复加载时清除                        |
 | `task_id: Option<String>` | 父节点分配的任务关联标识，通常等于工具请求的 `call_id`          |
@@ -188,23 +188,31 @@ stateDiagram-v2
 
 ### 请求组装
 
-所有路由使用相同的组装入口：
+所有工具调用使用相同的组装入口：
 
 ```text
 Router.build(&node)
 ```
 
-| 执行类型           | Router 实际使用的数据                                     |
-| ------------------ | --------------------------------------------------------- |
-| LLM                | `contexts` 后接 `task_pending`，构成完整请求副本          |
-| OCR 等一次性能力   | 当前 `task_pending`；当前 OCR 实现仅取第一个内容项        |
-| Builtin / MCP / JS | `task_pending` 中已解包的工具请求，读取调用 ID 和业务参数 |
+| 执行类型                | Router 实际使用的数据                         |
+| ------------------- | -------------------------------------- |
+| LLM                 | `contexts` 后接 `task_pending`，构成完整请求副本  |
+| OCR 等一次性能力          | 当前 `task_pending`；当前 OCR 实现仅取第一个内容项    |
+| Builtin / Mod / MCP | `task_pending` 中已解包的工具请求，读取调用 ID 和业务参数 |
 
 仅 LLM 任务复制完整历史，工具执行不复制与该次调用无关的对话。
 
-`Router` 是一个 Agent 及其整棵 Tree 共享的按名称注册表。默认能力由宿主配置；可见入口以统一的参数信封向模型声明。Host 提供模型能力和内建工具，Mod 按模块提供 MCP 工具与 JS 函数，External 提供外部配置的模型能力。MCP 工具来自 Mod 的 stdio、SSE 或本地实现，传输方式不影响 Tree；声明在注册前发现，不在模型 job 中发现。多个来源同名时按 Host < Mod < External 选择，同级以后注册者为准。
+`Router` 是 Agent 及其整棵 Tree 唯一的工具名称解析入口。一个名称先按覆盖顺序确定归属，后者覆盖前者，顺序为 builtin/capability、`ToolHost`、`ModHost`。`Router` 不缓存 Host 清单，声明与解析每次都同步查询 Host；移除高优先级 Host 后，同一名称自动回退到剩余来源。能力以统一的参数信封向模型声明，内建工具与外部工具使用相同的声明结构。builtin 与 capability 不允许重名：该名称不发布、不参与根节点选择，同名调用返回配置错误。
 
-`ToolPlan` 是模型最终消息中各次调用的决定列表。只有 `build_plan` 解开模型信封，检查可见性、业务参数和调度选项。Tree 先核对决定与调用 ID，再分派、拒绝或挂起。`Route.approval` 开启时，模型可以根据上下文传入 `approval = true` 请求本次调用的人工审批；传入 `false` 或省略时直接通过其他校验并执行。未开启的路由拒绝请求审批，`false` 与省略均不请求审批。工具子节点保存实际参数，审批通知与调用方读取同一份值。例如模型传入 `{"params":{"params":"a.txt"},"approval":true}`，审批通知和工具都收到 `{"params":"a.txt"}`。能力子节点保存展开后的内容，审批通知展示同一组内容。
+`Router` 按值持有内建工具管理器 `BuiltinHost`，克隆 Router 时一并复制。每个内建工具分别由实现 `ToolHost` 的结构体提供：`FsRead`、`FsWrite`、`FsScan`、`FsExec` 和 `SkillsList`。`BuiltinHost` 通过工具名称索引转发调用，不按具体工具类型分支。新增工具通过 `BuiltinHost::register` 注册构造函数；构造函数接收 `BuiltinContext`，即当前 mod 与 MCP Host 引用的集合，并返回 `Arc<dyn ToolHost>`。注册时校验工具声明，拒绝非法名称、非法 schema 和重名；注册失败不改变已有工具集合。
+
+工具的业务参数通过各自的输入 schema 向调用方与模型公开，`BuiltinHost` 不接收具体工具的配置。`fs_scan` 的 `limit` 指定本次扫描的最大条目数，省略时为 2000；`fs_exec` 的 `timeout_ms` 指定本次执行的超时毫秒数，省略时为 30000。两项参数均须为正整数，显式值直接用于本次调用，不受额外配置上限截断，也不改变后续调用的默认值。
+
+修改 mod 或 MCP 槽位时，Router 将当前的 Host 引用同步到已挂载的内建管理器，管理器调用各注册构造函数生成使用新引用的实例。工具声明在注册时固定，构造函数重新执行时须提供相同的声明。后续调用使用新实例，已构建的工具任务继续使用构建时的 Router 与 Host。无依赖的工具可以在构造函数中返回已有实例的 `Arc` 副本，以保留实例状态。
+
+`Router::build` 在节点启动时按当前 Router 重新解析名称，并把解析结果绑定到任务：能力创建一次 LLM 或 OCR 请求，普通工具创建一次 Host 调用。根节点没有路由时，`build` 从未被覆盖的能力中选择一个写入节点；子节点没有路由则失败。工具任务持有构建时的 Router，因此 Host 替换只影响之后构建的任务。
+
+`ToolPlan` 是模型最终消息中各次调用的决定列表。只有 `build_plan` 解开模型信封，检查名称归属、业务参数和调度选项。Tree 先核对决定与调用 ID，再分派、拒绝或挂起。`Tool.approval` 开启时，模型可以根据上下文传入 `approval = true` 请求本次调用的人工审批；传入 `false` 或省略时直接通过其他校验并执行。未开启的工具拒绝请求审批，`false` 与省略均不请求审批。工具子节点保存实际参数，审批通知与调用方读取同一份值。例如模型传入 `{"params":{"params":"a.txt"},"approval":true}`，审批通知和工具都收到 `{"params":"a.txt"}`。能力子节点保存展开后的内容，审批通知展示同一组内容。
 
 ### 普通任务执行
 
@@ -382,15 +390,15 @@ sequenceDiagram
     end
 ```
 
-模型选择 `approval = true` 的后台调用先创建待审批节点，并向父节点写入后台标记；审批通过后转入后台执行，父节点不等待。被拒绝时，错误结果按后台结果规则转为父节点 `pending`，作为下一次运行的输入。路由开启 `approval` 且本次调用省略该参数或传入 `false` 时，仍可后台执行。
+模型选择 `approval = true` 的后台调用先创建待审批节点，并向父节点写入后台标记；审批通过后转入后台执行，父节点不等待。被拒绝时，错误结果按后台结果规则转为父节点 `pending`，作为下一次运行的输入。工具开启 `approval` 且本次调用省略该参数或传入 `false` 时，仍可后台执行。
 
 ## 恢复与持久化边界
 
 ### 恢复入口与判定
 
-恢复输入通过 `AgentHandle::restore` 提供。该方法用给定的节点集合覆盖全部树节点，随后逐个处理 `Recovered`。`AgentHandle::register_routes(source, routes)` 原子替换指定来源的全部路由；以空集合卸载该来源。Mod 的 MCP 与 JS 路由在同一批次提交。工具发现失败时不提交，避免被误认为卸载。恢复使用当前注册表，不保留跨进程的路由版本。
+恢复输入通过 `AgentHandle::restore` 提供。该方法用给定的节点集合覆盖全部树节点，随后逐个处理 `Recovered`。`restore` 只在树静止时接受，否则返回 `CoreError::Denied`；静止的判定与 `TreeEvent::Sealed` 相同：没有节点，或全部节点为终态且不存在排队输入和未领取结果。`restore` 以传入节点为准。正在执行的节点因此不会被 `restore` 覆盖。
 
-这些方法都经过 Agent 的事件循环串行执行，仅当树静止时被接受，否则返回 `CoreError::Denied`。静止的判定与 `TreeEvent::Sealed` 相同：没有节点，或全部节点为终态且不存在排队输入和未领取结果。正在执行的节点因此不会被覆盖。
+Host 槽位不经过树，由 `AgentHandle::set_builtin`、`AgentHandle::set_module`、`AgentHandle::set_mcp` 分别替换，传入 `None` 表示清空。这些方法不要求树静止：Agent 用 `Arc::make_mut` 修改自己的 `Router`，没有任务持有旧 Router 时原地更新，否则先复制再修改。已构建的任务继续使用构建时的 Router 与 Host，后续构建的任务使用新配置。生产 mod 与 MCP Host 的组装由调用方负责。
 
 `Tree::restore` 校正节点及 job 计数器，并清除旧 `job`。旧进程的任务已经不存在，不能将旧 job 标识视为仍在执行的证明。其他节点数据保持恢复时的值。
 
@@ -438,7 +446,7 @@ sequenceDiagram
     end
 ```
 
-恢复运行态工具时，按当前路由核对输入并使用保存的业务参数重试。`Route.approval` 仅允许模型按次申请审批，不使运行态节点重新挂起；待审批节点仍按原状态重新发布审批请求。`call_id` 保持不变，运行实例使用新的 `job`。重试可能重复外部副作用，本设计不保证跨重启恰好执行一次。
+恢复运行态工具时，按当前 Router 核对输入并使用保存的业务参数重试。`Tool.approval` 仅允许模型按次申请审批，不使运行态节点重新挂起；待审批节点仍按原状态重新发布审批请求。`call_id` 保持不变，运行实例使用新的 `job`。重试可能重复外部副作用，本设计不保证跨重启恰好执行一次。
 
 父节点领取结果后尚未完成自身 job 时，结果已存在父节点 `task_pending`，子节点 `delivered` 已为 `true`。恢复父节点只需重用当前输入，不再次向子节点索取结果。
 
@@ -524,7 +532,7 @@ sequenceDiagram
 
 | 执行效果             | Agent 的行为                                                          |
 | -------------------- | --------------------------------------------------------------------- |
-| `Launch { node }`    | 读取当前 job 和输入副本，通过 Router 构建任务并交给 Jobs              |
+| `Launch { node }`    | 为根节点确定路由，读取当前 job 和输入副本，构建任务并交给 Jobs        |
 | `Stop { node, job }` | 取消对应运行实例                                                      |
 | `Publish(TreeEvent)` | 发布节点、状态、增量或静止通知；终态相位先补发 `Done`；广播并写入日志 |
 
@@ -554,12 +562,12 @@ result 为空
 | 同文件的 `Node::take_result`                              | 一次性领取结果并永久设置 `delivered`         |
 | 同文件的 `Tree::restore`                                  | 覆盖全部节点、校正 ID、清除旧 job            |
 | [reduce.rs](core/agent/src/tree/reduce.rs) 的 `completed` | 区分工具链继续与最终结束                     |
-| `plan.rs` 的 `build_plan`                                 | 解开模型信封并为各工具调用生成决定           |
+| `tools.rs` 的 `build_plan`                                | 解开模型信封并为各工具调用生成决定           |
 | 同文件的 `collect_results`                                | 将同步结果送入当前输入、后台结果送入后续输入 |
 | 同文件的 `resume`、`start_round`                          | 检查阻塞条件、准备当前输入并启动 job         |
 | 同文件的 `abort_node`、`reenter_parent_if_ready`          | 取消归档及未交付节点的父节点推进             |
-| [handler.rs](core/agent/src/handler.rs) 的 `launch`       | 组装请求副本，不修改节点历史和当前输入       |
-| [router.rs](core/agent/src/router.rs)                     | 按路由构建实际任务                           |
+| [handler.rs](core/agent/src/handler.rs) 的 `launch`       | 组装请求副本并以可变借用交给 Router 构建     |
+| [router.rs](core/agent/src/router.rs)                     | 按名称解析来源并构建实际任务                 |
 | [jobs.rs](core/agent/src/jobs.rs)                         | 异步执行、事件返回和运行实例取消             |
 
 变更实现时，应优先验证以下行为：

@@ -3,7 +3,7 @@ use super::{Lines, Task, TaskContext};
 use crate::block::{BlockAbsorb, BlockDelta};
 use crate::error::Result;
 use crate::router::Router;
-use crate::tools::plan::build_plan;
+use crate::tools::build_plan;
 use crate::tree::event::Event;
 use async_stream::try_stream;
 use futures::{Stream, StreamExt, stream};
@@ -187,7 +187,7 @@ mod tests {
     use super::{LlmJob, rewrite_body};
     use crate::jobs::rule::compile_rules;
     use crate::jobs::{Task, TaskContext};
-    use crate::router::{Route, RouteSource, Router};
+    use crate::router::{Capability, Router};
     use crate::tree::event::Event;
     use serde_json::json;
     use std::sync::Arc;
@@ -240,14 +240,14 @@ mod tests {
             chat(),
             Vec::new(),
             model(Some(r#"[{"type": "remove", "path": "x"}]"#)),
-            Arc::new(Router::new("chat")),
+            Arc::new(Router::new()),
         );
         assert!(with_rules.rules.is_some());
         let broken = LlmJob::new(
             chat(),
             Vec::new(),
             model(Some("not json")),
-            Arc::new(Router::new("chat")),
+            Arc::new(Router::new()),
         );
         assert!(broken.rules.is_none());
     }
@@ -264,12 +264,13 @@ mod tests {
         let mut model = model(None);
         model.base_url = format!("http://{}", listener.local_addr().unwrap());
         model.config = Some([("stream".into(), json!(true))].into_iter().collect());
-        let mut router = Router::new("chat");
+        let mut router = Router::new();
         router
-            .replace(
-                RouteSource::Host,
-                vec![Route::capability("chat", "chat capability", model.clone())],
-            )
+            .capability(Capability {
+                name: "chat".into(),
+                description: "chat capability".into(),
+                model: model.clone(),
+            })
             .unwrap();
         let job = Box::new(LlmJob::new(chat(), Vec::new(), model, Arc::new(router)));
         let server = async {

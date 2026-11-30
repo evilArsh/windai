@@ -2,7 +2,8 @@ use serde_json::{Map, Value, json};
 use std::str::FromStr;
 use tokio_util::sync::CancellationToken;
 use wind_agent::handler::{Agent, AgentHandle, AgentOptions};
-use wind_agent::router::{Route, RouteSource, Router};
+use wind_agent::router::{Capability, Router};
+use wind_agent::tools::BuiltinHost;
 use wind_ai::{AdapterType, Content, Message, Model, Role};
 
 pub fn init() {
@@ -13,37 +14,36 @@ pub fn init() {
         .try_init();
 }
 
-pub fn ds_llm_flow_route() -> Vec<Route> {
-    vec![
-        Route {
-            mode: true,
-            fork: true,
-            ..Route::capability(
-                "deepseek-chat",
-                "DeepSeek LLM capability, support 1m contexts",
-                Model {
-                    name: env("TEST_MODEL"),
-                    adapter: adapter("TEST_ADAPTER"),
-                    base_url: env("TEST_BASE_URL"),
-                    api_key: env("TEST_KEY"),
-                    endpoint: Some(env("TEST_ENDPOINT")),
-                    config: Some(config(json!({
-                        "stream": env("TEST_STREAM") == "true",
-                        "reasoning": {"effort": "high"},
-                        // "tools": [
-                        //     {"type": "deepseek_web_search", "name": "deepseek_web_search"},
-                        //     {"type": "deepseek_read_url", "name": "deepseek_read_url"}
-                        // ],
-                    }))),
-                    // {"reasoning": {"effort": "none/low/high/max"}}
-                    rule_str: None,
-                },
-            )
-        },
-        Route::capability(
-            "deepseek-ocr",
-            "DeepSeek OCR capability, support image, pdf, microsoft world, excel",
-            Model {
+pub fn ds_llm_flow_router() -> Router {
+    let mut router = Router::new();
+    router
+        .capability(Capability {
+            name: "deepseek-chat".into(),
+            description: "DeepSeek LLM capability, support 1m contexts".into(),
+            model: Model {
+                name: env("TEST_MODEL"),
+                adapter: adapter("TEST_ADAPTER"),
+                base_url: env("TEST_BASE_URL"),
+                api_key: env("TEST_KEY"),
+                endpoint: Some(env("TEST_ENDPOINT")),
+                config: Some(config(json!({
+                    "stream": env("TEST_STREAM") == "true",
+                    "reasoning": {"effort": "high"},
+                    // "tools": [
+                    //     {"type": "deepseek_web_search", "name": "deepseek_web_search"},
+                    //     {"type": "deepseek_read_url", "name": "deepseek_read_url"}
+                    // ],
+                }))),
+                // {"reasoning": {"effort": "none/low/high/max"}}
+                rule_str: None,
+            },
+        })
+        .expect("register the llm capability")
+        .capability(Capability {
+            name: "deepseek-ocr".into(),
+            description: "DeepSeek OCR capability, support image, pdf, microsoft word, excel"
+                .into(),
+            model: Model {
                 name: env("TEST_OCR_MODEL"),
                 adapter: adapter("TEST_OCR_ADAPTER"),
                 base_url: env("TEST_OCR_BASE_URL"),
@@ -52,16 +52,14 @@ pub fn ds_llm_flow_route() -> Vec<Route> {
                 config: None,
                 rule_str: None,
             },
-        ),
-    ]
+        })
+        .expect("register the ocr capability")
+        .builtin(Some(BuiltinHost::new()));
+    router
 }
 
 /// 挂上真实路由的 Agent
-pub async fn start(route: Vec<Route>) -> AgentHandle {
-    let mut router = Router::new("deepseek-chat");
-    router
-        .replace(RouteSource::Host, route)
-        .expect("register the routes");
+pub async fn start(router: Router) -> AgentHandle {
     Agent::start(AgentOptions {
         router,
         cancel: CancellationToken::new(),

@@ -7,28 +7,61 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 use wind_agent::error::Result;
 use wind_agent::handler::{Agent, AgentOptions};
-use wind_agent::router::{Route, RouteSource, Router};
-use wind_agent::tools::{McpCaller, Spec};
+use wind_agent::router::{Capability, Router};
+use wind_agent::tools::{Tool, ToolHost};
 use wind_agent::tree::event::TreeEvent;
 use wind_ai::{AdapterType, Content, Message, Model, Role};
 
-struct Echo(mpsc::UnboundedSender<Value>);
+struct ReadHost {
+    tool: Tool,
+    calls: mpsc::UnboundedSender<Value>,
+}
 
 #[async_trait]
-impl McpCaller for Echo {
+impl ToolHost for ReadHost {
     async fn call(&self, name: &str, args: Value) -> Result<Value> {
         assert_eq!(name, "read");
-        self.0.send(args.clone()).unwrap();
+        self.calls.send(args.clone()).unwrap();
         Ok(args)
     }
 
-    async fn list_tools(&self) -> Result<Vec<Spec>> {
-        Ok(vec![Spec {
-            name: "read".into(),
-            description: "read a file".into(),
-            parameters: Some(json!({"type":"object", "required":["params"], "properties":{"params":{"type":"string"}}}).try_into().unwrap()),
-        }])
+    fn list_tools(&self) -> Vec<Tool> {
+        vec![self.tool.clone()]
     }
+
+    fn get(&self, name: &str) -> Option<&Tool> {
+        (self.tool.name == name).then_some(&self.tool)
+    }
+}
+
+fn read_host(input: Value) -> (Arc<ReadHost>, mpsc::UnboundedReceiver<Value>) {
+    let (calls, receiver) = mpsc::unbounded_channel();
+    (
+        Arc::new(ReadHost {
+            tool: read_tool(input),
+            calls,
+        }),
+        receiver,
+    )
+}
+
+fn read_tool(input: Value) -> Tool {
+    Tool {
+        name: "read".into(),
+        description: "read a file".into(),
+        input: Some(input.try_into().unwrap()),
+        mode: true,
+        fork: false,
+        approval: true,
+    }
+}
+
+fn text_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["params"],
+        "properties": {"params": {"type": "string"}},
+    })
 }
 
 async fn exchange(listener: &TcpListener, message: Value) -> Value {
@@ -55,15 +88,22 @@ async fn exchange(listener: &TcpListener, message: Value) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+fn model(base_url: String) -> Model {
+    Model::new("chat", AdapterType::OpenAICompletion, base_url, "test")
+}
+
+fn chat_capability(model: Model) -> Capability {
+    Capability {
+        name: "chat".into(),
+        description: "chat capability".into(),
+        model,
+    }
+}
+
 #[tokio::test]
 async fn capability_approval_shows_its_contents_and_runs_the_child() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let model = Model::new(
-        "chat",
-        AdapterType::OpenAICompletion,
-        format!("http://{}", listener.local_addr().unwrap()),
-        "test",
-    );
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         let request = json!({
             "role": "assistant",
@@ -82,12 +122,9 @@ async fn capability_approval_shows_its_contents_and_runs_the_child() {
         (parent, child, resumed)
     });
 
-    let mut router = Router::new("chat");
+    let mut router = Router::new();
     router
-        .replace(
-            RouteSource::Host,
-            vec![Route::capability("chat", "chat capability", model)],
-        )
+        .capability(chat_capability(model(base_url.clone())))
         .unwrap();
     let agent = Agent::start(AgentOptions {
         router,
@@ -146,14 +183,9 @@ async fn capability_approval_shows_its_contents_and_runs_the_child() {
 }
 
 #[tokio::test]
-async fn mod_tool_receives_the_exact_arguments_displayed_for_approval() {
+async fn a_replaced_host_serves_the_call_once_the_approval_arrives() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let model = Model::new(
-        "chat",
-        AdapterType::OpenAICompletion,
-        format!("http://{}", listener.local_addr().unwrap()),
-        "test",
-    );
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         let message = json!({"role":"assistant", "tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":r#"{"params":{"params":"a.txt"},"approval":true}"#}}]});
         let first = exchange(&listener, message).await;
@@ -161,16 +193,13 @@ async fn mod_tool_receives_the_exact_arguments_displayed_for_approval() {
         (first, second)
     });
 
-    let (calls, mut received) = mpsc::unbounded_channel();
-    let mut router = Router::new("chat");
-    let mut chat = Route::capability("chat", "chat capability", model);
-    chat.visible = false;
-    router.replace(RouteSource::Host, vec![chat]).unwrap();
-    let mut tools = Route::discover_mcp(Arc::new(Echo(calls))).await.unwrap();
-    tools[0].approval = true;
+    let (old, _old_calls) = read_host(text_schema());
+    let (new, mut new_calls) = read_host(text_schema());
+    let mut router = Router::new();
     router
-        .replace(RouteSource::Mod("files".into()), tools)
-        .unwrap();
+        .capability(chat_capability(model(base_url.clone())))
+        .unwrap()
+        .mcp(Some(old));
     let agent = Agent::start(AgentOptions {
         router,
         cancel: Default::default(),
@@ -196,16 +225,9 @@ async fn mod_tool_receives_the_exact_arguments_displayed_for_approval() {
                     assert!(!approved);
                     assert_eq!((task_id.as_str(), route.as_str()), ("c1", "read"));
                     assert_eq!(args, json!({"params":"a.txt"}));
-                    assert!(received.try_recv().is_err());
-                    assert!(
-                        agent
-                            .register_routes(RouteSource::Mod("files".into()), vec![])
-                            .await
-                            .is_err()
-                    );
+                    agent.set_mcp(Some(new.clone())).await.unwrap();
                     agent.approve(node, task_id.as_str()).await.unwrap();
-                    agent.approve(node, task_id.as_str()).await.unwrap();
-                    assert_eq!(received.recv().await.unwrap(), args);
+                    assert_eq!(new_calls.recv().await.unwrap(), args);
                     approved = true;
                 }
                 TreeEvent::Sealed { .. } => break,
@@ -213,15 +235,20 @@ async fn mod_tool_receives_the_exact_arguments_displayed_for_approval() {
             }
         }
         assert!(approved);
-        assert!(received.try_recv().is_err());
         let (first, second) = server.await.unwrap();
-        assert_eq!(first["tools"].as_array().unwrap().len(), 1);
+        let names: Vec<&str> = first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["chat", "read"]);
         assert_eq!(
-            first.pointer("/tools/0/function/parameters/properties/approval/type"),
+            first.pointer("/tools/1/function/parameters/properties/approval/type"),
             Some(&json!("boolean"))
         );
         assert_eq!(
-            first.pointer("/tools/0/function/parameters/properties/params/properties/params/type"),
+            first.pointer("/tools/1/function/parameters/properties/params/properties/params/type"),
             Some(&json!("string"))
         );
         assert!(
@@ -233,6 +260,74 @@ async fn mod_tool_receives_the_exact_arguments_displayed_for_approval() {
         );
     })
     .await
-    .expect("tool call and parent continuation must finish");
+    .expect("the replaced host must serve the approved call");
+    agent.shutdown();
+}
+
+#[tokio::test]
+async fn an_incompatible_replacement_fails_the_call_before_the_host_runs() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let message = json!({"role":"assistant", "tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":r#"{"params":{"params":"a.txt"},"approval":true}"#}}]});
+        let first = exchange(&listener, message).await;
+        let second = exchange(&listener, json!({"role":"assistant","content":"done"})).await;
+        (first, second)
+    });
+
+    let (replacement, mut replacement_calls) = read_host(json!({
+        "type": "object",
+        "required": ["params"],
+        "properties": {"params": {"type": "integer"}},
+    }));
+    let mut router = Router::new();
+    router
+        .capability(chat_capability(model(base_url.clone())))
+        .unwrap()
+        .mcp(Some(Arc::new(ReadHost {
+            tool: read_tool(text_schema()),
+            calls: mpsc::unbounded_channel().0,
+        })));
+    let agent = Agent::start(AgentOptions {
+        router,
+        cancel: Default::default(),
+    });
+    let mut events = agent.subscribe();
+    agent
+        .enqueue(
+            None,
+            Message::new(Role::User, vec![Content::new_text("read the file")]),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.unwrap() {
+                TreeEvent::ApprovalRequested { node, task_id, .. } => {
+                    agent.set_mcp(Some(replacement.clone())).await.unwrap();
+                    agent.approve(node, task_id.as_str()).await.unwrap();
+                }
+                TreeEvent::Sealed { .. } => break,
+                _ => (),
+            }
+        }
+        assert!(replacement_calls.try_recv().is_err());
+        let (_, second) = server.await.unwrap();
+        let failure = second["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool" && message["tool_call_id"] == "c1")
+            .expect("the failure must reach the parent as a tool result");
+        assert!(
+            failure["content"]
+                .as_str()
+                .unwrap()
+                .contains("invalid tool params"),
+            "{failure}"
+        );
+    })
+    .await
+    .expect("an incompatible host must fail the call without running it");
     agent.shutdown();
 }
