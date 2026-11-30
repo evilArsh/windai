@@ -285,6 +285,7 @@ impl Agent {
             job: job_id,
             cancel: self.cancel.child_token(),
         };
+        log::debug!("[Agent Launch] {}", node);
 
         match self.router.build(node) {
             Ok(task) => {

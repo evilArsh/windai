@@ -21,7 +21,7 @@ const TASK: &str = "用一句话回答: 2+2 等于几;
 const FLOW_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[ignore = "need .env"]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 5)]
 async fn a_real_llm_flow_test() {
     common::init();
     let handle = common::start(common::ds_llm_flow_router()).await;

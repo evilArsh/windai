@@ -1,7 +1,8 @@
 use super::rule::{apply_rules, context_of, rules_of};
-use super::{Lines, Task, TaskContext};
+use super::{Task, TaskContext};
 use crate::block::{BlockAbsorb, BlockDelta};
 use crate::error::Result;
+use crate::jobs::Lines;
 use crate::router::Router;
 use crate::tools::build_plan;
 use crate::tree::event::Event;
@@ -41,10 +42,10 @@ pub struct LlmJob {
 impl LlmJob {
     pub fn new(adapter: Chat, contexts: Vec<Message>, model: Model, router: Arc<Router>) -> Self {
         log::debug!(
-            "[New LlmTask]\nmodel: {}\nadapter: {}\ncontexts: {}",
+            "[New LlmTask] model={} adapter={} contexts={}",
             model,
             adapter.as_ref(),
-            Lines(&contexts)
+            contexts.len()
         );
 
         Self {
@@ -81,7 +82,7 @@ impl LlmJob {
                 return
             }
             let tools = router.tools();
-            log::debug!("[LlmTask] tools: {}", Lines(&tools));
+            log::debug!("[LlmTask] tools=\n{}", Lines(&tools));
             let prepared = adapter.body(
                 model,
                 contexts,

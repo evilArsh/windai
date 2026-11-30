@@ -4,6 +4,7 @@ pub mod reduce;
 pub use phase::Phase;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::mem;
 use wind_ai::{Content, Message, Role};
 pub type NodeId = i64;
@@ -37,6 +38,30 @@ pub struct Node {
     delivered: bool,
     error: Option<String>,
 }
+
+impl fmt::Display for Node {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "node #{} [{}] route={} job={} parent={} detached={} children={} task_pending={} contexts={} pending={} result={} delivered={} error={} task={}",
+            self.id,
+            self.phase,
+            self.route.as_deref().unwrap_or("-"),
+            self.job.unwrap_or(-1),
+            self.parent.unwrap_or(-1),
+            self.detached,
+            self.children.len(),
+            self.task_pending.len(),
+            self.contexts.len(),
+            self.pending.len(),
+            self.result.is_some(),
+            self.delivered,
+            self.error.as_deref().unwrap_or("-"),
+            self.task_id.as_deref().unwrap_or("-"),
+        )
+    }
+}
+
 impl Node {
     pub(crate) fn new(id: NodeId, parent: Option<NodeId>, phase: Phase) -> Self {
         Self {

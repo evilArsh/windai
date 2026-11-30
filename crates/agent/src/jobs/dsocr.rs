@@ -1,5 +1,5 @@
 use super::rule::{apply_rules_to_content, rules_of};
-use super::{Lines, Task, TaskContext};
+use super::{Task, TaskContext};
 use crate::tools::ToolPlan;
 use crate::tree::event::Event;
 use tokio::sync::mpsc;
@@ -17,10 +17,10 @@ pub struct DsOcrJob {
 impl DsOcrJob {
     pub fn new(adapter: Ocr, input: Vec<Content>, model: Model) -> Self {
         log::debug!(
-            "[New DsOcrTask]\nmodel: {}\nadapter: {}\ninput: {}",
+            "[New DsOcrTask] model={} adapter={} input={}",
             model,
             adapter.as_ref(),
-            Lines(&input)
+            input.len()
         );
         Self {
             adapter,
@@ -36,11 +36,6 @@ impl Task for DsOcrJob {
     async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
         let node = ctx.node;
         let job = ctx.job;
-        log::debug!(
-            "[DsOcrTask]\nmodel: {:?}, input: {:?}",
-            self.model,
-            self.input
-        );
         let Self {
             adapter,
             model,
