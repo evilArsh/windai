@@ -1,5 +1,5 @@
 [package]
-name = "wind-ai"
+name = "ai"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

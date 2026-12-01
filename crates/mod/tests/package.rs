@@ -1,7 +1,7 @@
+use module::{McpConfig, ModError, Package};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use wind_mod::{McpConfig, ModError, Package};
 
 fn write(path: &Path, content: &str) {
     fs::create_dir_all(path.parent().expect("get the parent")).expect("create the parent dir");

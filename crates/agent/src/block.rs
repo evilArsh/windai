@@ -1,7 +1,7 @@
+use ai::{Content, Delta, FunctionCall, Meta, Role, Usage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::mem::{Discriminant, discriminant};
-use wind_ai::{Content, Delta, FunctionCall, Meta, Role, Usage};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Message {
@@ -11,8 +11,8 @@ pub struct Message {
     pub meta: Meta,
 }
 
-impl From<wind_ai::Message> for Message {
-    fn from(message: wind_ai::Message) -> Self {
+impl From<ai::Message> for Message {
+    fn from(message: ai::Message) -> Self {
         let blocks = message
             .content
             .into_iter()
@@ -27,9 +27,9 @@ impl From<wind_ai::Message> for Message {
         }
     }
 }
-impl From<Message> for wind_ai::Message {
+impl From<Message> for ai::Message {
     fn from(val: Message) -> Self {
-        wind_ai::Message {
+        ai::Message {
             role: val.role,
             content: val.content.into_iter().map(|c| c.content).collect(),
             meta: val.meta,

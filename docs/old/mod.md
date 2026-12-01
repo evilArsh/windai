@@ -4,7 +4,7 @@ mod 是对宿主能力的扩展包。一个 mod 由一个版本目录、一份 `
 宿主安装它、在话题上启用它，并按启用关系加载提示词、技能、MCP 服务与前端组件。
 
 本文描述包布局、清单字段、安装与启用生命周期、资源读取与订阅装配。脚本服务
-`wind-script` 已实现；本文只描述宿主如何使用它，不描述其内部。事件派发语义见「事件」；
+`script` 已实现；本文只描述宿主如何使用它，不描述其内部。事件派发语义见「事件」；
 MCP 服务连接见「MCP」；数据库表见「存储」。
 
 ## 包布局
@@ -12,7 +12,7 @@ MCP 服务连接见「MCP」；数据库表见「存储」。
 ```text
 <root>/mods/<name>/<version>/         版本目录
     mod.json                          清单
-    scripts/index.js                  脚本入口（由 wind-script 加载）
+    scripts/index.js                  脚本入口（由 script 加载）
     prompts/                          提示词文件
         *.md
         *.txt
@@ -182,7 +182,7 @@ pub struct EmitDecl {
 ### 生成 schema
 
 `wind_mod::manifest_schema()` 由 `schemars::schema_for!(Manifest)` 加额外约束生成，输出在
-`docs/manifest.schema.json`。清单结构变化后应重新生成该文件；`wind-mod` 的测试会把生成的
+`docs/manifest.schema.json`。清单结构变化后应重新生成该文件；`module` 的测试会把生成的
 schema 与解析器行为对齐。
 
 ## 安装与启用
@@ -473,10 +473,10 @@ engine_id = rquickjs-sys=<version>;arch=<ARCH>;ptr=<32|64>;endian=<le|be>
 
 | 项 | 现状 |
 | --- | --- |
-| `wind-script` | 已实现 `ScriptService`；`ModCaller` 由 `wind-core::script::ScriptRuntime` 提供 |
-| `scripts/` | 由 `wind-script` 的加载器读取，入口固定为 `scripts/index.js` |
+| `script` | 已实现 `ScriptService`；`ModCaller` 由 `core::script::ScriptRuntime` 提供 |
+| `scripts/` | 由 `script` 的加载器读取，入口固定为 `scripts/index.js` |
 | `mcp/` | 只有路径常量，没有资源加载器；MCP 服务只来自清单 `mcpServers` |
-| `events.emit` | 清单校验完整；`ModEmitter` 由 `wind-core::script` 按清单构造，`retention` 参与投递 |
+| `events.emit` | 清单校验完整；`ModEmitter` 由 `core::script` 按清单构造，`retention` 参与投递 |
 | `requests` | 不会出现在模型工具目录；没有调用入口 |
 | `callableBy` | 已解析，未在任何调用边界强制 |
 | `inputSchema` / `outputSchema` | 只做清单期校验，运行期不强制 |

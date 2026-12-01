@@ -5,10 +5,10 @@ use super::tools::{
     BuiltinContext, BuiltinHost, ModHost, Tool, ToolHost, check_name, stored_call, stored_request,
 };
 use crate::tree::Node;
+use ai::{Adapter, Content, Message, Model, Tools, adapter_of};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use wind_ai::{Adapter, Content, Message, Model, Tools, adapter_of};
 
 /// 一次模型请求的入口
 #[derive(Clone)]
@@ -95,6 +95,7 @@ impl Router {
         self
     }
 
+    // todo: 监听配置更新, 优化skills, prompts注入逻辑
     pub fn module(&mut self, module: Option<Arc<dyn ModHost>>) -> &mut Self {
         self.module = module;
         self.sync_builtin();
@@ -327,10 +328,10 @@ mod tests {
     use super::{Capability, Router};
     use crate::tools::{BuiltinHost, ModHost, Skill, Tool, ToolHost};
     use crate::tree::{Node, Phase};
+    use ai::{AdapterType, Model, Role};
     use async_trait::async_trait;
     use serde_json::Value;
     use std::sync::Arc;
-    use wind_ai::{AdapterType, Model, Role};
 
     struct Mod;
 

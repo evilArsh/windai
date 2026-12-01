@@ -1,11 +1,11 @@
 //! 覆盖一次识别往返的地址、认证头、表单与响应映射
 
+use ai::{AdapterType, Content, Model, Ocr, ProviderError, adapter_of};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use wind_ai::{AdapterType, Content, Model, Ocr, ProviderError, adapter_of};
 
 const RESULT: &str = "\n\n\n{\"id\":\"ocr-1\",\"object\":\"ocr.result\",\"created\":1735689600,\"purpose\":\"rich_layout_recognition\",\"page_count\":2,\"pages\":[{\"index\":0,\"text\":\"first\",\"finish_reason\":\"stop\"},{\"index\":1,\"text\":\"second\",\"finish_reason\":\"stop\"}],\"usage\":{\"input_tokens\":120,\"output_tokens\":30,\"total_tokens\":150}}";
 
@@ -77,7 +77,7 @@ async fn the_form_carries_the_purpose_and_the_file() {
             .any(|window| window == b"\x89PNG\r\n\x1a\n"),
         "the raw bytes of the file ride along"
     );
-    assert_eq!(message.role, wind_ai::Role::User);
+    assert_eq!(message.role, ai::Role::User);
     let pages: Vec<serde_json::Value> = message
         .content
         .iter()

@@ -1,10 +1,10 @@
 # MCP
 
-`wind-mcp` 是 MCP（Model Context Protocol）客户端与内建服务的宿主。它按引用管理服务
+`mcp` 是 MCP（Model Context Protocol）客户端与内建服务的宿主。它按引用管理服务
 实例，完成握手、工具枚举与工具调用，并把服务生命周期发布为事件。
 
 本文描述配置类型、注册表状态机、启动规划、连接行为、内建 `fs`、`skills` 与 `workspace`
-服务，以及它与 `wind-core` 资源适配的接缝。mod 如何声明 `mcpServers` 见「Mod」；事件派发见
+服务，以及它与 `core` 资源适配的接缝。mod 如何声明 `mcpServers` 见「Mod」；事件派发见
 「事件」。
 
 ## 概念
@@ -438,7 +438,7 @@ pub struct SkillsListRequest {
   数组。`resultType`、`isError` 与 `_meta` 不进入载荷。
 - `release_topic(topic_id)` 释放主引用与内建引用；`shutdown` 关闭注册表。
 
-`McpService` 定义在 `wind-wire`，当前有 `list_tools`、`tool_call`、`tool_calls` 三个
+`McpService` 定义在 `wire`，当前有 `list_tools`、`tool_call`、`tool_calls` 三个
 方法。`wind_core::llm::tools::execute_plan` 使用批量方法，一轮只产生一次注册表调用。
 
 当前 `ResourceService` 只为话题作用域发布内建服务；`BuiltinScope::Global` 没有调用方。

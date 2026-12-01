@@ -1,12 +1,12 @@
 use crate::error::{ModError, Result};
 use crate::manifest::{MOD_MANIFEST, MOD_PROMPT_EXTS, Manifest, SubRoot};
 use crate::skills::{self, SkillsMeta};
+use mcp::{McpConfig, McpDefinition};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use wind_mcp::{McpConfig, McpDefinition};
 
 /// 一个解压到目录中的 mod
 #[derive(Debug, Clone)]

@@ -6,7 +6,7 @@
  *
  * 实现状态：
  *
- * - `wind-script` 已实现：QuickJS 运行时、`scripts/index.js` 加载、导出函数调用、
+ * - `script` 已实现：QuickJS 运行时、`scripts/index.js` 加载、导出函数调用、
  *   `ctx.emit`、`ctx.notify`、`ctx.log`。
  * - 事件派发已接入：`intercept` 与 `observe` 订阅都会调用脚本处理函数。
  * - 清单的字段、校验与生成 schema 见 `docs/manifest.schema.json`。

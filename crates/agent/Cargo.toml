@@ -1,13 +1,13 @@
 [package]
-name = "wind-agent"
+name = "agent"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
-wind-ai = { path = "../ai" }
-wind-rule = { path = "../rule" }
+ai = { workspace = true }
+rule = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }

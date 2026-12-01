@@ -1,8 +1,8 @@
 use super::{JobId, NodeId, Phase};
 use crate::block::BlockDelta;
 use crate::tools::ToolPlan;
+use ai::Message;
 use serde_json::Value;
-use wind_ai::Message;
 
 /// 对外事件
 #[derive(Debug, Clone)]

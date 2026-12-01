@@ -1,5 +1,5 @@
 use crate::tools::Skill;
-use wind_ai::{Content, Message, Role};
+use ai::{Content, Message, Role};
 
 pub(crate) fn system_message(prompts: Vec<String>, skills: Vec<Skill>) -> Option<Message> {
     let mut sections: Vec<String> = prompts

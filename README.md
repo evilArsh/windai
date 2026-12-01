@@ -13,7 +13,7 @@ skills, tools, UI panels, approval rules — live in mods, not in the engine. A 
 installed, updated or disabled without rebuilding the host.
 
 > Status: `0.2.0`, library-first, with an in-process runtime and a terminal reference host
-> (`wind-tui`). The public API is still moving. Names such as `wind-core` and `mod.json` are
+> (`tui`). The public API is still moving. Names such as `core` and `mod.json` are
 > stable; trait signatures are not.
 
 ---
@@ -333,7 +333,7 @@ They are not in the directory, so they are never dispatched to other mods.
 
 ## QuickJS scripts
 
-`wind-script` executes mod JavaScript. It is not a plugin ABI, not a persistent VM, and not a
+`script` executes mod JavaScript. It is not a plugin ABI, not a persistent VM, and not a
 way to call arbitrary Rust. One call in, one JSON value out.
 
 ### Execution model
@@ -585,25 +585,25 @@ ends and your own paging begins.
 
 | Crate | Depends on | Responsibility |
 | --- | --- | --- |
-| `wind-wire` | — | Shared types: messages, blocks, tool declarations, MCP definitions, event envelope, `FeedEvent`, `AppDirs`, service traits |
-| `wind-event` | wire | Event catalog, envelope, dispatch, guards, subscription index, observe pool, mod emitter |
-| `wind-storage` | wire | SQLite schema, transactions, row models, per-domain statements |
-| `wind-ai` | wire | Provider adapters, request building, SSE parsing, HTTP |
-| `wind-rule` | — | JSON rule engine for request bodies |
-| `wind-script` | wire | QuickJS engine, module loader, facade, bytecode cache, interpreter pool, deadlines, breaker |
-| `wind-mod` | wire, event, storage | Manifest, package, installer, resources, roster, generated schema |
-| `wind-mcp` | wire, event | MCP registry, connections, launch planning, built-in `fs`, `skills` and `workspace` |
-| `wind-core` | all of the above | Agent tree, LLM rounds, feed, resource adapter, script wiring |
-| `wind-runtime` | wire, event, storage, core, mod, mcp, script | Composition root, topic recovery, input, background delivery and shutdown |
-| `wind-tui` | wire, core, storage, runtime | Terminal reference host: topic loading, event reduction, config editing and status display |
+| `wire` | — | Shared types: messages, blocks, tool declarations, MCP definitions, event envelope, `FeedEvent`, `AppDirs`, service traits |
+| `event` | wire | Event catalog, envelope, dispatch, guards, subscription index, observe pool, mod emitter |
+| `storage` | wire | SQLite schema, transactions, row models, per-domain statements |
+| `ai` | wire | Provider adapters, request building, SSE parsing, HTTP |
+| `rule` | — | JSON rule engine for request bodies |
+| `script` | wire | QuickJS engine, module loader, facade, bytecode cache, interpreter pool, deadlines, breaker |
+| `module` | wire, event, storage | Manifest, package, installer, resources, roster, generated schema |
+| `mcp` | wire, event | MCP registry, connections, launch planning, built-in `fs`, `skills` and `workspace` |
+| `core` | all of the above | Agent tree, LLM rounds, feed, resource adapter, script wiring |
+| `runtime` | wire, event, storage, core, mod, mcp, script | Composition root, topic recovery, input, background delivery and shutdown |
+| `tui` | wire, core, storage, runtime | Terminal reference host: topic loading, event reduction, config editing and status display |
 
-Dependency direction is acyclic: `wind-runtime` assembles the engine above `wind-core`, which
-integrates the lower-level crates. `wind-script` depends on `wind-wire` only;
-`wind-mod` does not depend on `wind-script`, so a mod with broken scripts still installs.
+Dependency direction is acyclic: `runtime` assembles the engine above `core`, which
+integrates the lower-level crates. `script` depends on `wire` only;
+`module` does not depend on `script`, so a mod with broken scripts still installs.
 
 ### Assembly
 
-`wind-runtime` is the composition root: it creates the application directories, opens storage,
+`runtime` is the composition root: it creates the application directories, opens storage,
 restores mod resources, attaches event observers and starts the feed. Call `Runtime::open`
 once inside a Tokio runtime and use the returned handle for process-local operations.
 
@@ -658,7 +658,7 @@ before dropping the runtime. The script implementation is fixed to QuickJS.
 | Domain configuration | Create topics, providers, models and credentials through `Runtime::storage()` |
 | HTTP/SSE/WebSocket endpoints | `Runtime::subscribe()` supplies an in-process subscription; transport and authentication belong to the host |
 | Approval UI | Present external waits and pass the resulting `WaitAnswer` to `Runtime::resume` |
-| Event history queries | `wind-storage` writes `event_log` but has no read API for it |
+| Event history queries | `storage` writes `event_log` but has no read API for it |
 | The front-end shell | UI loading, module format, mounting, `UiCtx`; `windai/tui` is the reference host |
 | `AppDirs` root | It decides database, topics, skills, mods and bytecode locations |
 
@@ -713,7 +713,7 @@ cp .env.example .env    # then fill in TEST_BASE_URL, TEST_KEY, TEST_MODEL, TEST
 Those tests are `#[ignore]`d. Run them explicitly:
 
 ```bash
-RUST_LOG=info cargo test -p wind-core --test mods -- --include-ignored --nocapture
+RUST_LOG=info cargo test -p core --test mods -- --include-ignored --nocapture
 ```
 
 The `mods` test installs the two fixture mods under `windai/core/tests/mods` (a prompt
@@ -723,7 +723,7 @@ the repository. Fixtures are copied to `~/.windai_test/mods`; the database is re
 
 To try the engine by hand, set `WIND_ROOT_DIR` to a scratch directory and install a mod whose
 package sits at `<root>/mods/<name>/<version>`, or run the terminal reference host with
-`cargo run -p wind-tui`.
+`cargo run -p tui`.
 
 ---
 

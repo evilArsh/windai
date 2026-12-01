@@ -4,10 +4,10 @@ use crate::router::Router;
 use crate::tools::{BuiltinHost, ModHost, ToolHost};
 use crate::tree::event::{Effect, Event, TreeEvent};
 use crate::tree::{Node, NodeId, Tree};
+use ai::Message;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use wind_ai::Message;
 
 /// 事件循环最多积压的事件数
 const EVENT_CAPACITY: usize = 1024;
@@ -326,10 +326,10 @@ mod tests {
     use super::*;
     use crate::tools::{Skill, Tool};
     use crate::tree::Phase;
+    use ai::{AdapterType, Content, Model, Role};
     use async_trait::async_trait;
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use wind_ai::{AdapterType, Content, Model, Role};
 
     fn model() -> Model {
         Model::new(

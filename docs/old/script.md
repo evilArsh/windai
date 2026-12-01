@@ -1,6 +1,6 @@
 # 脚本
 
-`wind-script` 是 mod 脚本的执行引擎。它把版本目录下的 `scripts/index.js` 装入全新的
+`script` 是 mod 脚本的执行引擎。它把版本目录下的 `scripts/index.js` 装入全新的
 QuickJS 运行时，调用清单指定的导出函数，把 JSON 输入与返回值在宿主与脚本之间转换；
 同时提供 `ctx` 门面、模块加载、字节码缓存、超时、线程池与连续超时熔断。
 
@@ -10,18 +10,18 @@ HostApi。脚本如何声明订阅与 `emit` 频道见「Mod」；事件派发�
 
 ## 职责边界
 
-`wind-script` 只负责执行。它不解析清单、不安装 mod、不查询数据库、不分配事件身份，也
+`script` 只负责执行。它不解析清单、不安装 mod、不查询数据库、不分配事件身份，也
 不知道工具目录。
 
 | 归属 | 内容 |
 | --- | --- |
-| `wind-script` | QuickJS 运行时、模块加载、`ctx` 门面、字节码缓存、解释器线程池、截止时间与熔断 |
-| `wind-core::script` | `ModCaller` 实现、清单解析、`ModEmitter` 构造、`DispatchCx`、事件出口 |
-| `wind-mod` | 包布局、清单校验、安装与启用；不依赖 `wind-script` |
+| `script` | QuickJS 运行时、模块加载、`ctx` 门面、字节码缓存、解释器线程池、截止时间与熔断 |
+| `core::script` | `ModCaller` 实现、清单解析、`ModEmitter` 构造、`DispatchCx`、事件出口 |
+| `module` | 包布局、清单校验、安装与启用；不依赖 `script` |
 | 宿主 | 提供 `ScriptService`；默认实现由 `wind_script::quickjs` 构造 |
 
-`wind-script` 依赖 `wind-wire` 的路径常量 `MOD_SCRIPT_DIR` 与 `MOD_SCRIPT_ENTRY`，不依赖
-其他内部 crate。`wind-core` 依赖 `wind-script`；`wind-mod` 不依赖它，脚本不作为安装
+`script` 依赖 `wire` 的路径常量 `MOD_SCRIPT_DIR` 与 `MOD_SCRIPT_ENTRY`，不依赖
+其他内部 crate。`core` 依赖 `script`；`module` 不依赖它，脚本不作为安装
 门禁。
 
 ## 公开契约
@@ -179,7 +179,7 @@ key = sha256(module_name || 0x00 || source_bytes)
 
 ## 线程、期限与取消
 
-`threads` 是固定的解释器线程数；所有调用共用这个池。线程名为 `wind-script-<n>`。
+`threads` 是固定的解释器线程数；所有调用共用这个池。线程名为 `script-<n>`。
 
 - 空闲线程不足时立即返回 `ScriptsError::Busy`，不排队。
 - 每次调用在池内执行；超时后调用方返回 `Timeout`，解释器线程仍会占用到中断处理器
@@ -292,7 +292,7 @@ MCP 服务使用宿主提供的工具，或在事件载荷允许的范围内完�
 `Handler(CaughtError)` 返回。门面调用失败与处理后抛错因此都归到 `Handler`，只有超时、
 取消、池忙与引擎内部错误使用其他变体。
 
-`ScriptsError` 到 `wind-event::CallError` 的映射：
+`ScriptsError` 到 `event::CallError` 的映射：
 
 | `ScriptsError` | `CallError` |
 | --- | --- |

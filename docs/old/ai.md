@@ -1,6 +1,6 @@
 # AI
 
-`wind-ai` 负责把系统内的 `Message` 变成提供商的请求体，并把提供商返回的 JSON 或
+`ai` 负责把系统内的 `Message` 变成提供商的请求体，并把提供商返回的 JSON 或
 SSE（Server-Sent Events）转回 `Message`。它不决定何时调用模型，也不写数据库；调用方是 `wind_core::llm::turn::exchange`。
 
 本文描述适配器接口、请求发送、SSE 解析与两个适配器的映射。回合如何组装上下文见
@@ -40,7 +40,7 @@ pub trait ChatAdapter: Send + Sync {
 pub fn adapter_of(kind: AdapterType) -> Box<dyn ChatAdapter>;
 ```
 
-`AdapterType` 取 `openai_completion` 或 `openai_response`，定义在 `wind-wire`。数据库中的
+`AdapterType` 取 `openai_completion` 或 `openai_response`，定义在 `wire`。数据库中的
 `models.adapter` 解析为该枚举，`adapter_of` 返回对应实现。
 
 `parse_stream_chunk` 返回 `None` 表示该 SSE 事件不产生消息；返回 `Some(Message)` 表示产生了

@@ -6,8 +6,10 @@ use crate::jobs::Lines;
 use crate::router::Router;
 use crate::tools::build_plan;
 use crate::tree::event::Event;
+use ai::{Chat, Chunk, Message, Model, ProviderError, Role};
 use async_stream::try_stream;
 use futures::{Stream, StreamExt, stream};
+use rule::RuleSet;
 use serde_json::Value;
 use std::mem;
 use std::pin::Pin;
@@ -15,8 +17,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval};
-use wind_ai::{Chat, Chunk, Message, Model, ProviderError, Role};
-use wind_rule::RuleSet;
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -190,6 +190,8 @@ mod tests {
     use crate::jobs::{Task, TaskContext};
     use crate::router::{Capability, Router};
     use crate::tree::event::Event;
+    use ai::{AdapterType, Chat, Content, Model, adapter_of};
+    use rule::RuleSet;
     use serde_json::json;
     use std::sync::Arc;
     use std::time::Duration;
@@ -197,8 +199,6 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
     use tokio::time::timeout;
-    use wind_ai::{AdapterType, Chat, Content, Model, adapter_of};
-    use wind_rule::RuleSet;
 
     fn model(rule_str: Option<&str>) -> Model {
         Model {

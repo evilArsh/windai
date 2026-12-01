@@ -1,12 +1,12 @@
 use super::error::{CoreError, Result};
 use crate::router::Router;
+use ai::{Content, FunctionTool, Message, Role, Tools};
 use async_trait::async_trait;
 use schemars::{Schema, schema_for};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use wind_ai::{Content, FunctionTool, Message, Role, Tools};
 
 pub mod fs;
 pub mod skills;
@@ -527,8 +527,8 @@ fn capability_input(params: Value) -> Result<Vec<Content>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ai::{Content, Message, Role};
     use std::sync::Mutex;
-    use wind_ai::{Content, Message, Role};
 
     struct EchoHost {
         calls: Mutex<Vec<(String, Value)>>,

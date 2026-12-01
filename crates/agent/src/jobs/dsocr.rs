@@ -2,9 +2,9 @@ use super::rule::{apply_rules_to_content, rules_of};
 use super::{Task, TaskContext};
 use crate::tools::ToolPlan;
 use crate::tree::event::Event;
+use ai::{Content, Model, Ocr};
+use rule::RuleSet;
 use tokio::sync::mpsc;
-use wind_ai::{Content, Model, Ocr};
-use wind_rule::RuleSet;
 
 /// 文件文字识别
 pub struct DsOcrJob {

@@ -1,7 +1,7 @@
 use crate::error::{CoreError, Result};
+use ai::{Content, Model};
+use rule::{EvalContext, RuleSet};
 use serde_json::Value;
-use wind_ai::{Content, Model};
-use wind_rule::{EvalContext, RuleSet};
 
 /// 注入 `$ctx` 上下文
 pub(crate) fn context_of(model: &Model) -> EvalContext {
@@ -59,15 +59,15 @@ pub(crate) fn rules_of(model: &Model) -> Option<RuleSet> {
     }
 }
 
-fn denied(error: wind_rule::Error) -> CoreError {
+fn denied(error: rule::Error) -> CoreError {
     CoreError::Denied(error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{apply_rules_to_content, compile_rules, context_of, rules_of};
+    use ai::{AdapterType, Content, Model};
     use serde_json::{Value, json};
-    use wind_ai::{AdapterType, Content, Model};
 
     fn model() -> Model {
         model_with(Some("[]"))

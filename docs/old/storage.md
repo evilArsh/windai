@@ -1,6 +1,6 @@
 # 存储
 
-`wind-storage` 是 SQLite 的访问层。它提供建表、事务封装、行模型与按领域划分的语句集；
+`storage` 是 SQLite 的访问层。它提供建表、事务封装、行模型与按领域划分的语句集；
 不解释事件语义，也不决定领域状态如何变化。
 
 本文给出连接参数、完整 schema、事务用法、各表的写入路径与行模型映射。领域表指
@@ -19,7 +19,7 @@
 | 连接池上限 | 5 |
 
 `synchronous` 没有显式设置，使用 SQLite 对该 journal 模式的默认值。持久性若需要改变，
-应在 `wind-storage::db::open_pool` 统一设置。
+应在 `storage::db::open_pool` 统一设置。
 
 事务 API：
 
@@ -407,7 +407,7 @@ ORDER BY m.id, b.seq
 | `insert_background_result(parent_id, payload, source_id)` | 只在父实例相位为 `running`、`waiting_children`、`suspended` 或 `done` 时插入一行 `background_result`；同一 `(instance_id, kind, source_id)` 已存在时不插入 |
 
 `PendingKind` 取 `user` 或 `background_result`。`source_id` 在后台结果时指向子实例。
-`user` 由 `Runtime::submit` 产生，`background_result` 由 `wind-runtime` 的后台交付任务产生；
+`user` 由 `Runtime::submit` 产生，`background_result` 由 `runtime` 的后台交付任务产生；
 重复的后台终态事件不会产生第二行输入。`insert_background_result` 返回新行的 `id`，未插入时
 返回 `None`。
 
@@ -609,7 +609,7 @@ pub enum StorageError {
 
 ## 只读查询
 
-宿主用以下只读查询枚举领域行。查询不改写任何表；终端参考宿主 `wind-tui` 用它们装载会话、
+宿主用以下只读查询枚举领域行。查询不改写任何表；终端参考宿主 `tui` 用它们装载会话、
 配置界面与状态栏。
 
 | 查询 | 返回 | 用途 |

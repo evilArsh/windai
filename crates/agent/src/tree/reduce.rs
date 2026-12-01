@@ -5,9 +5,9 @@ use super::{
 };
 use crate::tools::stored_request;
 use crate::tools::{CallDecision, PlannedCall, ToolPlan};
+use ai::{Content, Message, Role};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use wind_ai::{Content, Message, Role};
 
 impl Tree {
     pub fn reduce(&mut self, event: Event) -> Vec<Effect> {

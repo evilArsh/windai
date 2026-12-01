@@ -255,7 +255,7 @@ phase == Running 且 job == None  → finish_terminal(Aborted)
 留下的未完成任务，统一转为 `Aborted`。`Suspended` 节点保持挂起，等待宿主通过
 `Runtime::resume` 答复。
 
-`wind-runtime` 按话题读取 `agent_instances` 与 `agent_pending`，构造
+`runtime` 按话题读取 `agent_instances` 与 `agent_pending`，构造
 `AgentOptions.restored` 的 `NodeSnapshot`。
 
 ## 运行任务
@@ -337,7 +337,7 @@ run():
 `spawn`、`enqueue`、`resume` 和 `cancel` 在通道满时等待，发送后继续等待
 Agent 完成该命令的归约及副作用处理。通道或确认端关闭时返回 `CoreError::Closed`。确认不等于
 模型任务完成；相位写入失败仍按「持久化与事件」处理。`shutdown` 只发出取消信号，
-`wind-runtime` 另行持有并等待 Agent 任务，以保证 feed 在 Agent 退出后关闭。
+`runtime` 另行持有并等待 Agent 任务，以保证 feed 在 Agent 退出后关闭。
 
 ## 持久化与事件
 
@@ -378,9 +378,9 @@ UPDATE agent_instances SET phase = ? WHERE id = ?
 
 | 项 | 现状 |
 | --- | --- |
-| 主实例行 | `wind-runtime` 在首次提交时调用 `Storage::ensure_main` 建立 |
+| 主实例行 | `runtime` 在首次提交时调用 `Storage::ensure_main` 建立 |
 | 后台结果交付 | 树在 `detached` 子节点终态后发出 `Effect::Deliver`；`LlmRunner` 实现 `Deliver`，写父实例的待消费输入 |
 | `core/agent.create` / `terminate` / `cancel` / `tree` | 目录中已声明，没有产生者 |
-| 树装载 | `wind-runtime` 在话题首次使用时从实例行和待消费行构造 `NodeSnapshot`，按需恢复 |
+| 树装载 | `runtime` 在话题首次使用时从实例行和待消费行构造 `NodeSnapshot`，按需恢复 |
 | 相位持久化失败 | 只记录与发事件；内存中的树继续运行 |
 | 取消传播 | `CancelRequest` 只取消树中已有节点；正在运行的任务通过 `Jobs` 的令牌取消 |

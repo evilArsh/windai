@@ -3,6 +3,31 @@
 version = 4
 
 [[package]]
+name = "agent"
+version = "0.3.0"
+dependencies = [
+ "ai",
+ "async-stream",
+ "async-trait",
+ "chrono",
+ "dirs",
+ "dotenvy",
+ "env_logger",
+ "futures",
+ "jsonschema",
+ "log",
+ "rule",
+ "schemars",
+ "serde",
+ "serde_json",
+ "strum",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -23,6 +48,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "ai"
+version = "0.3.0"
+dependencies = [
+ "base64 0.22.1",
+ "futures",
+ "log",
+ "mime_guess",
+ "nom",
+ "pin-project-lite",
+ "reqwest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "strum",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -1286,6 +1332,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
+name = "mcp"
+version = "0.3.0"
+dependencies = [
+ "async-trait",
+ "env_logger",
+ "libc",
+ "log",
+ "process-wrap",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "yaml-rust2",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1322,6 +1388,21 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "module"
+version = "0.3.0"
+dependencies = [
+ "log",
+ "mcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "url",
+ "yaml-rust2",
 ]
 
 [[package]]
@@ -1845,6 +1926,17 @@ dependencies = [
  "quote",
  "serde_json",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "rule"
+version = "0.3.0"
+dependencies = [
+ "evalexpr",
+ "log",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -2391,6 +2483,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "topic"
+version = "0.3.0"
+dependencies = [
+ "log",
+ "mcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "url",
+ "yaml-rust2",
+]
+
+[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2706,98 +2813,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "wind-agent"
-version = "0.3.0"
-dependencies = [
- "async-stream",
- "async-trait",
- "chrono",
- "dirs",
- "dotenvy",
- "env_logger",
- "futures",
- "jsonschema",
- "log",
- "schemars",
- "serde",
- "serde_json",
- "strum",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-util",
- "wind-ai",
- "wind-rule",
-]
-
-[[package]]
-name = "wind-ai"
-version = "0.3.0"
-dependencies = [
- "base64 0.22.1",
- "futures",
- "log",
- "mime_guess",
- "nom",
- "pin-project-lite",
- "reqwest",
- "schemars",
- "serde",
- "serde_json",
- "strum",
- "tempfile",
- "thiserror",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "wind-mcp"
-version = "0.3.0"
-dependencies = [
- "async-trait",
- "env_logger",
- "libc",
- "log",
- "process-wrap",
- "rmcp",
- "schemars",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-util",
- "yaml-rust2",
-]
-
-[[package]]
-name = "wind-mod"
-version = "0.3.0"
-dependencies = [
- "log",
- "schemars",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "url",
- "wind-mcp",
- "yaml-rust2",
-]
-
-[[package]]
-name = "wind-rule"
-version = "0.3.0"
-dependencies = [
- "evalexpr",
- "log",
- "serde",
- "serde_json",
- "thiserror",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 # 事件
 
 事件是本仓库各子系统之间唯一的跨层通知形式。一次事件由信封、载荷与展示去向组成；
-它在 `wind-core::feed`（下称 feed，事件总线的宿主实现）中获得身份，然后被投递给前端
+它在 `core::feed`（下称 feed，事件总线的宿主实现）中获得身份，然后被投递给前端
 订阅者、mod 派发层与事件日志。
 
 本文先定义事件的身份与分类，再说明派发层与 feed 的实现，最后给出事件目录与前端消费规则。
@@ -139,7 +139,7 @@ pub enum GroupKey {
 
 ## 派发层
 
-派发层是 `wind-event`。它决定一条事件该不该发、能不能被改写、该投给哪些 mod，但不决定
+派发层是 `event`。它决定一条事件该不该发、能不能被改写、该投给哪些 mod，但不决定
 事件如何写库、如何送到前端。
 
 ### 事件定义与目录
@@ -705,9 +705,9 @@ wind_event::directory()
 | `core/mod.installed` | observe | 是 | `ModInstalled { name, version, manifest, ui_entry? }` | `Installer` 的安装完成 |
 | `core/mod.updated` | observe | 是 | `ModUpdated { name, from_version, to_version, ui_entry? }` | `Installer` 的更新完成 |
 | `core/mod.deleted` | observe | 是 | `ModDeleted { name, version }` | `Installer` 的删除完成 |
-| `core/mod.notify` | observe | 是 | `CoreModNotify { level, text }` | 脚本的 `ctx.notify`，经 `wind-core::script` 的 `EventSink` |
+| `core/mod.notify` | observe | 是 | `CoreModNotify { level, text }` | 脚本的 `ctx.notify`，经 `core::script` 的 `EventSink` |
 
-mod 自己发出的事件不在目录中。`ModEmitter` 由 `wind-core::script` 在调用脚本时按清单构造，
+mod 自己发出的事件不在目录中。`ModEmitter` 由 `core::script` 在调用脚本时按清单构造，
 事件名与保留策略来自 `EmitChannel`：`journal` 频道的事件名是 `m_<mod>/<eventKey>`，
 `live` 频道的事件名是 `m_<mod>/<channel>`；去向都是 `Target::Mod { name, channel }`。
 这些事件会写入 `event_log`（`journal`）或只推给订阅者（`live`），但 `Dispatcher::on_event`

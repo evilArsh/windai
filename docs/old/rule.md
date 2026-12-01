@@ -1,9 +1,9 @@
 # 规则
 
-`wind-rule` 是一个面向 JSON 请求体的规则引擎。它按顺序执行一组操作，用条件选择分支，
-用表达式计算值。规则的存储与加载在 `wind-storage` 与 `wind-core`，本 crate 只负责编译与执行。
+`rule` 是一个面向 JSON 请求体的规则引擎。它按顺序执行一组操作，用条件选择分支，
+用表达式计算值。规则的存储与加载在 `storage` 与 `core`，本 crate 只负责编译与执行。
 
-规则在 `wind-core` 的用途是修补提供商请求体：先由适配器构造请求，再套用该提供商 +
+规则在 `core` 的用途是修补提供商请求体：先由适配器构造请求，再套用该提供商 +
 适配器的规则集，最后让 `core/rule.apply` 的 mod 改写链处理。请求构造见「AI」；mod 改写链
 见「事件」。
 
@@ -194,7 +194,7 @@ impl EvalContext {
 
 `From<Value>` 把对象转为变量表；非对象转为 `{ "data": value }`。
 
-`wind-core` 在应用规则时构造：
+`core` 在应用规则时构造：
 
 ```rust
 EvalContext::new()
@@ -204,7 +204,7 @@ EvalContext::new()
 
 ## 在核心中的使用
 
-`wind-core::llm::rule`：
+`core::llm::rule`：
 
 ```rust
 pub(crate) fn compile_rules(rows: &[Rule]) -> Result<RuleSet>

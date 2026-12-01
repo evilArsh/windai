@@ -1,12 +1,12 @@
 pub mod event;
 pub mod phase;
 pub mod reduce;
+use ai::{Content, Message, Role};
 pub use phase::Phase;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::mem;
-use wind_ai::{Content, Message, Role};
 pub type NodeId = i64;
 pub type JobId = i64;
 

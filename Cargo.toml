@@ -5,6 +5,7 @@ members = [
     "crates/mcp",
     "crates/mod",
     "crates/rule",
+    "crates/topic",
 ]
 resolver = "3"
 
@@ -16,6 +17,13 @@ authors = ["arsh <arshdebian@163.com>"]
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+agent = { path = "crates/agent" }
+ai = { path = "crates/ai" }
+mcp = { path = "crates/mcp" }
+module = { path = "crates/mod" }
+rule = { path = "crates/rule" }
+topic = { path = "crates/topic" }
+
 futures = "0.3"
 regex = "1.12"
 tokio = { version = "1", features = ["full"] }

@@ -1,14 +1,14 @@
 //! 一次真实请求把 Tree 从入队推到静止
 //!
 //! ```bash
-//! cargo test -p wind-agent --test llm_flow -- --include-ignored --nocapture
+//! cargo test -p agent --test llm_flow -- --include-ignored --nocapture
 //! ```
 //!
 //! 提供商参数取自仓库根目录的 .env, 事件直接打印到标准输出
 
+use agent::tree::event::TreeEvent;
 use std::time::Duration;
 use tokio::time::timeout;
-use wind_agent::tree::event::TreeEvent;
 
 #[path = "common/lib.rs"]
 mod common;

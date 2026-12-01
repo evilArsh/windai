@@ -584,7 +584,7 @@ result 为空
 对应回归用例位于 `tree/reduce.rs` 和 `handler.rs` 的内部测试模块。可使用以下命令验证实现：
 
 ```bash
-cargo test -p wind-agent
+cargo test -p agent
 cargo test --workspace --no-fail-fast
 ```
 

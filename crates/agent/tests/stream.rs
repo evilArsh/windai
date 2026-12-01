@@ -1,16 +1,16 @@
 //! 覆盖一次往返的地址、认证头与事件流处理
 
+use agent::block::{Block, BlockAbsorb};
+use ai::{
+    AdapterError, AdapterType, Chat, Chunk, Content, Delta, Message, Model, ProviderError, Role,
+    Tools, Usage, adapter_of,
+};
 use futures::Stream;
 use futures::StreamExt;
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use wind_agent::block::{Block, BlockAbsorb};
-use wind_ai::{
-    AdapterError, AdapterType, Chat, Chunk, Content, Delta, Message, Model, ProviderError, Role,
-    Tools, Usage, adapter_of,
-};
 
 struct Target {
     base_url: String,

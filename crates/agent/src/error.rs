@@ -1,5 +1,5 @@
-use wind_ai::AdapterError;
-use wind_ai::ProviderError;
+use ai::AdapterError;
+use ai::ProviderError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {

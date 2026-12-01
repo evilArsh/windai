@@ -1,10 +1,10 @@
+use agent::handler::{Agent, AgentHandle, AgentOptions};
+use agent::router::{Capability, Router};
+use agent::tools::BuiltinHost;
+use ai::{AdapterType, Content, Message, Model, Role};
 use serde_json::{Map, Value, json};
 use std::str::FromStr;
 use tokio_util::sync::CancellationToken;
-use wind_agent::handler::{Agent, AgentHandle, AgentOptions};
-use wind_agent::router::{Capability, Router};
-use wind_agent::tools::BuiltinHost;
-use wind_ai::{AdapterType, Content, Message, Model, Role};
 
 pub fn init() {
     dotenvy::dotenv().expect("仓库根目录的 .env 必须可读");

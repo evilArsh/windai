@@ -1,6 +1,6 @@
 # 架构
 
-windai 是一个单进程的 agent harness 库。宿主应用通过 `wind-runtime` 的组合根（统一建立并管理各子系统的入口）按话题驱动 agent
+windai 是一个单进程的 agent harness 库。宿主应用通过 `runtime` 的组合根（统一建立并管理各子系统的入口）按话题驱动 agent
 实例；模型调用、工具执行、mod 生命周期、脚本执行与事件投递都在同一进程内完成。
 
 本文给出 crate 划分、进程内拓扑、事件与数据库两条写入通路，以及宿主必须接上的位置。
@@ -11,7 +11,7 @@ windai 是一个单进程的 agent harness 库。宿主应用通过 `wind-runtim
 ## 范围
 
 - 单进程，不做多实例，不做跨进程广播。
-- `wind-runtime` 按话题延迟建立一个 `Agent` 事件循环。同一话题内的树状态变更由该循环串行归约；
+- `runtime` 按话题延迟建立一个 `Agent` 事件循环。同一话题内的树状态变更由该循环串行归约；
   不同话题的 `Agent` 互不阻塞。
 - 数据库为 SQLite，连接池最多五个连接，写事务一律 `BEGIN IMMEDIATE`，因此写事务串行；
   读事务走 WAL（write-ahead log）快照，不阻塞写。
@@ -21,7 +21,7 @@ windai 是一个单进程的 agent harness 库。宿主应用通过 `wind-runtim
   在消息创建时写入。写入数据库的块与流式增量不是同一份数据。
 - HTTP/SSE 与 WebSocket 端点、mod UI 的前端底座不在本仓库内。宿主通过
   `Runtime::subscribe` 取得实时流，自行提供端点；数据库中的领域表与 `event_log` 由宿主自行
-  查询。`wind-tui` 是仓库内的终端参考宿主，只驱动运行时并展示事件流，不提供 mod UI 的加载
+  查询。`tui` 是仓库内的终端参考宿主，只驱动运行时并展示事件流，不提供 mod UI 的加载
   与挂载。
 - 脚本每次调用新建 QuickJS `Runtime`，在独立的解释器线程上执行；运行时不跨调用保留。
 
@@ -29,17 +29,17 @@ windai 是一个单进程的 agent harness 库。宿主应用通过 `wind-runtim
 
 | crate | 依赖的内部 crate | 职责 |
 | --- | --- | --- |
-| `wind-wire` | 无 | 跨层数据类型：`Message`、`Block`、`Body`、`Role`、工具声明、MCP 定义、事件信封、`FeedEvent`、`AppDirs`，以及 `ModService` 与 `McpService` 两个服务 trait |
-| `wind-event` | wire | 事件目录、信封、派发、限流、订阅索引、observe 投递池、mod 事件出口与宿主 trait |
-| `wind-storage` | wire | SQLite schema、事务封装、行模型、按领域划分的语句集 |
-| `wind-ai` | wire | 提供商适配器、请求构造、SSE 解析、HTTP 发送 |
-| `wind-rule` | 无 | 面向请求体的 JSON 规则引擎 |
-| `wind-script` | wire | QuickJS 引擎、模块加载、门面、字节码缓存、解释器线程池、超时与熔断；只使用 wire 的脚本路径常量 |
-| `wind-mod` | wire, event, storage | 清单、包、安装器、资源读取、启用集合、清单 schema |
-| `wind-mcp` | wire, event | MCP 注册表、连接、启动规划、内建 `fs`、`skills` 与 `workspace` 服务 |
-| `wind-core` | wire, event, storage, ai, rule, mod, mcp, script | agent 树、LLM 回合、feed、资源适配、脚本接线 |
-| `wind-runtime` | wire, event, storage, core, mod, mcp, script | 组合根、话题恢复、输入与关停 |
-| `wind-tui` | wire, core, storage, runtime | 终端参考宿主：会话选择、事件归约、配置写入与状态展示 |
+| `wire` | 无 | 跨层数据类型：`Message`、`Block`、`Body`、`Role`、工具声明、MCP 定义、事件信封、`FeedEvent`、`AppDirs`，以及 `ModService` 与 `McpService` 两个服务 trait |
+| `event` | wire | 事件目录、信封、派发、限流、订阅索引、observe 投递池、mod 事件出口与宿主 trait |
+| `storage` | wire | SQLite schema、事务封装、行模型、按领域划分的语句集 |
+| `ai` | wire | 提供商适配器、请求构造、SSE 解析、HTTP 发送 |
+| `rule` | 无 | 面向请求体的 JSON 规则引擎 |
+| `script` | wire | QuickJS 引擎、模块加载、门面、字节码缓存、解释器线程池、超时与熔断；只使用 wire 的脚本路径常量 |
+| `module` | wire, event, storage | 清单、包、安装器、资源读取、启用集合、清单 schema |
+| `mcp` | wire, event | MCP 注册表、连接、启动规划、内建 `fs`、`skills` 与 `workspace` 服务 |
+| `core` | wire, event, storage, ai, rule, mod, mcp, script | agent 树、LLM 回合、feed、资源适配、脚本接线 |
+| `runtime` | wire, event, storage, core, mod, mcp, script | 组合根、话题恢复、输入与关停 |
+| `tui` | wire, core, storage, runtime | 终端参考宿主：会话选择、事件归约、配置写入与状态展示 |
 
 依赖方向：
 
@@ -74,12 +74,12 @@ windai 是一个单进程的 agent harness 库。宿主应用通过 `wind-runtim
        └──────────────────────────┘
 ```
 
-`wind-runtime` 在 `wind-core` 之上装配引擎，直接依赖的组件见「crate 与依赖」表。
-`wind-core` 负责模型回合与子系统适配。`wind-script` 只依赖 `wind-wire` 的
-路径常量，不依赖 `wind-mod`、`wind-core` 或 `wind-storage`；`wind-mod` 不依赖
-`wind-script`。`wind-core::feed` 是 feed 的实现位置，不存在独立的 `wind-feed` crate；
-块类型在 `wind-wire`，不存在独立的 `wind-stream` crate。组合根位于 `wind-runtime`，HTTP
-端点由宿主应用提供；`wind-tui` 位于组合根之上，是唯一的自带宿主。
+`runtime` 在 `core` 之上装配引擎，直接依赖的组件见「crate 与依赖」表。
+`core` 负责模型回合与子系统适配。`script` 只依赖 `wire` 的
+路径常量，不依赖 `module`、`core` 或 `storage`；`module` 不依赖
+`script`。`core::feed` 是 feed 的实现位置，不存在独立的 `feed` crate；
+块类型在 `wire`，不存在独立的 `stream` crate。组合根位于 `runtime`，HTTP
+端点由宿主应用提供；`tui` 位于组合根之上，是唯一的自带宿主。
 
 ## 进程内拓扑
 
@@ -120,7 +120,7 @@ Runtime（宿主持有）
 | `Storage` | 句柄可克隆 | 连接池并发 | SQLite 数据库 |
 
 `Agent` 的 `Runner` 是一个 `Arc<dyn Runner>`。实现是 `LlmRunner`，它把
-`wind-ai` 的响应转成块、写入领域表，并通过 `Dispatcher` 发出事件。`Agent` 不直接调用模型。
+`ai` 的响应转成块、写入领域表，并通过 `Dispatcher` 发出事件。`Agent` 不直接调用模型。
 
 `ScriptRuntime` 实现 `wind_event::ModCaller`，把 `Dispatcher` 的订阅调用转成
 `ScriptService::call`。它不持有 `Dispatcher`，只持有 `EventOutlet`、`Guards` 与
@@ -177,7 +177,7 @@ LlmRunner / Installer / Agent / MCP / ScriptRuntime
 
 前端订阅只回放内存保留窗口，不回放数据库。`Opening.cut` 给出订阅时刻的 `EventKey` 上界，
 宿主若要从 `event_log` 取更早的历史，需自行按 `(epoch, seq)` 拼接并去重。当前
-`wind-storage` 没有读取 `event_log` 的语句。
+`storage` 没有读取 `event_log` 的语句。
 
 ## 顺序与一致性
 
@@ -262,7 +262,7 @@ Agent 任务，最后关闭 feed 并等待其任务。关停任务独立于调�
 - 通过 `Runtime::storage()` 创建话题、提供商、模型与凭证。
 - HTTP/SSE/WebSocket 端点、鉴权与前端底座；通过 `Runtime::subscribe()` 获取进程内订阅。
 - 外部等待的展示与用户交互，将答复交给 `Runtime::resume`。
-- 事件历史查询与分页；`wind-storage` 当前只写 `event_log`。
+- 事件历史查询与分页；`storage` 当前只写 `event_log`。
 - `AppDirs` 根目录，确定数据库、话题工作区、公共技能、mod 与字节码位置。
 
 ## 数据库
@@ -279,9 +279,9 @@ Agent 任务，最后关闭 feed 并等待其任务。关停任务独立于调�
 `BEGIN IMMEDIATE`；只读事务使用 `BEGIN`。
 
 `synchronous` 未显式设置，使用 SQLite 对该 journal 模式的默认值。需要改变持久性保证时，
-在 `wind-storage::db::open_pool` 统一设置，不要在各语句集里零散设置。
+在 `storage::db::open_pool` 统一设置，不要在各语句集里零散设置。
 
-`wind-storage` 提供只读查询供宿主枚举领域行：`list_topics()`（`id` 降序）、
+`storage` 提供只读查询供宿主枚举领域行：`list_topics()`（`id` 降序）、
 `list_providers()`（`id` 升序）、`list_models(provider_id)`（可选按提供商过滤）、
 `get_topic_by_id`、`list_instances_by_topic`、`list_instance_context` 与
 `enabled_mods(topic_id)`。`ContextRow.message_id` 让块按消息归组。返回形状、排序与过滤
@@ -293,11 +293,11 @@ Agent 任务，最后关闭 feed 并等待其任务。关停任务独立于调�
 
 | 项 | 现状 |
 | --- | --- |
-| `wind-script` | 已实现；`ScriptRuntime` 提供 `ModCaller`。HostApi 只有 `emit`、`notify` 与本地 `log`；`state`、`storage`、`http`、`agent`、`fs` 未实现 |
+| `script` | 已实现；`ScriptRuntime` 提供 `ModCaller`。HostApi 只有 `emit`、`notify` 与本地 `log`；`state`、`storage`、`http`、`agent`、`fs` 未实现 |
 | mod request | 清单 `requests` 只做校验；没有 `ToolOrigin::ModRequest`，没有工具来源，也没有调用入口 |
 | 事件历史读取 | `event_log` 只写不读；`Opening.cut` 只提供拼接口 |
 | 全局作用域的事件订阅 | `Roster::enabled` 只为话题作用域返回 mod 集合；`core/mcp.*` 等全局事件不会命中任何 mod 订阅 |
 | `wind_spawn_agent` 的 `fork` | 参数被解析，但 `create_spawn_requests` 不使用它 |
 | mod 状态 | `Capability::State` / `Capability::Storage` 已声明，数据库没有对应表，宿主也没有注入实现 |
 | 脚本能力声明 | `capabilities` 只参与清单校验，不注入、不裁剪 |
-| UI | 只识别 `ui/index.js` 并在 `core/mod.installed` / `core/mod.updated` 中给出 `ui_entry`；资源的实际服务由前端底座负责；参考宿主 `wind-tui` 不加载 mod UI |
+| UI | 只识别 `ui/index.js` 并在 `core/mod.installed` / `core/mod.updated` 中给出 `ui_entry`；资源的实际服务由前端底座负责；参考宿主 `tui` 不加载 mod UI |

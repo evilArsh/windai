@@ -1,19 +1,19 @@
 //! acquire 一个 stdio 服务, 列出工具, 完成一次调用
 //!
 //! ```bash
-//! cargo test -p wind-mcp --test acquire_flow -- --include-ignored --nocapture
+//! cargo test -p mcp --test acquire_flow -- --include-ignored --nocapture
 //! ```
 //!
 //! 需要 `uvx` 与网络, 首次运行要解析并安装 `mcp-server-fetch`
 
+use mcp::{
+    CallOutcome, McpConfig, McpDefinition, McpOptions, RegistryHandle, ToolDescriptor, init,
+};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
-use wind_mcp::{
-    CallOutcome, McpConfig, McpDefinition, McpOptions, RegistryHandle, ToolDescriptor, init,
-};
 
 /// 服务名, 同时是注册表里的槽位名
 const SERVER: &str = "fetch";

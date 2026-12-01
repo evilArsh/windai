@@ -1,3 +1,9 @@
+use agent::error::Result;
+use agent::handler::{Agent, AgentOptions};
+use agent::router::{Capability, Router};
+use agent::tools::{Tool, ToolHost};
+use agent::tree::event::TreeEvent;
+use ai::{AdapterType, Content, Message, Model, Role};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -5,12 +11,6 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use wind_agent::error::Result;
-use wind_agent::handler::{Agent, AgentOptions};
-use wind_agent::router::{Capability, Router};
-use wind_agent::tools::{Tool, ToolHost};
-use wind_agent::tree::event::TreeEvent;
-use wind_ai::{AdapterType, Content, Message, Model, Role};
 
 struct ReadHost {
     tool: Tool,
