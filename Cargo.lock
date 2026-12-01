@@ -2485,6 +2485,7 @@ dependencies = [
 name = "topic"
 version = "0.3.0"
 dependencies = [
+ "agent",
  "log",
  "mcp",
  "schemars",

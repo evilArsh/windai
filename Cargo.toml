@@ -3,7 +3,7 @@ members = [
     "crates/agent",
     "crates/ai",
     "crates/mcp",
-    "crates/mod",
+    "crates/module",
     "crates/rule",
     "crates/topic",
     "crates/utils",
@@ -21,7 +21,7 @@ license = "MIT OR Apache-2.0"
 agent = { path = "crates/agent" }
 ai = { path = "crates/ai" }
 mcp = { path = "crates/mcp" }
-module = { path = "crates/mod" }
+module = { path = "crates/module" }
 rule = { path = "crates/rule" }
 topic = { path = "crates/topic" }
 utils = { path = "crates/utils" }
