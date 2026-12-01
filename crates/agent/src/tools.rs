@@ -216,10 +216,13 @@ impl ToolHost for BuiltinHost {
             .get(tool)
             .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool}")))?;
         entry.tool.validate(&arguments)?;
-        self.hosts[entry.host_index]
-            .host
-            .call(tool, arguments)
-            .await
+        let host = &self
+            .hosts
+            .get(entry.host_index)
+            .ok_or_else(|| CoreError::Denied(format!("execution host not found, tool: {tool} ")))?
+            .host;
+
+        host.call(tool, arguments).await
     }
 
     fn list_tools(&self) -> Vec<Tool> {
