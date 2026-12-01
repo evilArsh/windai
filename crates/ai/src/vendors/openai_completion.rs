@@ -11,11 +11,11 @@ use super::with_config;
 use crate::adapter::{ChatAdapter, FrameFn, ResponseFn};
 use crate::error::AdapterError;
 use crate::eventsource::Event;
-use crate::file::FileContent;
 use crate::message::{Content, Delta, Message, Meta, Role, Usage};
 use crate::model::Model;
 use crate::tool::Tools;
 use serde_json::Value;
+use utils::file::FileContent;
 
 pub struct OpenAICompletion;
 

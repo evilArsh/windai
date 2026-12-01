@@ -8,11 +8,11 @@ use super::with_config;
 use crate::adapter::{ChatAdapter, FrameFn, ResponseFn};
 use crate::error::AdapterError;
 use crate::eventsource::Event;
-use crate::file::FileContent;
 use crate::message::{Content, Delta, Message, Meta, Role, Usage};
 use crate::model::Model;
 use crate::tool;
 use serde_json::Value;
+use utils::file::FileContent;
 
 fn transfer_response_tools(tools: Option<&[tool::Tools]>) -> Option<Vec<Tools>> {
     tools.map(|tools| {

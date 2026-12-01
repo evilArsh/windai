@@ -1,4 +1,4 @@
-use super::client;
+use crate::client;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use mime_guess::mime;
@@ -72,7 +72,7 @@ pub struct FileBytes {
 impl FileBytes {
     pub async fn read_network(url: &str) -> Result<Self, FileError> {
         let mut response = client::get()
-            .map_err(FileError::Network)?
+            .map_err(|error| FileError::Network(error.to_string()))?
             .get(url)
             .send()
             .await?
@@ -214,7 +214,7 @@ mod tests {
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0; 4096];
-            socket.read(&mut request).await.unwrap();
+            let _ = socket.read(&mut request).await.unwrap();
             socket.write_all(head.as_bytes()).await.unwrap();
             let _ = socket.write_all(&bytes).await;
         });

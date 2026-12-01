@@ -1,4 +1,3 @@
-use super::client;
 use super::error::{AdapterError, ProviderError};
 use super::eventsource::{Event, EventStreamError, Eventsource};
 use super::message::{Content, Delta, Message};
@@ -17,6 +16,7 @@ use reqwest::multipart::Form;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt::Display;
+use utils::client;
 
 #[derive(
     Debug,
@@ -99,13 +99,21 @@ fn transfer(error: ProviderError) -> AdapterError {
     }
 }
 
+fn status(error: client::StatusError) -> ProviderError {
+    ProviderError::Status {
+        code: error.code,
+        body: error.body,
+    }
+}
+
 fn json_request(
     url: &str,
     model: &Model,
     body: &Value,
     accept: &str,
 ) -> Result<RequestBuilder, ProviderError> {
-    Ok(client::post(url, &model.api_key)?
+    Ok(client::post(url, &model.api_key)
+        .map_err(|error| ProviderError::Transport(error.to_string()))?
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
         .header(header::ACCEPT, accept)
         .json(body))
@@ -116,7 +124,7 @@ pub(crate) async fn exchange(request: RequestBuilder) -> Result<Vec<u8>, Provide
         .send()
         .await
         .map_err(|error| ProviderError::Transport(error.to_string()))?;
-    let response = client::ensure_success(response).await?;
+    let response = client::ensure_success(response).await.map_err(status)?;
     response
         .bytes()
         .await
@@ -146,7 +154,7 @@ pub(crate) async fn once_chat_stream<A: ChatAdapter + ?Sized>(
         .send()
         .await
         .map_err(|error| ProviderError::Transport(error.to_string()))?;
-    let response = client::ensure_success(response).await?;
+    let response = client::ensure_success(response).await.map_err(status)?;
     let frame = adapter.frame();
     let events = response.bytes_stream().eventsource();
     Ok(events
@@ -161,7 +169,9 @@ pub(crate) async fn once_ocr<A: OcrAdapter + ?Sized>(
     content: &[Content],
 ) -> Result<Message, ProviderError> {
     let url = url(adapter.default_endpoint(), model)?;
-    let request = client::post(&url, &model.api_key)?.header(header::ACCEPT, "application/json");
+    let request = client::post(&url, &model.api_key)
+        .map_err(|error| ProviderError::Transport(error.to_string()))?
+        .header(header::ACCEPT, "application/json");
     let request = match adapter.body(model, content).await? {
         Body::Json(value) => request.json(&value),
         Body::Multipart(form) => request.multipart(form),

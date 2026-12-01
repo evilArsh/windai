@@ -54,10 +54,8 @@ dependencies = [
 name = "ai"
 version = "0.3.0"
 dependencies = [
- "base64 0.22.1",
  "futures",
  "log",
- "mime_guess",
  "nom",
  "pin-project-lite",
  "reqwest",
@@ -69,6 +67,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "url",
+ "utils",
 ]
 
 [[package]]
@@ -2641,6 +2640,19 @@ name = "utf8parse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
+
+[[package]]
+name = "utils"
+version = "0.3.0"
+dependencies = [
+ "base64 0.22.1",
+ "mime_guess",
+ "reqwest",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "url",
+]
 
 [[package]]
 name = "uuid"

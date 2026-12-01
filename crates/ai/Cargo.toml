@@ -6,10 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-base64 = { workspace = true }
 futures = { workspace = true }
 log = { workspace = true }
-mime_guess = { workspace = true }
 nom = { workspace = true }
 pin-project-lite = { workspace = true }
 reqwest = { workspace = true }
@@ -20,6 +18,7 @@ strum = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
+utils = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

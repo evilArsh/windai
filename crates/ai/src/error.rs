@@ -1,4 +1,4 @@
-use crate::FileError;
+use utils::file::FileError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AdapterError {

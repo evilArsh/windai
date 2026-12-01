@@ -6,6 +6,7 @@ members = [
     "crates/mod",
     "crates/rule",
     "crates/topic",
+    "crates/utils",
 ]
 resolver = "3"
 
@@ -23,6 +24,7 @@ mcp = { path = "crates/mcp" }
 module = { path = "crates/mod" }
 rule = { path = "crates/rule" }
 topic = { path = "crates/topic" }
+utils = { path = "crates/utils" }
 
 futures = "0.3"
 regex = "1.12"

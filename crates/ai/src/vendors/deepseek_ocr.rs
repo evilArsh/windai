@@ -4,11 +4,11 @@ use super::schema::deepseek_ocr::{
 };
 use crate::adapter::{Body, OcrAdapter, ResponseFn};
 use crate::error::AdapterError;
-use crate::file::FileBytes;
 use crate::message::{Content, Message, Meta, Role, Usage};
 use crate::model::Model;
 use reqwest::multipart::{Form, Part};
 use serde_json::Value;
+use utils::file::FileBytes;
 
 pub struct DeepSeekOcr;
 
