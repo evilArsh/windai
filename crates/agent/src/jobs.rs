@@ -6,8 +6,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-pub mod dsocr;
-pub mod llm;
+pub mod model;
 pub mod toolcall;
 
 struct Lines<'a, T>(pub &'a [T]);
@@ -25,7 +24,7 @@ impl<T: fmt::Display> fmt::Display for Lines<'_, T> {
 }
 
 #[async_trait::async_trait]
-pub trait Task: Send + Sync + 'static {
+pub trait Job: Send + Sync + 'static {
     async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>);
 }
 
@@ -35,12 +34,12 @@ pub struct TaskContext {
     pub cancel: CancellationToken,
 }
 
-pub struct Jobs {
+pub struct JobDispatcher {
     event_tx: mpsc::Sender<Event>,
     running: Arc<Mutex<HashMap<(NodeId, JobId), CancellationToken>>>,
 }
 
-impl Jobs {
+impl JobDispatcher {
     pub fn new(event_tx: mpsc::Sender<Event>) -> Self {
         Self {
             event_tx,
@@ -49,7 +48,7 @@ impl Jobs {
     }
 
     // todo: panic 兜底
-    pub fn launch(&self, ctx: TaskContext, task: Box<dyn Task>) {
+    pub fn dispatch(&self, ctx: TaskContext, task: Box<dyn Job>) {
         let node = ctx.node;
         let job = ctx.job;
         let running = Arc::clone(&self.running);

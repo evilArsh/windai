@@ -1,4 +1,4 @@
-use super::{Task, TaskContext};
+use super::{Job, TaskContext};
 use crate::error::Result;
 use crate::tools::ToolHost;
 use crate::tree::event::Event;
@@ -52,7 +52,7 @@ impl ToolCallJob {
 }
 
 #[async_trait::async_trait]
-impl Task for ToolCallJob {
+impl Job for ToolCallJob {
     async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
         let node = ctx.node;
         let job = ctx.job;
@@ -61,7 +61,7 @@ impl Task for ToolCallJob {
             let event = match event {
                 Ok(event) => event,
                 Err(error) => {
-                    log::error!("[jobs] tool call failed on node {node} job {job}: {error}");
+                    log::error!("[job] tool call failed on node {node} job {job}: {error}");
                     Event::Failed {
                         node,
                         job: Some(job),

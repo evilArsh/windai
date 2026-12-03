@@ -1,54 +1,38 @@
-use super::{Task, TaskContext};
+use super::{Job, TaskContext};
 use crate::block::{BlockAbsorb, BlockDelta};
 use crate::error::Result;
 use crate::jobs::Lines;
 use crate::router::Router;
-use crate::rule::{apply_rules, context_of, rules_of};
+use crate::rule::{apply_rules_to_body, rules_of};
 use crate::tree::event::Event;
-use ai::{Chat, Chunk, Message, Model, ProviderError, Role};
+use ai::{Chunk, Message, Model, ProviderError, Role, adapter_of, once, once_stream};
 use async_stream::try_stream;
-use futures::{Stream, StreamExt, stream};
+use futures::stream::{BoxStream, Stream, StreamExt, iter};
 use rule::RuleSet;
 use serde_json::Value;
-use std::mem;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use std::{mem, slice};
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval};
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
-enum LlmEvent {
+enum ModelEvent {
     Block(Vec<BlockDelta>),
     Finish(Message),
 }
 
-fn rewrite_body(model: &Model, mut body: Value, rules: Option<&RuleSet>) -> Result<Value> {
-    if let Some(rules) = rules {
-        apply_rules(rules, &mut body, &context_of(model))?;
-    }
-    Ok(body)
-}
-
-pub struct LlmJob {
-    adapter: Chat,
+pub struct ModelJob {
     model: Model,
     contexts: Vec<Message>,
     router: Arc<Router>,
     rules: Option<RuleSet>,
 }
-impl LlmJob {
-    pub fn new(adapter: Chat, contexts: Vec<Message>, model: Model, router: Arc<Router>) -> Self {
-        log::debug!(
-            "[New LlmTask] model={} adapter={} contexts={}",
-            model,
-            adapter.as_ref(),
-            contexts.len()
-        );
 
+impl ModelJob {
+    pub fn new(contexts: Vec<Message>, model: Model, router: Arc<Router>) -> Self {
         Self {
-            adapter,
             rules: rules_of(&model),
             model,
             contexts,
@@ -56,20 +40,30 @@ impl LlmJob {
         }
     }
 
-    fn run_inner(&self, ctx: TaskContext) -> impl Stream<Item = Result<LlmEvent>> + Send {
+    fn streaming(&self) -> bool {
+        self.model
+            .config
+            .as_ref()
+            .and_then(|config| config.get("stream"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    fn run_inner(&self, ctx: TaskContext) -> impl Stream<Item = Result<ModelEvent>> + Send {
         let Self {
-            adapter,
             model,
             contexts,
             router,
             rules,
         } = self;
-        let streaming = model
-            .config
-            .as_ref()
-            .and_then(|config| config.get("stream"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let adapter = adapter_of(model.adapter);
+        log::debug!(
+            "[ModelJob] adapter={}\n{}\n\n{}\n\n",
+            model,
+            adapter.kind(),
+            Lines(contexts.last().map(slice::from_ref).unwrap_or_default())
+        );
+        let streaming = self.streaming();
         let mut absorber = BlockAbsorb::new(Role::Assistant);
         let mut pending = Vec::new();
         let mut flush = interval(FLUSH_INTERVAL);
@@ -77,39 +71,41 @@ impl LlmJob {
 
         try_stream! {
             if ctx.cancel.is_cancelled() {
-                yield LlmEvent::Finish(absorber.finish().into());
+                yield ModelEvent::Finish(absorber.finish().into());
                 return
             }
             let tools = router.tools();
-            log::debug!("[LlmTask] tools=\n{}", Lines(&tools));
-            let prepared = adapter.body(
-                model,
-                contexts,
-                (!tools.is_empty()).then_some(tools.as_slice()),
-            )?;
-            let body = rewrite_body(model, prepared, rules.as_ref())?;
-            let mut chunks: Pin<
-                Box<dyn Stream<Item = std::result::Result<Chunk, ProviderError>> + Send + '_>,
-            > = if streaming {
+            log::debug!("[ModelTask] tools=\n{}", Lines(&tools));
+            let mut body = adapter
+                .body(
+                    model,
+                    contexts,
+                    (!tools.is_empty()).then_some(tools.as_slice()),
+                )
+                .await?;
+            if let Some(rules) = rules {
+                apply_rules_to_body(rules, model, &mut body)?;
+            }
+            let mut chunks: BoxStream<'_, std::result::Result<Chunk, ProviderError>> = if streaming {
                 let chunks = tokio::select! {
                     biased;
                     () = ctx.cancel.cancelled() => {
-                        yield LlmEvent::Finish(absorber.finish().into());
+                        yield ModelEvent::Finish(absorber.finish().into());
                         return
                     },
-                    chunks = adapter.once_stream(model, body) => chunks,
+                    chunks = once_stream(adapter.as_ref(), model, body) => chunks,
                 };
-                Box::pin(chunks?)
+                chunks?
             } else {
                 let message = tokio::select! {
                     biased;
                     () = ctx.cancel.cancelled() => {
-                        yield LlmEvent::Finish(absorber.finish().into());
+                        yield ModelEvent::Finish(absorber.finish().into());
                         return
                     },
-                    message = adapter.once(model, body) => message,
+                    message = once(adapter.as_ref(), model, body) => message,
                 };
-                Box::pin(stream::iter([Ok(Chunk::Full(message?)), Ok(Chunk::Done)]))
+                iter([Ok(Chunk::Full(message?)), Ok(Chunk::Done)]).boxed()
             };
             let outcome = loop {
                 tokio::select! {
@@ -121,37 +117,37 @@ impl LlmJob {
                         }
                         Some(Ok(Chunk::Full(message))) => {
                             if !pending.is_empty() {
-                                yield LlmEvent::Block(mem::take(&mut pending));
+                                yield ModelEvent::Block(mem::take(&mut pending));
                             }
-                            yield LlmEvent::Finish(message);
+                            yield ModelEvent::Finish(message);
                             return
                         },
                         Some(Ok(Chunk::Done)) | None => break Ok(()),
                         Some(Err(error)) => break Err(error),
                     },
                     _ = flush.tick(), if !pending.is_empty() => {
-                        yield LlmEvent::Block(mem::take(&mut pending));
+                        yield ModelEvent::Block(mem::take(&mut pending));
                     }
                 }
             };
             if !pending.is_empty() {
-                yield LlmEvent::Block(mem::take(&mut pending));
+                yield ModelEvent::Block(mem::take(&mut pending));
             }
             outcome?;
-            yield LlmEvent::Finish(absorber.finish().into());
+            yield ModelEvent::Finish(absorber.finish().into());
         }
     }
 }
 
 #[async_trait::async_trait]
-impl Task for LlmJob {
+impl Job for ModelJob {
     async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
         let node = ctx.node;
         let job = ctx.job;
         let mut events = Box::pin(self.run_inner(ctx));
         while let Some(event) = events.next().await {
             match event {
-                Ok(LlmEvent::Finish(result)) => {
+                Ok(ModelEvent::Finish(result)) => {
                     let plan = Some(self.router.plan(&result));
                     let _ = event_tx
                         .send(Event::Completed {
@@ -163,11 +159,11 @@ impl Task for LlmJob {
                         .await;
                     return;
                 }
-                Ok(LlmEvent::Block(delta)) => {
+                Ok(ModelEvent::Block(delta)) => {
                     let _ = event_tx.send(Event::Partial { node, job, delta }).await;
                 }
                 Err(err) => {
-                    log::error!("[jobs] llm run failed on node {node} job {job}: {err}");
+                    log::error!("[job] model run failed on node {node} job {job}: {err}");
                     let _ = event_tx
                         .send(Event::Failed {
                             node,

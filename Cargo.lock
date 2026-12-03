@@ -54,6 +54,7 @@ dependencies = [
 name = "ai"
 version = "0.3.0"
 dependencies = [
+ "async-trait",
  "futures",
  "log",
  "nom",

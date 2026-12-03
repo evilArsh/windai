@@ -1,5 +1,5 @@
 use crate::error::{CoreError, Result};
-use ai::{Content, Model};
+use ai::{Body, Model};
 use rule::{EvalContext, RuleSet};
 use serde_json::Value;
 
@@ -22,16 +22,10 @@ pub(crate) fn apply_rules(
     rules.apply(body, context).map_err(denied)
 }
 
-pub(crate) fn apply_rules_to_content(
-    rules: &RuleSet,
-    model: &Model,
-    content: &mut Vec<Content>,
-) -> Result<()> {
-    let mut body = serde_json::to_value(&*content)
-        .map_err(|error| CoreError::Denied(format!("ocr content is not serializable: {error}")))?;
-    apply_rules(rules, &mut body, &context_of(model))?;
-    *content = serde_json::from_value(body)
-        .map_err(|error| CoreError::Denied(format!("rewritten ocr content is invalid: {error}")))?;
+pub(crate) fn apply_rules_to_body(rules: &RuleSet, model: &Model, body: &mut Body) -> Result<()> {
+    if let Body::Json(value) = body {
+        apply_rules(rules, value, &context_of(model))?;
+    }
     Ok(())
 }
 

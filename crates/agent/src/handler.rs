@@ -1,5 +1,5 @@
 use crate::error::{CoreError, Result};
-use crate::jobs::{Jobs, TaskContext};
+use crate::jobs::{JobDispatcher, TaskContext};
 use crate::router::Router;
 use crate::tree::event::{Effect, Event, TreeEvent};
 use crate::tree::{JobId, Node, NodeId, Tree};
@@ -122,7 +122,7 @@ pub struct Agent {
     command_rx: mpsc::Receiver<(Command, Ack)>,
     tree_tx: broadcast::Sender<TreeEvent>,
     cancel: CancellationToken,
-    jobs: Jobs,
+    job: JobDispatcher,
     router: Arc<Router>,
 }
 
@@ -144,7 +144,7 @@ impl Agent {
             command_rx,
             tree_tx,
             cancel: options.cancel,
-            jobs: Jobs::new(event_tx),
+            job: JobDispatcher::new(event_tx),
             router: Arc::new(options.router),
         };
 
@@ -174,7 +174,7 @@ impl Agent {
                 },
             }
         }
-        self.jobs.shutdown();
+        self.job.shutdown();
     }
 
     fn handle_command(&mut self, command: Command) -> Result<()> {
@@ -214,7 +214,7 @@ impl Agent {
             }
             Effect::Launch { node } => self.launch(node),
             Effect::Stop { node, job } => {
-                self.jobs.stop(node, job);
+                self.job.stop(node, job);
                 Vec::new()
             }
         }
@@ -279,7 +279,7 @@ impl Agent {
             node.contexts(),
         ) {
             Ok(task) => {
-                self.jobs.launch(ctx, task);
+                self.job.dispatch(ctx, task);
                 vec![]
             }
             Err(error) => failed(node_id, Some(job_id), error.to_string()),

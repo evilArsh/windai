@@ -24,10 +24,10 @@ pub enum CancelOrigin {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum Phase {
+    #[default]
     Running,
     Suspended,
     Awaiting,
-    #[default]
     Done,
     Failed,
     Aborted,

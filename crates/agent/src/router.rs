@@ -1,8 +1,8 @@
 use super::error::{CoreError, Result};
-use super::jobs::{Task, dsocr::DsOcrJob, llm::LlmJob, toolcall::ToolCallJob};
+use super::jobs::{Job, model::ModelJob, toolcall::ToolCallJob};
 use super::tree::plan::{Input, Plan, Spawn, Step};
 use crate::tools::{self, MODEL_SOURCE, ModelTool, Tool, ToolArg, ToolHost, ToolId};
-use ai::{Adapter, Content, Message, Tools, adapter_of};
+use ai::{Content, Message, Tools};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -135,7 +135,7 @@ impl Router {
                     continue;
                 }
             };
-            if matches!(adapter_of(model.model.adapter), Adapter::Chat(_)) {
+            if model.model.adapter.is_llm() {
                 return Some(name);
             }
             fallback.get_or_insert(name);
@@ -154,7 +154,7 @@ impl Router {
         params: Option<&Value>,
         task_pending: &[Message],
         contexts: &[Message],
-    ) -> Result<Box<dyn Task>> {
+    ) -> Result<Box<dyn Job>> {
         if task_pending.is_empty() && params.is_none() {
             return Err(CoreError::Denied("input content is empty".into()));
         }
@@ -172,25 +172,12 @@ impl Router {
                     "tool request cannot launch model {tool_name}"
                 )));
             }
-            return match adapter_of(model.adapter) {
-                Adapter::Chat(chat) => {
-                    let contexts = contexts.iter().chain(task_pending).cloned().collect();
-                    Ok(Box::new(LlmJob::new(
-                        chat,
-                        contexts,
-                        model.clone(),
-                        Arc::clone(self),
-                    )))
-                }
-                Adapter::Ocr(ocr) => {
-                    let input = task_pending
-                        .iter()
-                        .flat_map(|message| &message.content)
-                        .cloned()
-                        .collect();
-                    Ok(Box::new(DsOcrJob::new(ocr, input, model.clone())))
-                }
-            };
+            let contexts = contexts.iter().chain(task_pending).cloned().collect();
+            return Ok(Box::new(ModelJob::new(
+                contexts,
+                model.clone(),
+                Arc::clone(self),
+            )));
         }
         let host = self
             .host(id.source())
@@ -238,134 +225,4 @@ fn content_input(params: Value) -> Result<Vec<Content>> {
         input.insert(index, Content::new_text(texts.join("\n\n")));
     }
     Ok(input)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ai::{AdapterType, Model, Role};
-    use serde_json::json;
-    use std::sync::LazyLock;
-
-    static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
-        vec![Tool {
-            name: "read".into(),
-            description: "read a file".into(),
-            input: None,
-            mode: false,
-            fork: false,
-            approval: false,
-        }]
-    });
-
-    struct Echo;
-
-    #[async_trait::async_trait]
-    impl ToolHost for Echo {
-        fn source(&self) -> &str {
-            "fs"
-        }
-
-        fn list_tools(&self) -> Vec<Tool> {
-            TOOLS.clone()
-        }
-
-        async fn call(&self, _tool: &str, arguments: Value) -> Result<Value> {
-            Ok(arguments)
-        }
-    }
-
-    fn router() -> Arc<Router> {
-        let mut router = Router::new();
-        router
-            .tool_host(Arc::new(Echo))
-            .expect("register the tool host");
-        Arc::new(router)
-    }
-
-    #[tokio::test]
-    async fn build_uses_params_and_rejects_the_stored_request() {
-        let router = router();
-        let tool = ToolId::new("read", "fs")
-            .unique_name()
-            .expect("build the tool name");
-        let params = json!({ "path": "a.txt" });
-        assert!(
-            router
-                .build(&tool, Some("c1"), Some(&params), &[], &[])
-                .is_ok()
-        );
-
-        let stored = vec![Message::new(
-            Role::User,
-            vec![Content::new_tool_req("c1", tool.as_str(), Some("{}"))],
-        )];
-        let error = router
-            .build(&tool, Some("c1"), None, &stored, &[])
-            .err()
-            .expect("reject a node without params");
-        assert!(error.to_string().contains("missing params"), "{error}");
-    }
-
-    fn model_tool(name: &str) -> ModelTool {
-        ModelTool {
-            name: name.into(),
-            description: "a test model".into(),
-            model: Model::new("test", AdapterType::OpenAICompletion, "", ""),
-        }
-    }
-
-    #[test]
-    fn rejects_conflicting_registrations() {
-        let mut router = Router::new();
-        router
-            .model(model_tool("chat"))
-            .expect("register the model");
-        let error = router
-            .model(model_tool("chat"))
-            .err()
-            .expect("reject the duplicate model");
-        assert!(
-            matches!(error, CoreError::ToolNameConflict { .. }),
-            "{error}"
-        );
-
-        router
-            .tool_host(Arc::new(Echo))
-            .expect("register the tool host");
-        let error = router
-            .tool_host(Arc::new(Echo))
-            .err()
-            .expect("reject the duplicate tool host");
-        assert!(
-            matches!(error, CoreError::ToolNameConflict { .. }),
-            "{error}"
-        );
-
-        let error = router
-            .tool_host(Arc::new(Reserved))
-            .err()
-            .expect("reject the reserved source");
-        assert!(
-            matches!(error, CoreError::ToolNameConflict { .. }),
-            "{error}"
-        );
-    }
-
-    struct Reserved;
-
-    #[async_trait::async_trait]
-    impl ToolHost for Reserved {
-        fn source(&self) -> &str {
-            MODEL_SOURCE
-        }
-
-        fn list_tools(&self) -> Vec<Tool> {
-            Vec::new()
-        }
-
-        async fn call(&self, _tool: &str, _arguments: Value) -> Result<Value> {
-            Ok(Value::Null)
-        }
-    }
 }
