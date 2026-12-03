@@ -11,7 +11,7 @@ use std::sync::Arc;
 #[derive(Clone, Default)]
 pub struct Router {
     models: BTreeMap<String, ModelTool>,
-    tool_host: BTreeMap<&'static str, Arc<dyn ToolHost>>,
+    tool_host: BTreeMap<String, Arc<dyn ToolHost>>,
 }
 
 impl Router {
@@ -28,11 +28,11 @@ impl Router {
     }
 
     pub fn tool_host(&mut self, host: Arc<dyn ToolHost>) -> &mut Self {
-        let source = host.source();
+        let source = host.source().to_owned();
         if source == model::SOURCE {
             log::warn!("[router] tool host uses the reserved source {source}");
         }
-        if self.tool_host.insert(source, host).is_some() {
+        if self.tool_host.insert(source.clone(), host).is_some() {
             log::warn!("[router] tool host {source} replaced");
         }
         self
@@ -42,11 +42,10 @@ impl Router {
         let models: Vec<Tool> = self.models.values().map(ModelTool::as_tool).collect();
         tools::declaration(model::SOURCE, &models)
             .into_iter()
-            .chain(
-                self.tool_host
-                    .values()
-                    .flat_map(|host| tools::declaration(host.source(), host.list_tools())),
-            )
+            .chain(self.tool_host.values().flat_map(|host| {
+                let tools = host.list_tools();
+                tools::declaration(host.source(), &tools)
+            }))
             .collect()
     }
 
@@ -120,9 +119,8 @@ impl Router {
         } else {
             self.host(id.source())?
                 .list_tools()
-                .iter()
+                .into_iter()
                 .find(|tool| tool.name == id.name())
-                .cloned()
         }
     }
 
@@ -147,8 +145,8 @@ impl Router {
         fallback
     }
 
-    pub(crate) fn host(&self, source: &str) -> Option<&dyn ToolHost> {
-        self.tool_host.get(source).map(|host| &**host)
+    pub(crate) fn host(&self, source: &str) -> Option<Arc<dyn ToolHost>> {
+        self.tool_host.get(source).cloned()
     }
 
     pub(crate) fn build(
@@ -201,7 +199,7 @@ impl Router {
             .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool_name}")))?;
         let tool = host
             .list_tools()
-            .iter()
+            .into_iter()
             .find(|tool| tool.name == id.name())
             .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool_name}")))?;
         let call_id =
@@ -211,9 +209,9 @@ impl Router {
         tools::validate(tool_name, params, tool.input.as_ref())?;
         Ok(Box::new(ToolCallJob::new(
             call_id.to_owned(),
-            tool_name.to_owned(),
+            id.name().to_owned(),
             params.clone(),
-            Arc::clone(self),
+            host,
         )))
     }
 }
@@ -266,12 +264,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ToolHost for Echo {
-        fn source(&self) -> &'static str {
+        fn source(&self) -> &str {
             "fs"
         }
 
-        fn list_tools(&self) -> &[Tool] {
-            TOOLS.as_slice()
+        fn list_tools(&self) -> Vec<Tool> {
+            TOOLS.clone()
         }
 
         async fn call(&self, _tool: &str, arguments: Value) -> Result<Value> {

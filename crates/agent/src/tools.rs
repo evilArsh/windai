@@ -14,8 +14,8 @@ pub const SEPARATOR: &str = "_m_";
 
 #[async_trait]
 pub trait ToolHost: Send + Sync {
-    fn source(&self) -> &'static str;
-    fn list_tools(&self) -> &[Tool];
+    fn source(&self) -> &str;
+    fn list_tools(&self) -> Vec<Tool>;
     async fn call(&self, tool: &str, arguments: Value) -> Result<Value>;
 }
 

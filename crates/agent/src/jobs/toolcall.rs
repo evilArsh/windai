@@ -1,7 +1,6 @@
 use super::{Task, TaskContext};
-use crate::error::{CoreError, Result};
-use crate::router::Router;
-use crate::tools::ToolId;
+use crate::error::Result;
+use crate::tools::ToolHost;
 use crate::tree::event::Event;
 use ai::{Content, Message, Role};
 use async_stream::try_stream;
@@ -14,16 +13,16 @@ pub struct ToolCallJob {
     call_id: String,
     tool: String,
     arguments: Value,
-    router: Arc<Router>,
+    host: Arc<dyn ToolHost>,
 }
 
 impl ToolCallJob {
-    pub fn new(call_id: String, tool: String, arguments: Value, router: Arc<Router>) -> Self {
+    pub fn new(call_id: String, tool: String, arguments: Value, host: Arc<dyn ToolHost>) -> Self {
         Self {
             call_id,
             tool,
             arguments,
-            router,
+            host,
         }
     }
 
@@ -32,19 +31,13 @@ impl ToolCallJob {
             call_id,
             tool,
             arguments,
-            router,
+            host,
         } = self;
         let node = ctx.node;
         let job = ctx.job;
         try_stream! {
-            let id = ToolId::from_name(&tool)
-                .filter(|id| id.is_valid())
-                .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool}")))?;
-            let host = router
-                .host(id.source())
-                .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool}")))?;
             // todo: extend streamable tool call
-            let content = host.call(id.name(), arguments).await?;
+            let content = host.call(&tool, arguments).await?;
             yield Event::Completed {
                 node,
                 job,
