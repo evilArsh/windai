@@ -28,12 +28,16 @@ impl Router {
     }
 
     pub fn tool_host(&mut self, host: Arc<dyn ToolHost>) -> &mut Self {
-        let source = host.source().to_owned();
+        let source = host.source();
         if source == model::SOURCE {
-            log::warn!("[router] tool host uses the reserved source {source}");
+            log::warn!(
+                "[router] tool host uses the reserved source {source}, registration ignored"
+            );
+            return self;
         }
-        if self.tool_host.insert(source.clone(), host).is_some() {
-            log::warn!("[router] tool host {source} replaced");
+
+        if let Some(host) = self.tool_host.insert(host.source().to_owned(), host) {
+            log::warn!("[router] tool host {} replaced", host.source());
         }
         self
     }
