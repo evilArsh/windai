@@ -1,433 +1,311 @@
 use super::error::{CoreError, Result};
 use super::jobs::{Task, dsocr::DsOcrJob, llm::LlmJob, toolcall::ToolCallJob};
-use super::prompt;
-use super::tools::{
-    BuiltinContext, BuiltinHost, ModHost, Tool, ToolHost, check_name, stored_call, stored_request,
-};
-use crate::tree::Node;
-use ai::{Adapter, Content, Message, Model, Tools, adapter_of};
+use super::tree::plan::{Input, Plan, Spawn, Step};
+use crate::model::{self, ModelTool};
+use crate::tools::{self, Tool, ToolArg, ToolHost, ToolId};
+use ai::{Adapter, Content, Message, Tools, adapter_of};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// 一次模型请求的入口
-#[derive(Clone)]
-pub struct Capability {
-    pub name: String,
-    pub description: String,
-    pub model: Model,
-}
-
-impl Capability {
-    fn tool(&self) -> Tool {
-        let mut input = Content::input_schema();
-        input.insert("minItems".into(), Value::from(1));
-        Tool {
-            name: self.name.clone(),
-            description: self.description.clone(),
-            input: Some(input),
-            mode: true,
-            fork: true,
-            approval: true,
-        }
-    }
-}
-
-/// 工具名称的统一解析入口
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Router {
-    capabilities: BTreeMap<String, Capability>,
-    builtin: Option<BuiltinHost>,
-    module: Option<Arc<dyn ModHost>>,
-    mcp: Option<Arc<dyn ToolHost>>,
-}
-
-impl Default for Router {
-    fn default() -> Self {
-        Self::new()
-    }
+    models: BTreeMap<String, ModelTool>,
+    tool_host: BTreeMap<&'static str, Arc<dyn ToolHost>>,
 }
 
 impl Router {
     pub fn new() -> Self {
-        Self {
-            capabilities: BTreeMap::new(),
-            builtin: None,
-            module: None,
-            mcp: None,
-        }
+        Self::default()
     }
 
-    pub fn capability(&mut self, capability: Capability) -> Result<&mut Self> {
-        check_name(&capability.name)?;
-        if capability.description.trim().is_empty() {
-            return Err(CoreError::Denied(format!(
-                "capability {} requires a description",
-                capability.name
-            )));
+    pub fn model(&mut self, model: ModelTool) -> &mut Self {
+        let name = model.name.clone();
+        if let Some(node) = self.models.insert(name, model) {
+            log::warn!("[router] model {} replaced", node.name);
         }
-        if self.capabilities.contains_key(&capability.name) {
-            return Err(CoreError::RouteNameConflict {
-                name: capability.name,
-            });
-        }
-        if self
-            .builtin
-            .as_ref()
-            .is_some_and(|host| host.get(&capability.name).is_some())
-        {
-            return Err(CoreError::Denied(format!(
-                "capability {} conflicts with a builtin tool",
-                capability.name
-            )));
-        }
-        self.capabilities
-            .insert(capability.name.clone(), capability);
-        Ok(self)
-    }
-
-    pub fn builtin(&mut self, builtin: Option<BuiltinHost>) -> &mut Self {
-        let context = BuiltinContext::new(self.module.clone(), self.mcp.clone());
-        self.builtin = builtin.map(|mut host| {
-            host.inject(context);
-            host
-        });
         self
     }
 
-    // todo: 监听配置更新, 优化skills, prompts注入逻辑
-    pub fn module(&mut self, module: Option<Arc<dyn ModHost>>) -> &mut Self {
-        self.module = module;
-        self.sync_builtin();
-        self
-    }
-
-    pub fn mcp(&mut self, mcp: Option<Arc<dyn ToolHost>>) -> &mut Self {
-        self.mcp = mcp;
-        self.sync_builtin();
-        self
-    }
-
-    fn sync_builtin(&mut self) {
-        let context = BuiltinContext::new(self.module.clone(), self.mcp.clone());
-        if let Some(builtin) = self.builtin.as_mut() {
-            builtin.inject(context);
+    pub fn tool_host(&mut self, host: Arc<dyn ToolHost>) -> &mut Self {
+        let source = host.source();
+        if source == model::SOURCE {
+            log::warn!("[router] tool host uses the reserved source {source}");
         }
+        if self.tool_host.insert(source, host).is_some() {
+            log::warn!("[router] tool host {source} replaced");
+        }
+        self
     }
 
     pub fn tools(&self) -> Vec<Tools> {
-        let mut names = BTreeSet::new();
-        names.extend(self.capabilities.keys().cloned());
-        if let Some(builtin) = &self.builtin {
-            names.extend(builtin.list_tools().into_iter().map(|tool| tool.name));
-        }
-        if let Some(module) = &self.module {
-            names.extend(module.list_tools().into_iter().map(|tool| tool.name));
-        }
-        if let Some(mcp) = &self.mcp {
-            names.extend(mcp.list_tools().into_iter().map(|tool| tool.name));
-        }
-        names
+        let models: Vec<Tool> = self.models.values().map(ModelTool::as_tool).collect();
+        tools::declaration(model::SOURCE, &models)
             .into_iter()
-            .filter_map(|name| self.declaration(&name))
+            .chain(
+                self.tool_host
+                    .values()
+                    .flat_map(|host| tools::declaration(host.source(), host.list_tools())),
+            )
             .collect()
     }
 
-    fn declaration(&self, name: &str) -> Option<Tools> {
-        let resolved = self.resolve(name)?;
-        resolved.check().ok()?;
-        match resolved {
-            Resolved::Capability(capability) => Some(capability.tool().declaration()),
-            Resolved::Builtin(_, tool) | Resolved::Module(_, tool) | Resolved::Mcp(_, tool) => {
-                Some(tool.declaration())
-            }
-            Resolved::Conflict(_) => None,
-        }
-    }
-
-    pub(crate) fn resolve(&self, name: &str) -> Option<Resolved<'_>> {
-        let builtin = self
-            .builtin
-            .as_ref()
-            .and_then(|host| host.get(name).map(|tool| (host, tool)));
-        let capability = self.capabilities.get(name);
-        if builtin.is_some() && capability.is_some() {
-            return Some(Resolved::Conflict(name.to_owned()));
-        }
-        if let Some(module) = &self.module
-            && let Some(tool) = module.get(name)
-        {
-            return Some(Resolved::Module(module, tool));
-        }
-        if let Some(mcp) = &self.mcp
-            && let Some(tool) = mcp.get(name)
-        {
-            return Some(Resolved::Mcp(mcp, tool));
-        }
-        if let Some((host, tool)) = builtin {
-            return Some(Resolved::Builtin(host, tool));
-        }
-        capability.map(Resolved::Capability)
-    }
-
-    fn covered(&self, name: &str) -> bool {
-        self.builtin
-            .as_ref()
-            .is_some_and(|host| host.get(name).is_some())
-            || self
-                .mcp
-                .as_ref()
-                .is_some_and(|host| host.get(name).is_some())
-            || self
-                .module
-                .as_ref()
-                .is_some_and(|host| host.get(name).is_some())
-    }
-
-    /// 根节点未指定路由时的入口名称, 优先 LLM 适配器
-    pub(crate) fn pick_route(&self) -> Option<String> {
-        let mut fallback = None;
-        for (name, capability) in &self.capabilities {
-            if self.covered(name) {
+    pub(crate) fn plan(&self, message: &Message) -> Plan {
+        let mut plan = Plan::default();
+        for content in &message.content {
+            let Content::ToolCallReq {
+                call_id,
+                call_name,
+                call_arguments,
+            } = content
+            else {
                 continue;
+            };
+            let step = self
+                .decide(call_id, call_name, call_arguments.as_deref())
+                .unwrap_or_else(|error| Step::Deny {
+                    call_id: call_id.clone(),
+                    reason: error.to_string(),
+                });
+            plan.steps.push(step);
+        }
+        plan
+    }
+
+    fn decide(&self, call_id: &str, tool: &str, arguments: Option<&str>) -> Result<Step> {
+        if call_id.trim().is_empty() {
+            return Err(CoreError::Denied("missing tool call ID".into()));
+        }
+        let id = ToolId::from_name(tool)
+            .filter(ToolId::is_valid)
+            .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool}")))?;
+        let declared = self
+            .tool_of(&id)
+            .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool}")))?;
+        let arguments =
+            arguments.ok_or_else(|| CoreError::Denied("missing tool arguments".into()))?;
+        let arg: ToolArg = serde_json::from_str(arguments)
+            .map_err(|error| CoreError::Denied(format!("invalid tool arguments: {error}")))?;
+        if arg.mode.is_some() && !declared.mode {
+            return Err(CoreError::Denied(format!("{tool} does not accept mode")));
+        }
+        if arg.fork.is_some() && !declared.fork {
+            return Err(CoreError::Denied(format!("{tool} does not accept fork")));
+        }
+        let suspended = arg.approval.unwrap_or_default();
+        if suspended && !declared.approval {
+            return Err(CoreError::Denied(format!(
+                "{tool} does not accept approval"
+            )));
+        }
+        let input = if id.source() == model::SOURCE {
+            Input::Content(content_input(arg.params)?)
+        } else {
+            tools::validate(tool, &arg.params, declared.input.as_ref())?;
+            Input::Args(arg.params)
+        };
+        Ok(Step::Spawn(Spawn {
+            call_id: call_id.to_owned(),
+            tool: tool.to_owned(),
+            input,
+            detached: arg.mode.unwrap_or_default().is_background(),
+            fork: arg.fork.unwrap_or_default(),
+            suspended,
+        }))
+    }
+
+    fn tool_of(&self, id: &ToolId) -> Option<Tool> {
+        if id.source() == model::SOURCE {
+            self.models.get(id.name()).map(ModelTool::as_tool)
+        } else {
+            self.host(id.source())?
+                .list_tools()
+                .iter()
+                .find(|tool| tool.name == id.name())
+                .cloned()
+        }
+    }
+
+    /// pick a default LLM model as tool,
+    /// otherwise another no-LLM model, or None if no model
+    pub(crate) fn pick_model_tool(&self) -> Option<String> {
+        let mut fallback = None;
+        for model in self.models.values() {
+            let id = ToolId::new(&model.name, model::SOURCE);
+            let name = match id.unique_name() {
+                Ok(name) => name,
+                Err(error) => {
+                    log::warn!("{error}, model skipped");
+                    continue;
+                }
+            };
+            if matches!(adapter_of(model.model.adapter), Adapter::Chat(_)) {
+                return Some(name);
             }
-            if matches!(adapter_of(capability.model.adapter), Adapter::Chat(_)) {
-                return Some(name.clone());
-            }
-            fallback.get_or_insert_with(|| name.clone());
+            fallback.get_or_insert(name);
         }
         fallback
     }
 
-    /// contexts 为空且路由是 Chat 能力时, 首轮请求前写入的 System 消息
-    pub(crate) fn system_message(&self, node: &Node) -> Option<Message> {
-        if !node.contexts().is_empty() {
-            return None;
-        }
-        let Resolved::Capability(capability) = self.resolve(node.route()?)? else {
-            return None;
-        };
-        if !matches!(adapter_of(capability.model.adapter), Adapter::Chat(_)) {
-            return None;
-        }
-        let module = self.module.as_deref()?;
-        prompt::system_message(module.prompts(), module.skills())
+    pub(crate) fn host(&self, source: &str) -> Option<&dyn ToolHost> {
+        self.tool_host.get(source).map(|host| &**host)
     }
 
-    pub(crate) async fn call(&self, name: &str, params: Value) -> Result<Value> {
-        match self.resolve(name) {
-            Some(Resolved::Builtin(host, _)) => host.call(name, params).await,
-            Some(Resolved::Module(host, _)) => host.call(name, params).await,
-            Some(Resolved::Mcp(host, _)) => host.call(name, params).await,
-            Some(Resolved::Capability(_)) => Err(CoreError::Internal(
-                "capability cannot execute a JSON tool call".into(),
-            )),
-            Some(Resolved::Conflict(name)) => Err(conflict(&name)),
-            None => Err(CoreError::Denied(format!("unknown tool: {name}"))),
-        }
-    }
-
-    pub(crate) fn build(self: &Arc<Self>, node: &Node) -> Result<Box<dyn Task>> {
-        let task_pending = node.task_pending();
-        if task_pending.is_empty() {
+    pub(crate) fn build(
+        self: &Arc<Self>,
+        tool_name: &str,
+        call_id: Option<&str>,
+        params: Option<&Value>,
+        task_pending: &[Message],
+        contexts: &[Message],
+    ) -> Result<Box<dyn Task>> {
+        if task_pending.is_empty() && params.is_none() {
             return Err(CoreError::Denied("input content is empty".into()));
         }
-        let name = node
-            .route()
-            .ok_or_else(|| CoreError::Denied(format!("node {} has no route", node.id())))?;
-        let resolved = self
-            .resolve(name)
-            .ok_or_else(|| CoreError::Denied(format!("unknown route: {name}")))?;
-        resolved.check()?;
-        match resolved {
-            Resolved::Capability(capability) => {
-                if stored_request(task_pending).is_some() {
-                    return Err(CoreError::Denied(format!(
-                        "stored tool request cannot launch capability {name}"
-                    )));
-                }
-                let contexts = node
-                    .contexts()
-                    .iter()
-                    .chain(task_pending)
-                    .cloned()
-                    .collect();
-                match adapter_of(capability.model.adapter) {
-                    Adapter::Chat(chat) => Ok(Box::new(LlmJob::new(
+        let id = ToolId::from_name(tool_name)
+            .filter(|id| id.is_valid())
+            .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool_name}")))?;
+        if id.source() == model::SOURCE {
+            let model = &self
+                .models
+                .get(id.name())
+                .ok_or_else(|| CoreError::Denied(format!("unknown model: {tool_name}")))?
+                .model;
+            if params.is_some() {
+                return Err(CoreError::Denied(format!(
+                    "tool request cannot launch model {tool_name}"
+                )));
+            }
+            return match adapter_of(model.adapter) {
+                Adapter::Chat(chat) => {
+                    let contexts = contexts.iter().chain(task_pending).cloned().collect();
+                    Ok(Box::new(LlmJob::new(
                         chat,
                         contexts,
-                        capability.model.clone(),
+                        model.clone(),
                         Arc::clone(self),
-                    ))),
-                    Adapter::Ocr(ocr) => Ok(Box::new(DsOcrJob::new(
-                        ocr,
-                        task_pending
-                            .iter()
-                            .flat_map(|message| &message.content)
-                            .cloned()
-                            .collect(),
-                        capability.model.clone(),
-                    ))),
+                    )))
                 }
-            }
-            Resolved::Builtin(_, tool) | Resolved::Module(_, tool) | Resolved::Mcp(_, tool) => {
-                let task_id = node
-                    .task_id()
-                    .ok_or_else(|| CoreError::Denied(format!("missing tool call ID for {name}")))?;
-                let (call_name, params) = stored_call(task_pending)?;
-                if call_name != name {
-                    return Err(CoreError::Denied(format!(
-                        "stored tool {call_name} does not match route {name}"
-                    )));
+                Adapter::Ocr(ocr) => {
+                    let input = task_pending
+                        .iter()
+                        .flat_map(|message| &message.content)
+                        .cloned()
+                        .collect();
+                    Ok(Box::new(DsOcrJob::new(ocr, input, model.clone())))
                 }
-                tool.validate(&params)?;
-                Ok(Box::new(ToolCallJob::new(
-                    task_id.to_owned(),
-                    name.to_owned(),
-                    params,
-                    Arc::clone(self),
-                )))
+            };
+        }
+        let host = self
+            .host(id.source())
+            .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool_name}")))?;
+        let tool = host
+            .list_tools()
+            .iter()
+            .find(|tool| tool.name == id.name())
+            .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool_name}")))?;
+        let call_id =
+            call_id.ok_or_else(|| CoreError::Denied(format!("missing call_id for {tool_name}")))?;
+        let params =
+            params.ok_or_else(|| CoreError::Denied(format!("missing params for {tool_name}")))?;
+        tools::validate(tool_name, params, tool.input.as_ref())?;
+        Ok(Box::new(ToolCallJob::new(
+            call_id.to_owned(),
+            tool_name.to_owned(),
+            params.clone(),
+            Arc::clone(self),
+        )))
+    }
+}
+
+fn content_input(params: Value) -> Result<Vec<Content>> {
+    let contents: Vec<Content> = serde_json::from_value(params)
+        .map_err(|error| CoreError::Denied(format!("invalid tool params: {error}")))?;
+    if contents.is_empty() {
+        return Err(CoreError::Denied("tool params cannot be empty".into()));
+    }
+    let mut input = Vec::new();
+    let mut texts = Vec::new();
+    let mut text_index = None;
+    for content in contents {
+        match content {
+            Content::Audio { .. } | Content::File { .. } | Content::Image { .. } => {
+                input.push(content)
             }
-            Resolved::Conflict(name) => Err(conflict(&name)),
+            other => {
+                text_index.get_or_insert(input.len());
+                texts.push(other.to_string());
+            }
         }
     }
-}
-
-pub(crate) enum Resolved<'a> {
-    Capability(&'a Capability),
-    Builtin(&'a BuiltinHost, &'a Tool),
-    Module(&'a Arc<dyn ModHost>, &'a Tool),
-    Mcp(&'a Arc<dyn ToolHost>, &'a Tool),
-    /// builtin 与 capability 重名
-    Conflict(String),
-}
-
-impl<'a> Resolved<'a> {
-    pub(crate) fn tool(&self) -> Option<&'a Tool> {
-        match *self {
-            Self::Capability(_) | Self::Conflict(_) => None,
-            Self::Builtin(_, tool) | Self::Module(_, tool) | Self::Mcp(_, tool) => Some(tool),
-        }
+    if let Some(index) = text_index {
+        input.insert(index, Content::new_text(texts.join("\n\n")));
     }
-
-    pub(crate) fn check(&self) -> Result<()> {
-        match self {
-            Self::Capability(_) => Ok(()),
-            Self::Conflict(name) => Err(conflict(name)),
-            Self::Builtin(_, tool) | Self::Module(_, tool) | Self::Mcp(_, tool) => tool.check(),
-        }
-    }
-}
-
-fn conflict(name: &str) -> CoreError {
-    CoreError::Denied(format!("builtin and capability both declare tool {name}"))
+    Ok(input)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Capability, Router};
-    use crate::tools::{BuiltinHost, ModHost, Skill, Tool, ToolHost};
-    use crate::tree::{Node, Phase};
-    use ai::{AdapterType, Model, Role};
-    use async_trait::async_trait;
-    use serde_json::Value;
-    use std::sync::Arc;
+    use super::*;
+    use ai::Role;
+    use serde_json::json;
+    use std::sync::LazyLock;
 
-    struct Mod;
+    static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
+        vec![Tool {
+            name: "read".into(),
+            description: "read a file".into(),
+            input: None,
+            mode: false,
+            fork: false,
+            approval: false,
+        }]
+    });
 
-    #[async_trait]
-    impl ToolHost for Mod {
-        async fn call(&self, _: &str, _: Value) -> crate::error::Result<Value> {
-            unreachable!("the host only provides skills")
+    struct Echo;
+
+    #[async_trait::async_trait]
+    impl ToolHost for Echo {
+        fn source(&self) -> &'static str {
+            "fs"
         }
 
-        fn list_tools(&self) -> Vec<Tool> {
-            Vec::new()
+        fn list_tools(&self) -> &[Tool] {
+            TOOLS.as_slice()
         }
 
-        fn get(&self, _: &str) -> Option<&Tool> {
-            None
-        }
-    }
-
-    impl ModHost for Mod {
-        fn skills(&self) -> Vec<Skill> {
-            vec![Skill {
-                name: "alpha".into(),
-                description: "does things".into(),
-                path: "/skills/alpha/SKILL.md".into(),
-                source: None,
-                license: None,
-                compatibility: None,
-                metadata: None,
-                allowed_tools: None,
-            }]
-        }
-
-        fn prompts(&self) -> Vec<String> {
-            vec!["mod prompt".into()]
+        async fn call(&self, _tool: &str, arguments: Value) -> Result<Value> {
+            Ok(arguments)
         }
     }
 
-    fn capability(name: &str, adapter: AdapterType) -> Capability {
-        Capability {
-            name: name.into(),
-            description: format!("{name} capability"),
-            model: Model::new("model", adapter, "http://localhost", "key"),
-        }
-    }
-
-    fn node(route: &str) -> Node {
-        let mut node = Node::new(1, None, Phase::Running);
-        node.set_route(Some(route.into()));
-        node
-    }
-
-    fn router() -> Router {
+    fn router() -> Arc<Router> {
         let mut router = Router::new();
-        router
-            .capability(capability("chat", AdapterType::OpenAICompletion))
-            .unwrap()
-            .capability(capability("ocr", AdapterType::DeepSeekOcr))
-            .unwrap()
-            .builtin(Some(BuiltinHost::new()))
-            .module(Some(Arc::new(Mod)));
-        router
+        router.tool_host(Arc::new(Echo));
+        Arc::new(router)
     }
 
-    #[test]
-    fn an_empty_node_opens_its_chat_request_with_the_mod_message() {
+    #[tokio::test]
+    async fn build_uses_params_and_rejects_the_stored_request() {
         let router = router();
-        let mut node = node("chat");
-        let message = router
-            .system_message(&node)
-            .expect("build the system message");
-        assert_eq!(message.role, Role::System);
-        let text = message
-            .content
-            .iter()
-            .map(ToString::to_string)
-            .collect::<String>();
-        assert!(text.starts_with("mod prompt\n\n"));
-        assert!(text.contains("name: alpha"));
+        let tool = ToolId::new("read", "fs")
+            .unique_name()
+            .expect("build the tool name");
+        let params = json!({ "path": "a.txt" });
+        assert!(
+            router
+                .build(&tool, Some("c1"), Some(&params), &[], &[])
+                .is_ok()
+        );
 
-        node.push_context(message);
-        assert!(router.system_message(&node).is_none());
-    }
-
-    #[test]
-    fn tools_and_ocr_routes_get_no_system_message() {
-        let router = router();
-        assert!(router.system_message(&node("fs_read")).is_none());
-        assert!(router.system_message(&node("ocr")).is_none());
-    }
-
-    #[test]
-    fn a_chat_capability_without_a_module_gets_no_system_message() {
-        let mut router = Router::new();
-        router
-            .capability(capability("chat", AdapterType::OpenAICompletion))
-            .unwrap();
-        assert!(router.system_message(&node("chat")).is_none());
+        let stored = vec![Message::new(
+            Role::User,
+            vec![Content::new_tool_req("c1", tool.as_str(), Some("{}"))],
+        )];
+        let error = router
+            .build(&tool, Some("c1"), None, &stored, &[])
+            .err()
+            .expect("reject a node without params");
+        assert!(error.to_string().contains("missing params"), "{error}");
     }
 }

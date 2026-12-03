@@ -1,9 +1,12 @@
 pub mod event;
 pub mod phase;
+pub mod plan;
 pub mod reduce;
 use ai::{Content, Message, Role};
 pub use phase::Phase;
+use plan::Input;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::mem;
@@ -16,25 +19,20 @@ pub struct Node {
     id: NodeId,
     parent: Option<NodeId>,
     children: Vec<NodeId>,
-    route: Option<String>,
     phase: Phase,
     job: Option<JobId>,
-    /// 后台节点
+    /// background node
     detached: bool,
-
-    /// 父节点分配的id, 用于配对父任务和结果, 父节点可同时分配多个子任务
-    ///
-    /// tool_call_id ∈ task_id
-    task_id: Option<String>,
-    /// 在途消费列表
+    tool: Option<String>,
+    call_id: Option<String>,
+    call_params: Option<Value>,
+    /// In-flight task list
     task_pending: Vec<Message>,
-    /// LLM 请求上下文
-    contexts: Vec<Message>,
-    /// 待消费列表
+    /// Pending task list
     pending: Vec<Message>,
-    /// 请求结果
+    contexts: Vec<Message>,
     result: Option<Message>,
-    /// 子节点结果只会被父节点取一次
+    /// The child node result is only fetched once by the parent node.
     delivered: bool,
     error: Option<String>,
 }
@@ -43,10 +41,10 @@ impl fmt::Display for Node {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "node #{} [{}] route={} job={} parent={} detached={} children={} task_pending={} contexts={} pending={} result={} delivered={} error={} task={}",
+            "node #{} [{}] tool={} job={} parent={} detached={} children={} task_pending={} contexts={} pending={} result={} delivered={} error={} call_id={}",
             self.id,
             self.phase,
-            self.route.as_deref().unwrap_or("-"),
+            self.tool.as_deref().unwrap_or("-"),
             self.job.unwrap_or(-1),
             self.parent.unwrap_or(-1),
             self.detached,
@@ -57,7 +55,7 @@ impl fmt::Display for Node {
             self.result.is_some(),
             self.delivered,
             self.error.as_deref().unwrap_or("-"),
-            self.task_id.as_deref().unwrap_or("-"),
+            self.call_id.as_deref().unwrap_or("-"),
         )
     }
 }
@@ -84,8 +82,8 @@ impl Node {
         &self.children
     }
 
-    pub fn route(&self) -> Option<&str> {
-        self.route.as_deref()
+    pub fn tool(&self) -> Option<&str> {
+        self.tool.as_deref()
     }
 
     pub fn phase(&self) -> Phase {
@@ -100,8 +98,12 @@ impl Node {
         self.detached
     }
 
-    pub fn task_id(&self) -> Option<&str> {
-        self.task_id.as_deref()
+    pub fn call_id(&self) -> Option<&str> {
+        self.call_id.as_deref()
+    }
+
+    pub fn call_params(&self) -> Option<&Value> {
+        self.call_params.as_ref()
     }
 
     pub fn task_pending(&self) -> &[Message] {
@@ -140,16 +142,20 @@ impl Node {
         self.job = job;
     }
 
-    pub(crate) fn set_route(&mut self, route: Option<String>) {
-        self.route = route;
+    pub(crate) fn set_tool(&mut self, tool: Option<String>) {
+        self.tool = tool;
     }
 
     pub(crate) fn set_detached(&mut self, detached: bool) {
         self.detached = detached;
     }
 
-    pub(crate) fn set_task_id(&mut self, task_id: Option<String>) {
-        self.task_id = task_id;
+    pub(crate) fn set_call_id(&mut self, call_id: Option<String>) {
+        self.call_id = call_id;
+    }
+
+    pub(crate) fn set_call_params(&mut self, call_params: Option<Value>) {
+        self.call_params = call_params;
     }
 
     pub(crate) fn set_delivered(&mut self, delivered: bool) {
@@ -178,7 +184,6 @@ impl Node {
 
     pub(crate) fn take_pending(&mut self) -> Vec<Message> {
         let mut messages = mem::take(&mut self.pending);
-        messages.sort_by_key(pending_rank);
         // Role::User 合并为一条, 排在最后
         let mut users = Vec::new();
         messages.retain_mut(|message| {
@@ -220,14 +225,15 @@ impl Node {
     pub(crate) fn finish_job(&mut self, output: Message, phase: Phase, error: Option<String>) {
         self.contexts.append(&mut self.task_pending);
         self.push_context(output.clone());
+        let request = self.call_params.take().is_some();
 
         if !self.delivered && self.parent.is_some() {
-            self.set_result(if is_tool_result(&output) {
+            self.set_result(if request {
                 output
-            } else if let Some(task_id) = &self.task_id {
+            } else if let Some(call_id) = &self.call_id {
                 Message::new(
                     Role::Tool,
-                    vec![Content::new_tool_result(task_id, output.to_text().into())],
+                    vec![Content::new_tool_result(call_id, output.to_text().into())],
                 )
             } else {
                 output
@@ -339,9 +345,9 @@ impl Tree {
         &mut self,
         parent: Option<NodeId>,
         phase: Phase,
-        task_id: Option<String>,
-        route: Option<String>,
-        pending: Option<Vec<Content>>,
+        call_id: Option<String>,
+        tool: Option<String>,
+        input: Option<Input>,
         fork: bool,
         detached: bool,
     ) -> Option<NodeId> {
@@ -353,8 +359,8 @@ impl Tree {
         }
         let node_id = self.next_node_id();
         let mut node = Node::new(node_id, parent, phase);
-        node.set_task_id(task_id);
-        node.set_route(route);
+        node.set_call_id(call_id);
+        node.set_tool(tool);
         node.set_detached(detached);
         node.set_delivered(parent.is_none());
         if fork && let Some(parent) = parent.and_then(|parent| self.nodes.get(&parent)) {
@@ -362,8 +368,12 @@ impl Tree {
                 node.push_context(message.clone());
             }
         }
-        for message in pending.map(messages_of).unwrap_or_default() {
-            node.push_pending(message);
+        match input {
+            Some(Input::Args(params)) => node.set_call_params(Some(params)),
+            Some(Input::Content(content)) if !content.is_empty() => {
+                node.push_pending(Message::new(Role::User, content));
+            }
+            _ => (),
         }
         self.nodes.insert(node_id, node);
         match parent {
@@ -406,47 +416,5 @@ impl Tree {
     pub(crate) fn next_node_id(&mut self) -> NodeId {
         self.node_seq = self.node_seq.saturating_add(1);
         self.node_seq
-    }
-}
-
-fn is_tool_result(message: &Message) -> bool {
-    message.role == Role::Tool
-        && !message.content.is_empty()
-        && message
-            .content
-            .iter()
-            .all(|content| matches!(content, Content::ToolCallRes { .. }))
-}
-
-fn messages_of(input: Vec<Content>) -> Vec<Message> {
-    let (results, rest): (Vec<_>, _) = input
-        .into_iter()
-        .partition(|content| matches!(content, Content::ToolCallRes { .. }));
-    [(Role::Tool, results), (Role::User, rest)]
-        .into_iter()
-        .filter_map(|(role, content)| (!content.is_empty()).then(|| Message::new(role, content)))
-        .collect()
-}
-
-/// 拥有 ToolCallReq
-///
-/// 推理的响应 [Reasoning, ToolCallReq, ToolCallReq]
-fn has_tool_calls(message: &Message) -> bool {
-    message
-        .content
-        .iter()
-        .any(|content| matches!(content, Content::ToolCallReq { .. }))
-}
-
-/// 待消费顺序: ToolCallReq, ToolCallRes, 其它, Role::User
-fn pending_rank(message: &Message) -> u8 {
-    if has_tool_calls(message) {
-        0
-    } else if is_tool_result(message) {
-        1
-    } else if message.role == Role::User {
-        3
-    } else {
-        2
     }
 }

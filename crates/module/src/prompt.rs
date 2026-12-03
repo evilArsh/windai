@@ -1,4 +1,3 @@
-use crate::tools::Skill;
 use ai::{Content, Message, Role};
 
 pub(crate) fn system_message(prompts: Vec<String>, skills: Vec<Skill>) -> Option<Message> {

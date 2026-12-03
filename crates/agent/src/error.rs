@@ -9,8 +9,8 @@ pub enum CoreError {
     #[error(transparent)]
     Provider(#[from] ProviderError),
 
-    #[error("route name conflict: {name}")]
-    RouteNameConflict { name: String },
+    #[error("tool name conflict: {name}")]
+    ToolNameConflict { name: String },
 
     #[error("internal error: {0}")]
     Internal(String),

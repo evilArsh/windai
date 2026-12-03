@@ -36,7 +36,7 @@ pub struct SkillsMeta {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum SkillError {
+enum SkillsError {
     #[error("SKILL.md not found")]
     SkillFileNotFound,
     #[error("frontmatter block not found or malformed")]
@@ -84,39 +84,39 @@ fn walk(dir: &Path, skills: &mut Vec<SkillsMeta>) {
     }
 }
 
-fn from_dir(dir: &Path) -> std::result::Result<SkillsMeta, SkillError> {
+fn from_dir(dir: &Path) -> std::result::Result<SkillsMeta, SkillsError> {
     let skill_file = dir.join(SKILL_FILE);
     if !skill_file.is_file() {
-        return Err(SkillError::SkillFileNotFound);
+        return Err(SkillsError::SkillFileNotFound);
     }
     let content =
-        fs::read_to_string(&skill_file).map_err(|error| SkillError::Io(error.to_string()))?;
+        fs::read_to_string(&skill_file).map_err(|error| SkillsError::Io(error.to_string()))?;
     let frontmatter = extract_frontmatter(&content)?;
     let mut meta = parse_frontmatter(&frontmatter)?;
     meta.path = fs::canonicalize(&skill_file)
-        .map_err(|error| SkillError::Io(error.to_string()))?
+        .map_err(|error| SkillsError::Io(error.to_string()))?
         .to_string_lossy()
         .into_owned();
     Ok(meta)
 }
 
-fn parse_frontmatter(frontmatter: &str) -> std::result::Result<SkillsMeta, SkillError> {
+fn parse_frontmatter(frontmatter: &str) -> std::result::Result<SkillsMeta, SkillsError> {
     let docs = YamlLoader::load_from_str(frontmatter)
-        .map_err(|error| SkillError::Yaml(error.to_string()))?;
+        .map_err(|error| SkillsError::Yaml(error.to_string()))?;
     let doc = docs
         .first()
-        .ok_or_else(|| SkillError::Yaml("empty YAML document".to_string()))?;
+        .ok_or_else(|| SkillsError::Yaml("empty YAML document".to_string()))?;
     let hash = doc
         .as_hash()
-        .ok_or_else(|| SkillError::Yaml("frontmatter is not a mapping".to_string()))?;
+        .ok_or_else(|| SkillsError::Yaml("frontmatter is not a mapping".to_string()))?;
 
     let name = get_str(hash, "name").unwrap_or_default();
     let description = get_str(hash, "description").unwrap_or_default();
     if name.is_empty() {
-        return Err(SkillError::MissingField("name".to_string()));
+        return Err(SkillsError::MissingField("name".to_string()));
     }
     if description.is_empty() {
-        return Err(SkillError::MissingField("description".to_string()));
+        return Err(SkillsError::MissingField("description".to_string()));
     }
 
     Ok(SkillsMeta {
@@ -145,11 +145,11 @@ fn get_metadata(hash: &Hash) -> Option<HashMap<String, String>> {
     Some(map)
 }
 
-fn extract_frontmatter(content: &str) -> std::result::Result<String, SkillError> {
+fn extract_frontmatter(content: &str) -> std::result::Result<String, SkillsError> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut lines = content.lines();
     if lines.next().map(str::trim_end) != Some("---") {
-        return Err(SkillError::FrontmatterNotFound);
+        return Err(SkillsError::FrontmatterNotFound);
     }
 
     let mut frontmatter = String::new();
@@ -160,7 +160,7 @@ fn extract_frontmatter(content: &str) -> std::result::Result<String, SkillError>
         frontmatter.push_str(line);
         frontmatter.push('\n');
     }
-    Err(SkillError::FrontmatterNotFound)
+    Err(SkillsError::FrontmatterNotFound)
 }
 
 fn truncate(text: &str, max: usize) -> String {

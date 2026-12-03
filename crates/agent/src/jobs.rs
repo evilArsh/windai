@@ -8,7 +8,6 @@ use tokio_util::sync::CancellationToken;
 
 pub mod dsocr;
 pub mod llm;
-mod rule;
 pub mod toolcall;
 
 struct Lines<'a, T>(pub &'a [T]);

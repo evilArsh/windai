@@ -21,7 +21,7 @@ const TASK: &str = "用一句话回答: 2+2 等于几;
 const FLOW_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[ignore = "need .env"]
-#[tokio::test(flavor = "multi_thread", worker_threads = 5)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_real_llm_flow_test() {
     common::init();
     let handle = common::start(common::ds_llm_flow_router()).await;
@@ -37,10 +37,10 @@ async fn a_real_llm_flow_test() {
             let event = events.recv().await.expect("receive an event");
             log::debug!("{event:?}");
             match event {
-                TreeEvent::ApprovalRequested { node, task_id, .. } => {
-                    log::debug!("approve node {node} task {task_id}");
+                TreeEvent::ApprovalRequested { node, call_id, .. } => {
+                    log::debug!("approve node {node} task {call_id}");
                     handle
-                        .approve(node, task_id)
+                        .approve(node, call_id)
                         .await
                         .expect("approve the tool call");
                 }

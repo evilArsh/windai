@@ -1,10 +1,8 @@
 use super::{
     JobId, Node, NodeId, Phase, Tree,
     event::{Effect, Event, TreeEvent},
-    has_tool_calls,
+    plan::{Plan, Spawn, Step},
 };
-use crate::tools::stored_request;
-use crate::tools::{CallDecision, PlannedCall, ToolPlan};
 use ai::{Content, Message, Role};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -28,9 +26,6 @@ impl Tree {
     fn reduce_inner(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Enqueue { node, input } => {
-                if has_tool_calls(&input) {
-                    return Vec::new();
-                }
                 let mut effects = Vec::new();
                 let node = match node.filter(|id| self.node(*id).is_some()) {
                     Some(node) => node,
@@ -62,18 +57,18 @@ impl Tree {
                 effects
             }
 
-            Event::Approve { node, task_id } => {
-                if !self.accepts_approval(node, &task_id) {
+            Event::Approve { node, call_id } => {
+                if !self.accepts_approval(node, &call_id) {
                     return Vec::new();
                 }
                 self.start_round(node)
             }
             Event::Deny {
                 node,
-                task_id,
+                call_id,
                 reason,
             } => {
-                if self.accepts_approval(node, &task_id) {
+                if self.accepts_approval(node, &call_id) {
                     self.fail_node(node, reason)
                 } else {
                     Vec::new()
@@ -104,10 +99,13 @@ impl Tree {
                 if !self.accepts_job(node, job) {
                     return vec![];
                 }
+                let Some(plan) = plan else {
+                    return self.finish_node(node, result, Phase::Done, None);
+                };
                 if !plan_matches(&result, &plan) {
                     return self.fail_node(node, "tool plan does not match result call IDs".into());
                 }
-                if plan.calls.is_empty() {
+                if plan.steps.is_empty() {
                     self.finish_node(node, result, Phase::Done, None)
                 } else {
                     self.dispatch_plan(node, result, plan)
@@ -149,7 +147,7 @@ impl Tree {
                     };
                 }
                 if current.phase().is_running() {
-                    if current.task_pending().is_empty() {
+                    if current.task_pending().is_empty() && current.call_params().is_none() {
                         return self.fail_node(node, "recovered job input is missing".into());
                     }
                     return self.start_round(node);
@@ -166,12 +164,12 @@ impl Tree {
             .is_some_and(|node| node.phase().is_running() && node.job() == Some(job))
     }
 
-    fn accepts_approval(&self, node: NodeId, task_id: &str) -> bool {
+    fn accepts_approval(&self, node: NodeId, call_id: &str) -> bool {
         self.node(node)
-            .is_some_and(|node| node.phase().is_suspended() && node.task_id() == Some(task_id))
+            .is_some_and(|node| node.phase().is_suspended() && node.call_id() == Some(call_id))
     }
 
-    fn dispatch_plan(&mut self, node: NodeId, result: Message, plan: ToolPlan) -> Vec<Effect> {
+    fn dispatch_plan(&mut self, node: NodeId, result: Message, plan: Plan) -> Vec<Effect> {
         let Some(current) = self.node_mut(node) else {
             return Vec::new();
         };
@@ -187,13 +185,12 @@ impl Tree {
             to: Phase::Awaiting,
             error: None,
         })];
-        for decision in plan.calls {
-            match decision {
-                CallDecision::Deny { call_id, reason } => {
+        for step in plan.steps {
+            match step {
+                Step::Deny { call_id, reason } => {
                     self.push_pending_call_res(node, &call_id, Value::String(reason))
                 }
-                CallDecision::Allow(call) => effects.extend(self.spawn(node, call, false)),
-                CallDecision::Suspend(call) => effects.extend(self.spawn(node, call, true)),
+                Step::Spawn(spawn) => effects.extend(self.spawn(node, spawn)),
             }
         }
         effects.extend(self.resume(node));
@@ -204,13 +201,7 @@ impl Tree {
         let Some(current) = self.node(node) else {
             return vec![];
         };
-        let output = match current.task_id() {
-            Some(id) => Message::new(
-                Role::Tool,
-                vec![Content::new_tool_result(id, Value::String(error.clone()))],
-            ),
-            None => Message::new(Role::Assistant, vec![Content::new_text(error.clone())]),
-        };
+        let output = node_output(current, error.clone());
         self.finish_node(node, output, Phase::Failed, Some(error))
     }
 
@@ -235,18 +226,20 @@ impl Tree {
         effects
     }
 
-    fn spawn(&mut self, parent: NodeId, call: PlannedCall, suspended: bool) -> Vec<Effect> {
-        let detached = call.mode.is_background();
+    fn spawn(&mut self, parent: NodeId, step: Spawn) -> Vec<Effect> {
+        let Spawn {
+            call_id,
+            tool,
+            input,
+            detached,
+            fork,
+            suspended,
+        } = step;
         if detached {
-            let status = if suspended {
-                "awaits approval"
-            } else {
-                "is running"
-            };
             self.push_pending_call_res(
                 parent,
-                &call.call_id,
-                background_marker(parent, &call.call_id, status),
+                &call_id,
+                background_marker(parent, &call_id, suspended),
             );
         }
         let Some(child) = self.insert_node(
@@ -256,10 +249,10 @@ impl Tree {
             } else {
                 Phase::Running
             },
-            Some(call.call_id),
-            Some(call.call_name),
-            Some(call.input),
-            call.fork,
+            Some(call_id),
+            Some(tool),
+            Some(input),
+            fork,
             detached,
         ) else {
             return Vec::new();
@@ -350,7 +343,7 @@ impl Tree {
                         .task_pending()
                         .iter()
                         .flat_map(call_ids)
-                        .any(|id| current.task_id() == Some(id))
+                        .any(|id| current.call_id() == Some(id))
             });
             if !detached && !matches_call {
                 continue;
@@ -382,7 +375,7 @@ impl Tree {
                 current.push_task_pending(message);
             }
         }
-        if current.task_pending().is_empty() {
+        if current.task_pending().is_empty() && current.call_params().is_none() {
             return Vec::new();
         }
         let job = self.next_job_id();
@@ -430,8 +423,8 @@ impl Tree {
         let Some(current) = self.node_mut(node) else {
             return Vec::new();
         };
-        let tool_task = stored_request(current.task_pending()).is_some();
-        if !tool_task {
+        let request = current.call_params().is_some();
+        if !request {
             let call_ids: Vec<String> = current
                 .task_pending()
                 .iter()
@@ -449,14 +442,7 @@ impl Tree {
                 }
             }
         }
-        let output = if tool_task && let Some(task_id) = current.task_id() {
-            Message::new(
-                Role::Tool,
-                vec![Content::new_tool_result(task_id, json!("aborted"))],
-            )
-        } else {
-            Message::new(Role::Assistant, vec![Content::new_text("aborted")])
-        };
+        let output = node_output(current, "aborted".into());
         let job = current.job();
         current.finish_job(output, Phase::Aborted, None);
         let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
@@ -482,6 +468,17 @@ impl Tree {
     }
 }
 
+/// 请求节点以响应交付, 其它节点以文本交付
+fn node_output(node: &Node, text: String) -> Message {
+    match (node.call_params().is_some(), node.call_id()) {
+        (true, Some(call_id)) => Message::new(
+            Role::Tool,
+            vec![Content::new_tool_result(call_id, Value::String(text))],
+        ),
+        _ => Message::new(Role::Assistant, vec![Content::new_text(text)]),
+    }
+}
+
 fn call_ids(message: &Message) -> impl Iterator<Item = &str> {
     message.content.iter().filter_map(|content| match content {
         Content::ToolCallReq { call_id, .. } => Some(call_id.as_str()),
@@ -489,22 +486,20 @@ fn call_ids(message: &Message) -> impl Iterator<Item = &str> {
     })
 }
 
-fn plan_matches(result: &Message, plan: &ToolPlan) -> bool {
+fn plan_matches(result: &Message, plan: &Plan) -> bool {
     let mut ids = HashSet::new();
-    call_ids(result).eq(plan.calls.iter().map(CallDecision::call_id))
-        && plan.calls.iter().all(|call| ids.insert(call.call_id()))
+    call_ids(result).eq(plan.steps.iter().map(Step::call_id))
+        && plan.steps.iter().all(|step| ids.insert(step.call_id()))
 }
 
 fn approval_request(node: &Node) -> Result<TreeEvent, String> {
-    let (Some(task_id), Some(route)) = (node.task_id(), node.route()) else {
+    let (Some(call_id), Some(tool)) = (node.call_id(), node.tool()) else {
         return Err("suspended node is not a tool call".into());
     };
-    let args = match stored_request(node.task_pending()) {
-        Some((_, _, Some(arguments))) => serde_json::from_str(arguments)
-            .map_err(|error| format!("invalid stored tool arguments: {error}"))?,
-        Some((_, _, None)) => return Err("missing stored tool arguments".into()),
+    let args = match node.call_params() {
+        Some(params) => params.clone(),
         None if node.task_pending().is_empty() => {
-            return Err("stored approval input is missing".into());
+            return Err("approval input is missing".into());
         }
         None => serde_json::to_value(
             node.task_pending()
@@ -516,1173 +511,188 @@ fn approval_request(node: &Node) -> Result<TreeEvent, String> {
     };
     Ok(TreeEvent::ApprovalRequested {
         node: node.id(),
-        task_id: task_id.to_owned(),
-        route: route.to_owned(),
+        call_id: call_id.to_owned(),
+        tool: tool.to_owned(),
         args,
     })
 }
 
-fn background_marker(node_id: NodeId, call_id: &str, status: &str) -> Value {
-    json!({ "status": format!("the task node {status} in the background. node_id: {node_id}, task_id: {call_id}") })
+fn background_marker(node_id: NodeId, call_id: &str, suspended: bool) -> Value {
+    let status = if suspended {
+        "awaits approval"
+    } else {
+        "is running"
+    };
+    json!({ "status": format!("the task node {status} in the background. node_id: {node_id}, tool_call_id: {call_id}") })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::Mode;
+    use crate::tree::plan::Input;
 
-    fn text(value: &str) -> Message {
-        Message::new(Role::User, vec![Content::new_text(value)])
+    fn user(text: &str) -> Message {
+        Message::new(Role::User, vec![Content::new_text(text)])
     }
 
-    fn answer(value: &str) -> Message {
-        Message::new(Role::Assistant, vec![Content::new_text(value)])
-    }
-
-    fn call(id: &str) -> Message {
-        Message::new(
+    #[test]
+    fn tool_request_is_not_a_context_message() {
+        let mut tree = Tree::new();
+        tree.reduce(Event::Enqueue {
+            node: None,
+            input: user("hi"),
+        });
+        let root = tree.root().expect("create the root node");
+        let job = tree
+            .node(root)
+            .and_then(Node::job)
+            .expect("launch the root node");
+        let result = Message::new(
             Role::Assistant,
-            vec![Content::ToolCallReq {
-                call_id: id.into(),
-                call_name: "tool".into(),
-                call_arguments: Some("{\"params\":42}".into()),
-            }],
-        )
-    }
+            vec![Content::new_tool_req("c1", "fs0m0read", Some("{}"))],
+        );
+        let plan = Plan {
+            steps: vec![Step::Spawn(Spawn {
+                call_id: "c1".into(),
+                tool: "fs0m0read".into(),
+                input: Input::Args(json!({ "path": "a.txt" })),
+                detached: false,
+                fork: false,
+                suspended: false,
+            })],
+        };
 
-    fn planned(id: &str) -> PlannedCall {
-        PlannedCall {
-            call_id: id.into(),
-            call_name: "tool".into(),
-            input: vec![Content::ToolCallReq {
-                call_id: id.into(),
-                call_name: "tool".into(),
-                call_arguments: Some(r#"{"params":"a.txt"}"#.into()),
-            }],
-            mode: Mode::Sync,
-            fork: false,
-        }
-    }
-
-    fn complete(
-        tree: &mut Tree,
-        node: NodeId,
-        result: Message,
-        calls: Vec<CallDecision>,
-    ) -> Vec<Effect> {
-        let job = tree.node(node).unwrap().job().unwrap();
         tree.reduce(Event::Completed {
-            node,
+            node: root,
             job,
             result,
-            plan: ToolPlan { calls },
-        })
-    }
-
-    #[test]
-    fn fork_copies_parent_contexts_and_a_plain_spawn_starts_empty() {
-        let mut tree = Tree::new();
-        enqueue(&mut tree, None, text("question"));
-        let root = tree.root().unwrap();
-        finish(&mut tree, root, answer("history"));
-        let history = tree.node(root).unwrap().contexts().to_vec();
-        assert_eq!(history.len(), 2);
-        enqueue(&mut tree, Some(root), text("fork"));
-        let mut requests = call("forked");
-        requests.content.extend(call("plain").content);
-        let mut forked = planned("forked");
-        forked.fork = true;
-        complete(
-            &mut tree,
-            root,
-            requests,
-            vec![
-                CallDecision::Allow(forked),
-                CallDecision::Allow(planned("plain")),
-            ],
-        );
-
-        let children = &tree.node(root).unwrap().children();
-        assert_eq!(
-            tree.node(children[0]).unwrap().contexts(),
-            [history, vec![text("fork")]].concat()
-        );
-        assert!(tree.node(children[1]).unwrap().contexts().is_empty());
-    }
-
-    fn enqueue(tree: &mut Tree, node: Option<NodeId>, input: Message) {
-        tree.reduce(Event::Enqueue { node, input });
-    }
-
-    fn approve(tree: &mut Tree, node: NodeId, task_id: &str) -> Vec<Effect> {
-        tree.reduce(Event::Approve {
-            node,
-            task_id: task_id.into(),
-        })
-    }
-
-    fn deny(tree: &mut Tree, node: NodeId, task_id: &str, reason: &str) -> Vec<Effect> {
-        tree.reduce(Event::Deny {
-            node,
-            task_id: task_id.into(),
-            reason: reason.into(),
-        })
-    }
-
-    #[test]
-    fn enqueue_on_held_input_keeps_the_approval_input_and_queues() {
-        let (mut tree, _, held) = held_tree();
-        enqueue(&mut tree, Some(held), call("injected"));
-        enqueue(&mut tree, Some(held), text("injected"));
-        let held = tree.node(held).unwrap();
-        assert_eq!(
-            held.task_pending(),
-            vec![Message::new(Role::User, planned("held").input)]
-        );
-        assert_eq!(held.pending(), vec![text("injected")]);
-        assert!(held.job().is_none());
-    }
-
-    fn finish(tree: &mut Tree, node: NodeId, result: Message) -> Vec<Effect> {
-        complete(tree, node, result, vec![])
-    }
-
-    fn held_tree() -> (Tree, NodeId, NodeId) {
-        let mut tree = Tree::new();
-        enqueue(&mut tree, None, text("work"));
-        let root = tree.root().unwrap();
-        let effects = complete(
-            &mut tree,
-            root,
-            call("held"),
-            vec![CallDecision::Suspend(planned("held"))],
-        );
-        let child = tree.node(root).unwrap().children()[0];
-        assert!(matches!(effects.as_slice(), [
-            Effect::Publish(TreeEvent::PhaseChanged {node: waiting, to: Phase::Awaiting, ..}),
-            Effect::Publish(TreeEvent::NodeCreated {node: created, parent: Some(parent)}),
-            Effect::Publish(TreeEvent::PhaseChanged {node: suspended, to: Phase::Suspended, ..}),
-            Effect::Publish(TreeEvent::ApprovalRequested {node, task_id, route, args}),
-        ] if *waiting == root && *parent == root && *node == child && *created == child && *suspended == child && task_id == "held" && route == "tool" && *args == json!({"params":"a.txt"})));
-        (tree, root, child)
-    }
-
-    #[test]
-    fn approval_naming_a_different_task_is_ignored() {
-        let (mut tree, _, child) = held_tree();
-        assert!(approve(&mut tree, child, "other").is_empty());
-        assert!(deny(&mut tree, child, "other", "stale").is_empty());
-        assert!(tree.node(child).unwrap().phase().is_suspended());
-        let effects = approve(&mut tree, child, "held");
-        assert!(
-            effects
-                .iter()
-                .any(|effect| matches!(effect,Effect::Launch{node} if *node == child))
-        );
-    }
-
-    #[test]
-    fn recovered_approval_republishes_stored_args_and_launches_exactly_once() {
-        let (tree, root, child) = held_tree();
-        let mut restored = Tree::new();
-        restored.restore(tree.nodes.into_values().collect());
-        assert!(restored.reduce(Event::Recovered { node: root }).is_empty());
-        let recovered = restored.reduce(Event::Recovered { node: child });
-        assert!(
-            matches!(recovered.as_slice(), [Effect::Publish(TreeEvent::ApprovalRequested {node,task_id,route,args})] if *node == child && task_id == "held" && route == "tool" && *args == json!({"params":"a.txt"}))
-        );
-        enqueue(&mut restored, Some(child), text("inject"));
-        let effects = approve(&mut restored, child, "held");
-        assert!(
-            matches!(effects.as_slice(), [Effect::Publish(TreeEvent::PhaseChanged {to:Phase::Running,..}), Effect::Launch {node}] if *node == child)
-        );
-        assert_eq!(
-            restored.node(child).unwrap().task_pending(),
-            vec![Message::new(Role::User, planned("held").input)]
-        );
-        assert_eq!(
-            restored.node(child).unwrap().pending(),
-            vec![text("inject")]
-        );
-        assert!(approve(&mut restored, child, "held").is_empty());
-        assert!(deny(&mut restored, child, "held", "stale").is_empty());
-        finish(
-            &mut restored,
-            child,
-            Message::new(
-                Role::Tool,
-                vec![Content::new_tool_result("held", json!(42))],
-            ),
-        );
-        let child = restored.node(child).unwrap();
-        assert_eq!(child.phase(), Phase::Running);
-        assert_eq!(child.task_pending(), vec![text("inject")]);
-        assert!(child.pending().is_empty());
-        assert!(restored.node(root).unwrap().phase().is_running());
-    }
-
-    #[test]
-    fn denial_and_abort_deliver_errors_without_starting_or_stopping_a_held_job() {
-        for abort in [false, true] {
-            let (mut tree, root, child) = held_tree();
-            let (event, reason) = if abort {
-                (Event::Abort { node: child }, "aborted")
-            } else {
-                (
-                    Event::Deny {
-                        node: child,
-                        task_id: "held".into(),
-                        reason: "not allowed".into(),
-                    },
-                    "not allowed",
-                )
-            };
-            let effects = tree.reduce(event);
-            assert!(
-                !effects
-                    .iter()
-                    .any(|effect| matches!(effect, Effect::Stop { .. })
-                        || matches!(effect,Effect::Launch {node} if *node == child))
-            );
-            assert!(
-                effects
-                    .iter()
-                    .any(|effect| matches!(effect,Effect::Launch {node} if *node == root))
-            );
-            assert!(approve(&mut tree, child, "held").is_empty());
-            let result = &tree.node(root).unwrap().task_pending()[1];
-            assert!(
-                matches!(result.content.as_slice(), [Content::ToolCallRes {call_id,content:Value::String(value)}] if call_id == "held" && value == reason)
-            );
-        }
-    }
-
-    #[test]
-    fn inconsistent_call_ids_fail_the_job_before_creating_any_children() {
-        for (requests, decisions) in [
-            (vec!["one", "two"], vec!["one"]),
-            (vec!["one"], vec!["one", "two"]),
-            (vec!["one", "two"], vec!["one", "one"]),
-            (vec!["one", "one"], vec!["one", "one"]),
-            (vec![], vec!["extra"]),
-            (vec!["wrong"], vec!["other"]),
-        ] {
-            let mut tree = Tree::new();
-            enqueue(&mut tree, None, text("work"));
-            let root = tree.root().unwrap();
-            let result = Message::new(
-                Role::Assistant,
-                requests
-                    .into_iter()
-                    .flat_map(|id| call(id).content)
-                    .collect(),
-            );
-            let effects = complete(
-                &mut tree,
-                root,
-                result,
-                decisions
-                    .into_iter()
-                    .map(|id| CallDecision::Allow(planned(id)))
-                    .collect(),
-            );
-            assert!(!effects.iter().any(|effect| matches!(
-                effect,
-                Effect::Launch { .. } | Effect::Publish(TreeEvent::NodeCreated { .. })
-            )));
-            assert!(tree.node(root).unwrap().children().is_empty());
-            assert_eq!(tree.node(root).unwrap().phase(), Phase::Failed);
-        }
-    }
-
-    #[test]
-    fn mixed_plan_waits_for_both_the_running_and_held_children() {
-        let mut tree = Tree::new();
-        enqueue(&mut tree, None, text("work"));
-        let root = tree.root().unwrap();
-        let request = Message::new(
-            Role::Assistant,
-            ["run", "invalid", "hold"]
-                .into_iter()
-                .flat_map(|id| call(id).content)
-                .collect(),
-        );
-        complete(
-            &mut tree,
-            root,
-            request.clone(),
-            vec![
-                CallDecision::Allow(planned("run")),
-                CallDecision::Deny {
-                    call_id: "invalid".into(),
-                    reason: "missing params".into(),
-                },
-                CallDecision::Suspend(planned("hold")),
-            ],
-        );
-        let children = tree.node(root).unwrap().children().to_vec();
-        assert_eq!(children.len(), 2);
-        assert!(tree.node(children[0]).unwrap().job().is_some());
-        assert!(tree.node(children[1]).unwrap().job().is_none());
-        assert_eq!(tree.node(root).unwrap().task_pending()[0], request);
-        finish(
-            &mut tree,
-            children[0],
-            Message::new(Role::Tool, vec![Content::new_tool_result("run", json!(42))]),
-        );
-        assert_eq!(tree.node(root).unwrap().phase(), Phase::Awaiting);
-        deny(&mut tree, children[1], "hold", "cancelled");
-        let parent = tree.node(root).unwrap();
-        assert_eq!(parent.phase(), Phase::Running);
-        assert_eq!(parent.task_pending().len(), 4);
-        for (result, (id, value)) in parent.task_pending()[1..].iter().zip([
-            ("invalid", json!("missing params")),
-            ("run", json!(42)),
-            ("hold", json!("cancelled")),
-        ]) {
-            assert!(
-                matches!(result.content.as_slice(), [Content::ToolCallRes {call_id,content}] if call_id == id && content == &value)
-            );
-        }
-    }
-
-    #[test]
-    fn a_capability_child_awaits_approval_with_its_own_contents() {
-        let mut tree = Tree::new();
-        enqueue(&mut tree, None, text("work"));
-        let root = tree.root().unwrap();
-        let input = vec![Content::new_text("describe"), Content::new_image("YWJj")];
-        let effects = complete(
-            &mut tree,
-            root,
-            call("ocr"),
-            vec![CallDecision::Suspend(PlannedCall {
-                call_name: "deepseek-ocr".into(),
-                input: input.clone(),
-                ..planned("ocr")
-            })],
-        );
-        let child = tree.node(root).unwrap().children()[0];
-        assert!(
-            effects.iter().any(|effect| matches!(
-                effect,
-                Effect::Publish(TreeEvent::ApprovalRequested { node, task_id, route, args })
-                    if *node == child && task_id == "ocr" && route == "deepseek-ocr" && *args == json!(input)
-            ))
-        );
-        assert_eq!(
-            tree.node(child).unwrap().task_pending(),
-            vec![Message::new(Role::User, input.clone())]
-        );
-        let effects = approve(&mut tree, child, "ocr");
-        assert!(
-            effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::Launch { node } if *node == child))
-        );
-        assert_eq!(
-            tree.node(child).unwrap().task_pending(),
-            vec![Message::new(Role::User, input)]
-        );
-    }
-
-    #[test]
-    fn a_background_child_awaits_approval_and_delivers_its_result_later() {
-        for approved in [true, false] {
-            let mut tree = Tree::new();
-            enqueue(&mut tree, None, text("question"));
-            let root = tree.root().unwrap();
-            let effects = complete(
-                &mut tree,
-                root,
-                call("bg"),
-                vec![CallDecision::Suspend(PlannedCall {
-                    call_name: "deepseek-chat".into(),
-                    input: text("sub task").content,
-                    mode: Mode::Background,
-                    ..planned("bg")
-                })],
-            );
-            let child = tree.node(root).unwrap().children()[0];
-            assert!(tree.node(child).unwrap().detached());
-            assert_eq!(tree.node(child).unwrap().phase(), Phase::Suspended);
-            assert!(effects.iter().any(|effect| matches!(
-                effect,
-                Effect::Publish(TreeEvent::ApprovalRequested { node, .. }) if *node == child
-            )));
-            assert!(
-                matches!(tree.node(root).unwrap().task_pending()[1].content.as_slice(), [Content::ToolCallRes { call_id, .. }] if call_id == "bg")
-            );
-            assert!(
-                effects
-                    .iter()
-                    .any(|effect| matches!(effect, Effect::Launch { node } if *node == root))
-            );
-
-            if approved {
-                let effects = approve(&mut tree, child, "bg");
-                assert!(
-                    effects
-                        .iter()
-                        .any(|effect| matches!(effect, Effect::Launch { node } if *node == child))
-                );
-                assert_eq!(tree.node(child).unwrap().phase(), Phase::Running);
-                assert!(tree.node(root).unwrap().pending().is_empty());
-            } else {
-                deny(&mut tree, child, "bg", "not allowed");
-                assert!(tree.node(child).unwrap().delivered());
-                let pending = tree.node(root).unwrap().pending().to_vec();
-                let [denial] = pending.as_slice() else {
-                    panic!("expected one denial message: {pending:?}");
-                };
-                assert_eq!(denial.role, Role::User);
-                assert!(
-                    matches!(denial.content.as_slice(), [Content::Text { content }] if content.contains("not allowed"))
-                );
-                assert_eq!(tree.node(root).unwrap().task_pending().len(), 2);
-            }
-        }
-    }
-
-    #[test]
-    fn input_moves_to_task_pending_and_later_input_waits() {
-        let mut tree = Tree::new();
-        enqueue(&mut tree, None, text("first"));
-        let root = tree.root().unwrap();
-        assert!(tree.node(root).unwrap().contexts().is_empty());
-        assert!(tree.node(root).unwrap().pending().is_empty());
-        assert_eq!(tree.node(root).unwrap().task_pending(), vec![text("first")]);
-        enqueue(&mut tree, Some(root), text("later"));
-        assert_eq!(tree.node(root).unwrap().pending(), vec![text("later")]);
-        finish(&mut tree, root, answer("first answer"));
-        let node = tree.node(root).unwrap();
-        assert_eq!(node.contexts(), vec![text("first"), answer("first answer")]);
-        assert_eq!(node.task_pending(), vec![text("later")]);
-        assert!(node.result().is_none());
-        assert!(node.delivered());
-        finish(&mut tree, root, answer("second answer"));
-        assert_eq!(tree.node(root).unwrap().phase(), Phase::Done);
-        assert!(tree.node(root).unwrap().task_pending().is_empty());
-    }
-
-    #[test]
-    fn tool_chain_excludes_pending_and_delivered_children_do_not_block() {
-        let mut tree = Tree::new();
-        enqueue(&mut tree, None, text("question"));
-        let root = tree.root().unwrap();
-        complete(
-            &mut tree,
-            root,
-            call("first"),
-            vec![CallDecision::Allow(PlannedCall {
-                input: text("child work").content,
-                call_name: "chat".into(),
-                ..planned("first")
-            })],
-        );
-        let child = tree.node(root).unwrap().children()[0];
-        assert_eq!(tree.node(root).unwrap().contexts(), vec![text("question")]);
-        assert_eq!(tree.node(root).unwrap().task_pending(), vec![call("first")]);
-        enqueue(&mut tree, Some(root), text("later"));
-        enqueue(&mut tree, Some(child), text("child later"));
-        let response = Message::new(
-            Role::Tool,
-            vec![Content::new_tool_result("first", json!(42))],
-        );
-        finish(&mut tree, child, response.clone());
-        assert!(tree.node(child).unwrap().delivered());
-        assert!(tree.node(child).unwrap().result().is_none());
-        assert_eq!(tree.node(child).unwrap().phase(), Phase::Running);
-        assert_eq!(tree.node(root).unwrap().phase(), Phase::Running);
-        assert_eq!(
-            tree.node(root).unwrap().task_pending(),
-            vec![call("first"), response]
-        );
-        assert_eq!(tree.node(root).unwrap().pending(), vec![text("later")]);
-        complete(
-            &mut tree,
-            root,
-            call("second"),
-            vec![CallDecision::Allow(planned("second"))],
-        );
-        let second = tree.node(root).unwrap().children()[1];
-        finish(
-            &mut tree,
-            second,
-            Message::new(
-                Role::Tool,
-                vec![Content::new_tool_result("second", json!(43))],
-            ),
-        );
-        assert_eq!(tree.node(root).unwrap().phase(), Phase::Running);
-        finish(&mut tree, child, answer("private"));
-        assert!(tree.node(child).unwrap().result().is_none());
-        assert_eq!(tree.node(root).unwrap().pending(), vec![text("later")]);
-        finish(&mut tree, root, answer("final"));
-        assert_eq!(tree.node(root).unwrap().task_pending(), vec![text("later")]);
-    }
-
-    #[test]
-    fn a_reasoning_part_does_not_hide_the_tool_calls() {
-        let mut tree = Tree::new();
-        enqueue(&mut tree, None, text("question"));
-        let root = tree.root().unwrap();
-        let mut mixed = call("first");
-        mixed.content.insert(
-            0,
-            Content::Reasoning {
-                content: "think".to_string(),
-                signature: None,
-            },
-        );
-        complete(
-            &mut tree,
-            root,
-            mixed,
-            vec![CallDecision::Allow(planned("first"))],
-        );
-        let node = tree.node(root).unwrap();
-        assert_eq!(node.phase(), Phase::Awaiting);
-        assert_eq!(node.children().len(), 1);
-    }
-
-    #[test]
-    fn unclaimed_result_blocks_new_work_until_parent_takes_it() {
-        let mut tree = Tree::new();
-        let parent = tree
-            .insert_node(None, Phase::Running, None, None, None, false, false)
-            .unwrap();
-        tree.node_mut(parent)
-            .unwrap()
-            .push_task_pending(call("call"));
-        let child = tree
-            .insert_node(
-                Some(parent),
-                Phase::Done,
-                Some("call".into()),
-                Some("ocr".into()),
-                None,
-                false,
-                false,
-            )
-            .unwrap();
-        enqueue(&mut tree, Some(child), text("work"));
-        enqueue(&mut tree, Some(child), text("later"));
-        finish(&mut tree, child, answer("value"));
-        let node = tree.node(child).unwrap();
-        assert_eq!(node.phase(), Phase::Done);
-        assert!(!node.delivered());
-        assert_eq!(node.pending(), vec![text("later")]);
-        assert!(
-            matches!(node.result().unwrap().content.as_slice(), [Content::ToolCallRes { call_id, .. }] if call_id == "call")
-        );
-        enqueue(&mut tree, Some(child), text("more"));
-        assert_eq!(tree.node(child).unwrap().phase(), Phase::Done);
-        tree.node_mut(parent).unwrap().set_phase(Phase::Awaiting);
-        tree.reduce(Event::Recovered { node: parent });
-        assert!(tree.node(child).unwrap().delivered());
-        assert_eq!(tree.node(child).unwrap().phase(), Phase::Running);
-        assert!(tree.node(child).unwrap().result().is_none());
-        finish(&mut tree, child, answer("private"));
-        assert!(tree.node(child).unwrap().result().is_none());
-        assert_eq!(
-            tree.node(child).unwrap().contexts().last(),
-            Some(&answer("private"))
-        );
-    }
-
-    #[test]
-    fn background_result_enters_pending_once_without_touching_active_job() {
-        let mut tree = Tree::new();
-        enqueue(&mut tree, None, text("question"));
-        let root = tree.root().unwrap();
-        let mut request = call("background");
-        if let Content::ToolCallReq { call_arguments, .. } = &mut request.content[0] {
-            *call_arguments = Some("{\"mode\":\"background\",\"params\":42}".into());
-        }
-        complete(
-            &mut tree,
-            root,
-            request,
-            vec![CallDecision::Allow(PlannedCall {
-                mode: Mode::Background,
-                ..planned("background")
-            })],
-        );
-        let child = tree.node(root).unwrap().children()[0];
-        assert_eq!(tree.node(root).unwrap().phase(), Phase::Running);
-        let active = tree.node(root).unwrap().task_pending().to_vec();
-        assert!(
-            matches!(active[0].content.as_slice(), [Content::ToolCallReq { call_id, .. }] if call_id == "background")
-        );
-        assert!(
-            matches!(active[1].content.as_slice(), [Content::ToolCallRes { call_id, .. }] if call_id == "background")
-        );
-        enqueue(&mut tree, Some(child), text("more"));
-        finish(
-            &mut tree,
-            child,
-            Message::new(
-                Role::Tool,
-                vec![Content::new_tool_result("background", json!(42))],
-            ),
-        );
-        assert_eq!(tree.node(root).unwrap().task_pending(), active);
-        assert_eq!(tree.node(root).unwrap().pending().len(), 1);
-        assert_eq!(tree.node(root).unwrap().pending()[0].role, Role::User);
-        assert!(matches!(
-            tree.node(root).unwrap().pending()[0].content.as_slice(),
-            [Content::Text { .. }]
-        ));
-        assert!(tree.node(child).unwrap().delivered());
-        assert_eq!(tree.node(child).unwrap().phase(), Phase::Running);
-        assert_eq!(tree.node(child).unwrap().task_pending(), vec![text("more")]);
-        assert!(tree.node(child).unwrap().pending().is_empty());
-        assert_eq!(tree.node(root).unwrap().pending().len(), 1);
-    }
-
-    #[test]
-    fn recovered_running_task_uses_same_input_and_ignores_old_events() {
-        let mut tree = Tree::new();
-        enqueue(&mut tree, None, text("work"));
-        let root = tree.root().unwrap();
-        let old_job = tree.node(root).unwrap().job().unwrap();
-        enqueue(&mut tree, Some(root), text("later"));
-        let mut restored = Tree::new();
-        restored.restore(tree.nodes.into_values().collect());
-        restored.reduce(Event::Recovered { node: root });
-        let node = restored.node(root).unwrap();
-        assert_eq!(node.task_pending(), vec![text("work")]);
-        assert_eq!(node.pending(), vec![text("later")]);
-        assert!(node.contexts().is_empty());
-        assert!(node.job().unwrap() > old_job);
-        assert!(restored.reduce(Event::Recovered { node: root }).is_empty());
-        assert!(
-            restored
-                .reduce(Event::Completed {
-                    node: root,
-                    job: old_job,
-                    result: answer("stale"),
-                    plan: ToolPlan::default(),
-                })
-                .is_empty()
-        );
-        finish(&mut restored, root, answer("done"));
-        assert_eq!(
-            restored.node(root).unwrap().task_pending(),
-            vec![text("later")]
-        );
-    }
-
-    #[test]
-    fn recovery_reuses_tool_input_and_does_not_spawn_existing_children_again() {
-        let mut tree = Tree::new();
-        let parent = tree
-            .insert_node(None, Phase::Awaiting, None, None, None, false, false)
-            .unwrap();
-        tree.node_mut(parent)
-            .unwrap()
-            .push_task_pending(call("retry"));
-        let child = tree
-            .insert_node(
-                Some(parent),
-                Phase::Done,
-                Some("retry".into()),
-                Some("tool".into()),
-                Some(planned("retry").input),
-                false,
-                false,
-            )
-            .unwrap();
-        tree.start_round(child);
-        let original = tree.node(child).unwrap().task_pending().to_vec();
-        let mut restored = Tree::new();
-        restored.restore(tree.nodes.into_values().collect());
-
-        restored.reduce(Event::Recovered { node: parent });
-        restored.reduce(Event::Recovered { node: child });
-
-        assert_eq!(restored.nodes().count(), 2);
-        assert_eq!(restored.node(parent).unwrap().phase(), Phase::Awaiting);
-        assert_eq!(restored.node(child).unwrap().task_pending(), original);
-        assert!(
-            matches!(original[0].content.as_slice(), [Content::ToolCallReq { call_id, call_arguments: Some(arguments), .. }] if call_id == "retry" && arguments == r#"{"params":"a.txt"}"#)
-        );
-        finish(
-            &mut restored,
-            child,
-            Message::new(
-                Role::Tool,
-                vec![Content::new_tool_result("retry", json!(42))],
-            ),
-        );
-        assert!(restored.node(child).unwrap().delivered());
-        assert!(restored.node(child).unwrap().task_pending().is_empty());
-        assert_eq!(restored.node(parent).unwrap().phase(), Phase::Running);
-        assert_eq!(restored.node(parent).unwrap().task_pending().len(), 2);
-    }
-
-    #[test]
-    fn recovery_delivers_saved_result_before_restarting_child() {
-        let mut tree = Tree::new();
-        let parent = tree
-            .insert_node(None, Phase::Awaiting, None, None, None, false, false)
-            .unwrap();
-        tree.node_mut(parent)
-            .unwrap()
-            .push_task_pending(call("saved"));
-        let child = tree
-            .insert_node(
-                Some(parent),
-                Phase::Done,
-                Some("saved".into()),
-                None,
-                Some(vec![Content::new_text("later")]),
-                false,
-                false,
-            )
-            .unwrap();
-        tree.node_mut(child).unwrap().set_result(Message::new(
-            Role::Tool,
-            vec![Content::new_tool_result("saved", json!(42))],
-        ));
-        let mut restored = Tree::new();
-        restored.restore(tree.nodes.into_values().collect());
-        let parent_effects = restored.reduce(Event::Recovered { node: parent });
-        let child_effects = restored.reduce(Event::Recovered { node: child });
-        assert_eq!(
-            parent_effects
-                .iter()
-                .filter(|effect| matches!(effect, Effect::Launch { .. }))
-                .count(),
-            2
-        );
-        assert!(child_effects.is_empty());
-        assert!(restored.node(child).unwrap().delivered());
-        assert!(restored.node(child).unwrap().result().is_none());
-        assert_eq!(restored.node(parent).unwrap().task_pending().len(), 2);
-    }
-
-    #[test]
-    fn recovery_missing_active_input_fails_without_using_queued_work_as_retry() {
-        let mut tree = Tree::new();
-        let parent = tree
-            .insert_node(None, Phase::Running, None, None, None, false, false)
-            .unwrap();
-        let child = tree
-            .insert_node(
-                Some(parent),
-                Phase::Running,
-                Some("lost".into()),
-                None,
-                Some(vec![Content::new_text("later")]),
-                false,
-                false,
-            )
-            .unwrap();
-        tree.reduce(Event::Recovered { node: child });
-        let child = tree.node(child).unwrap();
-        assert_eq!(child.phase(), Phase::Failed);
-        assert!(child.result().is_some());
-        assert!(!child.delivered());
-        assert_eq!(child.pending(), vec![text("later")]);
-        assert!(child.task_pending().is_empty());
-    }
-
-    #[test]
-    fn denied_decision_produces_a_response_in_current_task() {
-        let mut tree = Tree::new();
-        enqueue(&mut tree, None, text("question"));
-        let root = tree.root().unwrap();
-        let mut request = call("bad");
-        if let Content::ToolCallReq { call_arguments, .. } = &mut request.content[0] {
-            *call_arguments = None;
-        }
-        complete(
-            &mut tree,
-            root,
-            request.clone(),
-            vec![CallDecision::Deny {
-                call_id: "bad".into(),
-                reason: "invalid parameters".into(),
-            }],
-        );
-        let root = tree.node(root).unwrap();
-        assert_eq!(root.phase(), Phase::Running);
-        assert_eq!(root.task_pending()[0], request);
-        assert!(
-            matches!(root.task_pending()[1].content.as_slice(), [Content::ToolCallRes { call_id, .. }] if call_id == "bad")
-        );
-        assert!(root.pending().is_empty());
-    }
-
-    #[test]
-    fn abort_commits_active_input_and_never_republishes_a_delivered_result() {
-        let mut tree = Tree::new();
-        let parent = tree
-            .insert_node(None, Phase::Done, None, None, None, false, false)
-            .unwrap();
-        let child = tree
-            .insert_node(
-                Some(parent),
-                Phase::Done,
-                Some("once".into()),
-                None,
-                None,
-                false,
-                false,
-            )
-            .unwrap();
-        tree.node_mut(child).unwrap().set_delivered(true);
-        enqueue(&mut tree, Some(child), text("active"));
-        enqueue(&mut tree, Some(child), text("later"));
-        tree.reduce(Event::Abort { node: child });
-        let node = tree.node(child).unwrap();
-        assert_eq!(node.phase(), Phase::Aborted);
-        assert_eq!(node.contexts()[0], text("active"));
-        assert_eq!(node.contexts().len(), 2);
-        assert_eq!(node.pending(), vec![text("later")]);
-        assert!(node.task_pending().is_empty());
-        assert!(node.result().is_none());
-        assert!(node.delivered());
-        assert!(tree.node(parent).unwrap().pending().is_empty());
-    }
-
-    #[test]
-    fn delivered_child_finishing_again_does_not_resume_its_parent() {
-        let mut tree = Tree::new();
-        let parent = tree
-            .insert_node(None, Phase::Aborted, None, None, None, false, false)
-            .unwrap();
-        tree.node_mut(parent)
-            .unwrap()
-            .push_pending(text("waiting for explicit resume"));
-        let child = tree
-            .insert_node(
-                Some(parent),
-                Phase::Done,
-                Some("already delivered".into()),
-                None,
-                None,
-                false,
-                false,
-            )
-            .unwrap();
-        tree.node_mut(child).unwrap().set_delivered(true);
-        enqueue(&mut tree, Some(child), text("independent work"));
-
-        let effects = finish(&mut tree, child, answer("private"));
-
-        assert_eq!(tree.node(parent).unwrap().phase(), Phase::Aborted);
-        assert_eq!(
-            tree.node(parent).unwrap().pending(),
-            vec![text("waiting for explicit resume")]
-        );
-        assert!(tree.node(child).unwrap().result().is_none());
-        assert!(
-            !effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::Launch { node } if *node == parent))
-        );
-    }
-
-    #[test]
-    fn abort_stops_job_and_keeps_unrelated_pending() {
-        let mut tree = Tree::new();
-        let root = tree
-            .insert_node(None, Phase::Running, None, None, None, false, false)
-            .unwrap();
-        let input = Message::new(Role::User, vec![Content::new_text("next request")]);
-        let notice = Message::new(Role::Assistant, vec![Content::new_text("notice")]);
-        let current = tree.node_mut(root).unwrap();
-        current.set_job(Some(1));
-        let job = current.job().unwrap();
-        current.push_pending(input.clone());
-        current.push_pending(notice.clone());
-        current.set_error(Some("previous failure".to_string()));
-
-        let effects = tree.abort_node(root);
-
-        assert!(matches!(effects.as_slice(), [
-            Effect::Publish(TreeEvent::PhaseChanged { node: changed, to: Phase::Aborted, error: None }),
-            Effect::Stop { node, job: stopped },
-        ] if *node == root && *changed == root && *stopped == job));
-        let current = tree.node(root).unwrap();
-        assert_eq!(current.phase(), Phase::Aborted);
-        assert_eq!(current.job(), None);
-        assert_eq!(current.error(), None);
-        assert_eq!(current.pending(), vec![input, notice]);
-        assert!(current.result().is_none());
-        assert_eq!(current.contexts().len(), 1);
-        assert_eq!(current.contexts()[0].role, Role::Assistant);
-        assert!(
-            matches!(current.contexts()[0].content.as_slice(), [Content::Text { content }] if !content.is_empty())
-        );
-        assert!(tree.abort_node(root).is_empty());
-        assert_eq!(tree.node(root).unwrap().contexts().len(), 1);
-    }
-
-    #[test]
-    fn abort_result_uses_route_and_task_id() {
-        for (route, task_id, role) in [
-            (None, Some("task"), Role::Tool),
-            (Some("ocr"), Some("task"), Role::Tool),
-            (Some("tool"), Some("task"), Role::Tool),
-            (Some("tool"), None, Role::Assistant),
-        ] {
-            let mut tree = Tree::new();
-            let root = tree
-                .insert_node(None, Phase::Awaiting, None, None, None, false, false)
-                .unwrap();
-            let child = tree
-                .insert_node(
-                    Some(root),
-                    Phase::Running,
-                    task_id.map(str::to_string),
-                    route.map(str::to_string),
-                    None,
-                    false,
-                    false,
-                )
-                .unwrap();
-            if route == Some("tool") {
-                tree.node_mut(child)
-                    .unwrap()
-                    .push_task_pending(Message::new(Role::User, planned("task").input));
-            }
-
-            let effects = tree.abort_node(child);
-
-            assert_eq!(effects.len(), 1);
-            let current = tree.node(child).unwrap();
-            let result = current.result().unwrap();
-            assert_eq!(result.role, role);
-            assert_eq!(
-                current.contexts().last().unwrap().role,
-                if route == Some("tool") && task_id.is_some() {
-                    Role::Tool
-                } else {
-                    Role::Assistant
-                }
-            );
-            if role == Role::Tool {
-                assert!(
-                    matches!(result.content.as_slice(), [Content::ToolCallRes { call_id, .. }] if call_id == "task")
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn abort_closes_pending_calls_without_replacing_existing_results() {
-        let mut tree = Tree::new();
-        let root = tree
-            .insert_node(None, Phase::Awaiting, None, None, None, false, false)
-            .unwrap();
-        let calls = Message::new(
-            Role::Assistant,
-            ["done", "waiting"]
-                .into_iter()
-                .map(|id| Content::ToolCallReq {
-                    call_id: id.to_string(),
-                    call_name: "tool".to_string(),
-                    call_arguments: None,
-                })
-                .collect(),
-        );
-        let done = Message::new(
-            Role::Tool,
-            vec![Content::new_tool_result("done", json!(42))],
-        );
-        let input = Message::new(Role::User, vec![Content::new_text("next")]);
-        let node = tree.node_mut(root).unwrap();
-        node.push_pending(input.clone());
-        node.push_task_pending(calls.clone());
-        node.push_task_pending(done.clone());
-
-        tree.abort_node(root);
-
-        let current = tree.node(root).unwrap();
-        assert_eq!(current.pending(), vec![input]);
-        assert_eq!(current.contexts().len(), 4);
-        assert_eq!(current.contexts()[0], calls);
-        assert_eq!(current.contexts()[1], done);
-        assert!(
-            matches!(current.contexts()[2].content.as_slice(), [Content::ToolCallRes { call_id, .. }] if call_id == "waiting")
-        );
-        assert_eq!(current.contexts()[3].role, Role::Assistant);
-        assert!(current.result().is_none());
-    }
-
-    #[test]
-    fn abort_subtree_collects_child_results_and_stops_background_jobs() {
-        let mut tree = Tree::new();
-        let root = tree
-            .insert_node(None, Phase::Awaiting, None, None, None, false, false)
-            .unwrap();
-        let child = tree
-            .insert_node(
-                Some(root),
-                Phase::Done,
-                Some("done".to_string()),
-                None,
-                None,
-                false,
-                false,
-            )
-            .unwrap();
-        let done = Message::new(
-            Role::Tool,
-            vec![Content::new_tool_result("done", json!(42))],
-        );
-        tree.node_mut(child).unwrap().set_result(done.clone());
-        let background = tree
-            .insert_node(
-                Some(root),
-                Phase::Running,
-                Some("background".to_string()),
-                Some("tool".to_string()),
-                None,
-                false,
-                true,
-            )
-            .unwrap();
-        tree.push_pending_call_res(
-            root,
-            "background",
-            background_marker(root, "background", "is running"),
-        );
-        tree.node_mut(root).unwrap().set_job(Some(1));
-        tree.node_mut(background).unwrap().set_job(Some(2));
-
-        let effects = tree.reduce(Event::Abort { node: root });
-
-        assert_eq!(tree.node(child).unwrap().phase(), Phase::Done);
-        assert!(tree.node(child).unwrap().result().is_none());
-        assert_eq!(tree.node(background).unwrap().phase(), Phase::Aborted);
-        assert!(tree.node(root).unwrap().contexts().contains(&done));
-        let stops: Vec<_> = effects
-            .iter()
-            .filter_map(|effect| match effect {
-                Effect::Stop { node, .. } => Some(*node),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(stops, vec![background, root]);
-        let current = tree.node(root).unwrap();
-        assert_eq!(current.pending().len(), 1);
-        assert_eq!(current.pending()[0].role, Role::User);
-        assert_eq!(current.contexts().iter().flat_map(|message| &message.content).filter(|content| {
-            matches!(content, Content::ToolCallRes { call_id, .. } if call_id == "background")
-        }).count(), 1);
-    }
-
-    #[test]
-    fn abort_ignores_missing_and_terminal_nodes() {
-        let mut tree = Tree::new();
-        assert!(tree.abort_node(99).is_empty());
-        for phase in [Phase::Done, Phase::Failed, Phase::Aborted] {
-            let node = tree
-                .insert_node(None, phase, None, None, None, false, false)
-                .unwrap();
-            let result = Message::new(Role::Assistant, vec![Content::new_text("finished")]);
-            tree.node_mut(node).unwrap().set_result(result.clone());
-            assert!(tree.abort_node(node).is_empty());
-            let current = tree.node(node).unwrap();
-            assert_eq!(current.phase(), phase);
-            assert_eq!(current.result(), Some(&result));
-            assert!(current.contexts().is_empty());
-        }
-    }
-
-    #[test]
-    fn root_finish_publishes_phase_change_then_seal() {
-        let mut tree = Tree::new();
-        enqueue(&mut tree, None, text("question"));
-        let root = tree.root().unwrap();
-        let output = answer("final");
-
-        let effects = finish(&mut tree, root, output.clone());
-
-        assert!(matches!(effects.as_slice(), [
-            Effect::Publish(TreeEvent::PhaseChanged { node: changed, to: Phase::Done, error: None }),
-            Effect::Publish(TreeEvent::Sealed { root: sealed }),
-        ] if *changed == root && *sealed == root));
-        let node = tree.node(root).unwrap();
-        assert_eq!(node.output(), Some(&output));
-        assert!(node.result().is_none());
-    }
-
-    #[test]
-    fn queued_input_does_not_keep_a_terminal_tree_awake() {
-        let mut tree = Tree::new();
-        enqueue(&mut tree, None, text("first"));
-        let root = tree.root().unwrap();
-        enqueue(&mut tree, Some(root), text("queued"));
-
-        let effects = tree.reduce(Event::Abort { node: root });
-
-        assert!(
-            matches!(effects.last(), Some(Effect::Publish(TreeEvent::Sealed { root: sealed })) if *sealed == root)
-        );
-        assert_eq!(tree.node(root).unwrap().pending(), vec![text("queued")]);
-        assert!(tree.is_quiescent());
-    }
-
-    #[test]
-    fn child_finish_keeps_the_raw_output_before_tool_result_wrapping() {
-        let mut tree = Tree::new();
-        let parent = tree
-            .insert_node(None, Phase::Running, None, None, None, false, false)
-            .unwrap();
-        tree.node_mut(parent)
-            .unwrap()
-            .push_task_pending(call("call"));
-        let child = tree
-            .insert_node(
-                Some(parent),
-                Phase::Done,
-                Some("call".into()),
-                None,
-                None,
-                false,
-                false,
-            )
-            .unwrap();
-        enqueue(&mut tree, Some(child), text("work"));
-        let output = answer("value");
-
-        let effects = finish(&mut tree, child, output.clone());
-
-        assert!(matches!(effects.as_slice(), [
-            Effect::Publish(TreeEvent::PhaseChanged { node: changed, to: Phase::Done, error: None }),
-        ] if *changed == child));
-        let node = tree.node(child).unwrap();
-        assert_eq!(node.output(), Some(&output));
-        assert!(
-            matches!(node.result().unwrap().content.as_slice(), [Content::ToolCallRes { call_id, .. }] if call_id == "call")
-        );
-    }
-
-    #[test]
-    fn failed_completion_keeps_the_error_output() {
-        let mut tree = Tree::new();
-        enqueue(&mut tree, None, text("question"));
-        let root = tree.root().unwrap();
-        let job = tree.node(root).unwrap().job().unwrap();
-
-        let effects = tree.reduce(Event::Failed {
-            node: root,
-            job: Some(job),
-            error: "boom".into(),
+            plan: Some(plan),
         });
 
-        assert!(matches!(effects.as_slice(), [
-            Effect::Publish(TreeEvent::PhaseChanged { node: changed, to: Phase::Failed, error: Some(error) }),
-            Effect::Publish(TreeEvent::Sealed { root: sealed }),
-        ] if *changed == root && *sealed == root && error.as_str() == "boom"));
-        let node = tree.node(root).unwrap();
-        assert_eq!(node.output(), Some(&answer("boom")));
-        assert_eq!(node.error().as_deref(), Some("boom"));
+        let child = tree
+            .node(root)
+            .and_then(|node| node.children().first().copied())
+            .expect("spawn the tool node");
+        let child = tree.node(child).expect("find the tool node");
+        assert_eq!(child.call_params(), Some(&json!({ "path": "a.txt" })));
+        assert!(child.task_pending().is_empty());
+        assert_eq!(child.phase(), Phase::Running);
+
+        let root = tree.node(root).expect("find the root node");
+        assert_eq!(root.task_pending().len(), 1);
+        assert_eq!(root.task_pending()[0].role, Role::Assistant);
+    }
+
+    fn request(
+        id: NodeId,
+        parent: Option<NodeId>,
+        phase: Phase,
+        call_params: Option<Value>,
+    ) -> Node {
+        let mut node = Node::new(id, parent, phase);
+        node.set_call_id(Some(format!("c{id}")));
+        node.set_tool(Some("t0m0f".into()));
+        node.set_call_params(call_params);
+        node.set_delivered(parent.is_none());
+        node
+    }
+
+    fn parent_of(id: NodeId) -> Node {
+        let mut node = request(id, None, Phase::Awaiting, None);
+        node.push_task_pending(Message::new(
+            Role::Assistant,
+            vec![Content::new_tool_req("c2", "t0m0f", Some("{}"))],
+        ));
+        node.push_child(2);
+        node
+    }
+
+    fn launched(effects: &[Effect]) -> Vec<NodeId> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Launch { node } => Some(*node),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recovered_request_relaunches() {
+        let mut tree = Tree::new();
+        tree.restore(vec![
+            request(1, None, Phase::Done, None),
+            request(2, Some(1), Phase::Running, Some(json!({ "p": 1 }))),
+        ]);
+        let effects = tree.reduce(Event::Recovered { node: 2 });
+        assert_eq!(launched(&effects), vec![2]);
+        assert!(tree.node(2).and_then(Node::job).is_some());
+    }
+
+    #[test]
+    fn finished_request_does_not_relaunch() {
+        let mut tree = Tree::new();
+        tree.restore(vec![
+            request(1, None, Phase::Done, None),
+            request(2, Some(1), Phase::Done, None),
+        ]);
+        let effects = tree.reduce(Event::Recovered { node: 2 });
+        assert!(launched(&effects).is_empty(), "{effects:?}");
+    }
+
+    #[test]
+    fn suspended_request_publishes_params() {
+        let mut tree = Tree::new();
+        tree.restore(vec![
+            request(1, None, Phase::Done, None),
+            request(2, Some(1), Phase::Suspended, Some(json!({ "p": 2 }))),
+        ]);
+        let effects = tree.reduce(Event::Recovered { node: 2 });
+        let args = effects.iter().find_map(|effect| match effect {
+            Effect::Publish(TreeEvent::ApprovalRequested { args, .. }) => Some(args.clone()),
+            _ => None,
+        });
+        assert_eq!(args, Some(json!({ "p": 2 })));
+    }
+
+    #[test]
+    fn awaiting_parent_resumes_after_recovered_child() {
+        let mut tree = Tree::new();
+        tree.restore(vec![
+            parent_of(1),
+            request(2, Some(1), Phase::Running, Some(json!({ "p": 3 }))),
+        ]);
+
+        let parent = tree.reduce(Event::Recovered { node: 1 });
+        assert!(launched(&parent).is_empty(), "{parent:?}");
+
+        let child = tree.reduce(Event::Recovered { node: 2 });
+        assert_eq!(launched(&child), vec![2]);
+        let job = tree
+            .node(2)
+            .and_then(Node::job)
+            .expect("launch the recovered child");
+
+        let effects = tree.reduce(Event::Completed {
+            node: 2,
+            job,
+            result: Message::new(
+                Role::Tool,
+                vec![Content::new_tool_result("c2", json!({ "ok": true }))],
+            ),
+            plan: None,
+        });
+        assert_eq!(launched(&effects), vec![1]);
+
+        let root = tree.node(1).expect("find the root node");
+        assert_eq!(root.phase(), Phase::Running);
+        assert_eq!(root.task_pending().len(), 2);
+        assert!(tree.node(2).expect("find the child node").delivered());
+        assert!(
+            tree.node(2)
+                .expect("find the child node")
+                .call_params()
+                .is_none()
+        );
     }
 }

@@ -1,6 +1,6 @@
 use agent::handler::{Agent, AgentHandle, AgentOptions};
-use agent::router::{Capability, Router};
-use agent::tools::BuiltinHost;
+use agent::model::ModelTool;
+use agent::router::Router;
 use ai::{AdapterType, Content, Message, Model, Role};
 use serde_json::{Map, Value, json};
 use std::str::FromStr;
@@ -17,7 +17,7 @@ pub fn init() {
 pub fn ds_llm_flow_router() -> Router {
     let mut router = Router::new();
     router
-        .capability(Capability {
+        .model(ModelTool {
             name: "deepseek-chat".into(),
             description: "DeepSeek LLM capability, support 1m contexts".into(),
             model: Model {
@@ -38,8 +38,7 @@ pub fn ds_llm_flow_router() -> Router {
                 rule_str: None,
             },
         })
-        .expect("register the llm capability")
-        .capability(Capability {
+        .model(ModelTool {
             name: "deepseek-ocr".into(),
             description: "DeepSeek OCR capability, support image, pdf, microsoft word, excel"
                 .into(),
@@ -52,9 +51,7 @@ pub fn ds_llm_flow_router() -> Router {
                 config: None,
                 rule_str: None,
             },
-        })
-        .expect("register the ocr capability")
-        .builtin(Some(BuiltinHost::new()));
+        });
     router
 }
 

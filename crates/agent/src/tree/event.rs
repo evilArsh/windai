@@ -1,6 +1,5 @@
-use super::{JobId, NodeId, Phase};
+use super::{JobId, NodeId, Phase, plan::Plan};
 use crate::block::BlockDelta;
-use crate::tools::ToolPlan;
 use ai::Message;
 use serde_json::Value;
 
@@ -13,8 +12,8 @@ pub enum TreeEvent {
     },
     ApprovalRequested {
         node: NodeId,
-        task_id: String,
-        route: String,
+        call_id: String,
+        tool: String,
         args: Value,
     },
     PhaseChanged {
@@ -43,11 +42,11 @@ pub enum Event {
     },
     Approve {
         node: NodeId,
-        task_id: String,
+        call_id: String,
     },
     Deny {
         node: NodeId,
-        task_id: String,
+        call_id: String,
         reason: String,
     },
     Abort {
@@ -58,7 +57,7 @@ pub enum Event {
         node: NodeId,
         job: JobId,
         result: Message,
-        plan: ToolPlan,
+        plan: Option<Plan>,
     },
     Failed {
         node: NodeId,

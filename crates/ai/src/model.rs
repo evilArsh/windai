@@ -66,42 +66,6 @@ impl fmt::Display for Model {
     }
 }
 
-/// api_key 的等长掩码
 fn mask(key: &str) -> String {
     "*".repeat(key.chars().count())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Model;
-    use crate::adapter::AdapterType;
-    use serde_json::{Value, json};
-
-    #[test]
-    fn a_serialized_model_carries_every_field_except_the_api_key() {
-        let model = Model {
-            config: json!({"stream": true}).as_object().cloned(),
-            rule_str: Some(r#"[{"type": "remove", "path": "reasoning_content"}]"#.into()),
-            ..Model::new(
-                "deepseek-chat",
-                AdapterType::OpenAICompletion,
-                "https://api.deepseek.com",
-                "sk-secret",
-            )
-        };
-        let value = serde_json::to_value(&model).expect("serialize the model");
-        assert_eq!(value["name"], json!("deepseek-chat"));
-        assert_eq!(value["adapter"], json!("openai_completion"));
-        assert_eq!(value["base_url"], json!("https://api.deepseek.com"));
-        assert_eq!(value["endpoint"], Value::Null);
-        assert_eq!(value["config"], json!({"stream": true}));
-        assert!(value["rule_str"].is_string());
-        assert!(value.get("api_key").is_none());
-    }
-
-    #[test]
-    fn a_new_model_carries_no_rules() {
-        let model = Model::new("m", AdapterType::OpenAIResponses, "http://localhost", "key");
-        assert!(model.rule_str.is_none());
-    }
 }

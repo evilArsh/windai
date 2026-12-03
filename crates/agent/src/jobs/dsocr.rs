@@ -1,6 +1,5 @@
-use super::rule::{apply_rules_to_content, rules_of};
 use super::{Task, TaskContext};
-use crate::tools::ToolPlan;
+use crate::rule::{apply_rules_to_content, rules_of};
 use crate::tree::event::Event;
 use ai::{Content, Model, Ocr};
 use rule::RuleSet;
@@ -60,7 +59,7 @@ impl Task for DsOcrJob {
                 node,
                 job,
                 result,
-                plan: ToolPlan::default(),
+                plan: None,
             },
             Err(error) => {
                 log::error!("[DsOcrTask] ocr run failed on node {node} job {job}: {error}");

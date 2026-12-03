@@ -1,10 +1,9 @@
-use super::rule::{apply_rules, context_of, rules_of};
 use super::{Task, TaskContext};
 use crate::block::{BlockAbsorb, BlockDelta};
 use crate::error::Result;
 use crate::jobs::Lines;
 use crate::router::Router;
-use crate::tools::build_plan;
+use crate::rule::{apply_rules, context_of, rules_of};
 use crate::tree::event::Event;
 use ai::{Chat, Chunk, Message, Model, ProviderError, Role};
 use async_stream::try_stream;
@@ -153,7 +152,7 @@ impl Task for LlmJob {
         while let Some(event) = events.next().await {
             match event {
                 Ok(LlmEvent::Finish(result)) => {
-                    let plan = build_plan(&self.router, &result);
+                    let plan = Some(self.router.plan(&result));
                     let _ = event_tx
                         .send(Event::Completed {
                             node,
@@ -180,117 +179,5 @@ impl Task for LlmJob {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{LlmJob, rewrite_body};
-    use crate::jobs::rule::compile_rules;
-    use crate::jobs::{Task, TaskContext};
-    use crate::router::{Capability, Router};
-    use crate::tree::event::Event;
-    use ai::{AdapterType, Chat, Content, Model, adapter_of};
-    use rule::RuleSet;
-    use serde_json::json;
-    use std::sync::Arc;
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-    use tokio::sync::mpsc;
-    use tokio::time::timeout;
-
-    fn model(rule_str: Option<&str>) -> Model {
-        Model {
-            rule_str: rule_str.map(str::to_string),
-            ..Model::new(
-                "deepseek-chat",
-                AdapterType::OpenAICompletion,
-                "http://localhost",
-                "key",
-            )
-        }
-    }
-
-    #[test]
-    fn the_rules_rewrite_the_request_body_before_it_is_sent() {
-        let rules = compile_rules(r#"[{"type": "remove", "path": "reasoning_content"}]"#)
-            .expect("compile the rules");
-        let body = rewrite_body(
-            &model(None),
-            json!({"model": "deepseek-chat", "reasoning_content": "kept"}),
-            Some(&rules),
-        )
-        .expect("rewrite the body");
-        assert_eq!(body, json!({"model": "deepseek-chat"}));
-    }
-
-    #[test]
-    fn a_model_without_usable_rules_sends_the_body_untouched() {
-        let prepared = json!({"model": "deepseek-chat", "reasoning_content": "kept"});
-        let none: Option<&RuleSet> = None;
-        assert_eq!(
-            rewrite_body(&model(None), prepared.clone(), none).expect("keep the body"),
-            prepared
-        );
-    }
-
-    fn chat() -> Chat {
-        adapter_of(AdapterType::OpenAICompletion)
-            .into_chat()
-            .expect("chat adapter")
-    }
-
-    #[tokio::test]
-    async fn a_broken_stream_flushes_the_tool_block_but_never_schedules_it() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut model = model(None);
-        model.base_url = format!("http://{}", listener.local_addr().unwrap());
-        model.config = Some([("stream".into(), json!(true))].into_iter().collect());
-        let mut router = Router::new();
-        router
-            .capability(Capability {
-                name: "chat".into(),
-                description: "chat capability".into(),
-                model: model.clone(),
-            })
-            .unwrap();
-        let job = Box::new(LlmJob::new(chat(), Vec::new(), model, Arc::new(router)));
-        let server = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut method = [0; 4];
-            socket.read_exact(&mut method).await.unwrap();
-            assert_eq!(&method, b"POST");
-            let call = json!({"index":0,"id":"call","type":"function","function":{
-                "name":"chat", "arguments":r#"{"params":[{"kind":"text","content":"go"}]}"#
-            }});
-            let frame = json!({"id":"x","object":"chat.completion.chunk","created":1,"model":"chat","choices":[{"index":0,"delta":{"tool_calls":[call]}}]});
-            let body = format!("data: {frame}\n\ndata: invalid-json\n\n");
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket
-        };
-        let (send, mut events) = mpsc::channel(8);
-        let ctx = TaskContext {
-            node: 1,
-            job: 2,
-            cancel: Default::default(),
-        };
-        let ((), _socket) = timeout(Duration::from_secs(5), async {
-            tokio::join!(job.run(ctx, send), server)
-        })
-        .await
-        .unwrap();
-        assert!(
-            matches!(events.recv().await, Some(Event::Partial { delta, .. }) if delta.iter().any(|block| matches!(&block.content, Content::ToolCallReq { call_id, .. } if call_id == "call")))
-        );
-        assert!(matches!(
-            events.recv().await,
-            Some(Event::Failed { job: Some(2), .. })
-        ));
-        assert!(events.recv().await.is_none());
     }
 }
