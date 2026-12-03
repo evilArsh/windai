@@ -1,6 +1,6 @@
 //! 覆盖一次识别往返的地址、认证头、表单与响应映射
 
-use ai::{AdapterType, Content, Model, Ocr, ProviderError, adapter_of};
+use ai::{Adapter, AdapterType, Content, Message, Model, ProviderError, Role, adapter_of, once};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -11,10 +11,19 @@ const RESULT: &str = "\n\n\n{\"id\":\"ocr-1\",\"object\":\"ocr.result\",\"create
 
 const ERROR: &str = "{\"error\":{\"message\":\"OCR did not finish in time\",\"type\":\"timeout\",\"param\":null,\"code\":\"ocr_timeout\"}}";
 
-fn adapter() -> Ocr {
+fn adapter() -> Arc<dyn Adapter> {
     adapter_of(AdapterType::DeepSeekOcr)
-        .into_ocr()
-        .expect("ocr adapter")
+}
+
+/// 识别一次：按一条用户消息构造报文，再发一次非流式请求
+async fn recognize(
+    adapter: &Arc<dyn Adapter>,
+    model: &Model,
+    content: Vec<Content>,
+) -> Result<Message, ProviderError> {
+    let contexts = [Message::new(Role::User, content)];
+    let body = adapter.body(model, &contexts, None).await?;
+    once(adapter.as_ref(), model, body).await
 }
 
 /// 待识别的文件，写在临时目录里
@@ -39,8 +48,7 @@ async fn the_form_carries_the_purpose_and_the_file() {
     let adapter = adapter();
     let request = scan(dir.path());
 
-    let message = adapter
-        .once(&model(&server, None, "sk-test"), &[request])
+    let message = recognize(&adapter, &model(&server, None, "sk-test"), vec![request])
         .await
         .expect("identify the file");
 
@@ -102,8 +110,7 @@ async fn a_configured_purpose_switches_the_recognition_to_layouts() {
         ..model(&server, None, "")
     };
 
-    adapter()
-        .once(&model, &[scan(dir.path())])
+    recognize(&adapter(), &model, vec![scan(dir.path())])
         .await
         .expect("identify the file");
 
@@ -118,13 +125,13 @@ async fn a_word_document_keeps_its_name_and_the_default_purpose() {
     std::fs::write(&path, b"PK\x03\x04").unwrap();
     let server = Server::start(200, RESULT).await;
 
-    let _ = adapter()
-        .once(
-            &model(&server, None, ""),
-            &[Content::new_file_source(path.to_str().unwrap())],
-        )
-        .await
-        .expect("identify the file");
+    let _ = recognize(
+        &adapter(),
+        &model(&server, None, ""),
+        vec![Content::new_file_source(path.to_str().unwrap())],
+    )
+    .await
+    .expect("identify the file");
 
     let body = String::from_utf8_lossy(&server.seen()[0].body).into_owned();
     assert!(body.contains("text_recognition"));
@@ -135,17 +142,17 @@ async fn a_word_document_keeps_its_name_and_the_default_purpose() {
 async fn a_network_file_is_downloaded_and_uploaded_with_its_name_and_purpose() {
     let download = Server::start(200, "PK-network-file").await;
     let ocr = Server::start(200, RESULT).await;
-    adapter()
-        .once(
-            &model(&ocr, None, "sk-test"),
-            &[
-                Content::new_text("read the document"),
-                Content::new_file_source(format!("{}/report.docx?token=test", download.base_url())),
-                Content::new_file_source("unused.pdf"),
-            ],
-        )
-        .await
-        .unwrap();
+    recognize(
+        &adapter(),
+        &model(&ocr, None, "sk-test"),
+        vec![
+            Content::new_text("read the document"),
+            Content::new_file_source(format!("{}/report.docx?token=test", download.base_url())),
+            Content::new_file_source("unused.pdf"),
+        ],
+    )
+    .await
+    .unwrap();
     let downloaded = download.seen();
     assert_eq!(downloaded[0].path, "/report.docx?token=test");
     assert_eq!(downloaded[0].authorization, None);
@@ -163,10 +170,13 @@ async fn a_custom_endpoint_overrides_the_adapters_path() {
     let adapter = adapter();
     let request = scan(dir.path());
 
-    let _ = adapter
-        .once(&model(&server, Some("/v1/ocr"), ""), &[request])
-        .await
-        .expect("identify the file");
+    let _ = recognize(
+        &adapter,
+        &model(&server, Some("/v1/ocr"), ""),
+        vec![request],
+    )
+    .await
+    .expect("identify the file");
     assert_eq!(server.seen()[0].path, "/v1/ocr");
 }
 
@@ -177,8 +187,7 @@ async fn an_error_object_in_a_200_is_refused_rather_than_read_as_a_result() {
     let adapter = adapter();
     let request = scan(dir.path());
 
-    let error = adapter
-        .once(&model(&server, None, ""), &[request])
+    let error = recognize(&adapter, &model(&server, None, ""), vec![request])
         .await
         .expect_err("refuse the error body");
     assert!(
@@ -195,8 +204,7 @@ async fn a_rejected_upload_surfaces_the_status_and_the_body() {
     let adapter = adapter();
     let request = scan(dir.path());
 
-    let error = adapter
-        .once(&model(&server, None, ""), &[request])
+    let error = recognize(&adapter, &model(&server, None, ""), vec![request])
         .await
         .expect_err("surface the status");
     match error {

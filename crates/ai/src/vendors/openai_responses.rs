@@ -5,12 +5,13 @@ use super::schema::openai_responses::{
     TokenUsage, Tools,
 };
 use super::with_config;
-use crate::adapter::{ChatAdapter, FrameFn, ResponseFn};
+use crate::adapter::{Adapter, AdapterType, Body, FrameFn, ResponseFn};
 use crate::error::AdapterError;
 use crate::eventsource::Event;
 use crate::message::{Content, Delta, Message, Meta, Role, Usage};
 use crate::model::Model;
 use crate::tool;
+use async_trait::async_trait;
 use serde_json::Value;
 use utils::file::FileContent;
 
@@ -187,12 +188,8 @@ fn input_file(data: &str, filename: Option<&str>) -> InputContent {
 
 pub struct OpenAIResponses;
 
-impl ChatAdapter for OpenAIResponses {
-    fn default_endpoint(&self) -> &'static str {
-        "/responses"
-    }
-
-    fn body(
+impl OpenAIResponses {
+    fn request_of(
         &self,
         model: &Model,
         contexts: &[Message],
@@ -245,13 +242,33 @@ impl ChatAdapter for OpenAIResponses {
         };
         with_config(&req, model.config.as_ref())
     }
+}
+
+#[async_trait]
+impl Adapter for OpenAIResponses {
+    fn kind(&self) -> AdapterType {
+        AdapterType::OpenAIResponses
+    }
+
+    fn default_endpoint(&self) -> &'static str {
+        "/responses"
+    }
+
+    async fn body(
+        &self,
+        model: &Model,
+        contexts: &[Message],
+        tools: Option<&[tool::Tools]>,
+    ) -> Result<Body, AdapterError> {
+        Ok(Body::Json(self.request_of(model, contexts, tools)?))
+    }
 
     fn response(&self) -> ResponseFn {
         response_of
     }
 
-    fn frame(&self) -> FrameFn {
-        chunk_of
+    fn frame(&self) -> Option<FrameFn> {
+        Some(chunk_of)
     }
 }
 
@@ -424,7 +441,7 @@ fn usage_from(usage: TokenUsage) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::{OpenAIResponses, chunk_of, response_of};
-    use crate::adapter::{AdapterType, ChatAdapter};
+    use crate::adapter::AdapterType;
     use crate::eventsource::Event;
     use crate::message::Delta;
     use crate::message::{Content, Message, Role};
@@ -459,7 +476,7 @@ mod tests {
 
     fn body_of(model: &Model, contexts: &[Message], tools: Option<&[Tools]>) -> serde_json::Value {
         OpenAIResponses
-            .body(model, contexts, tools)
+            .request_of(model, contexts, tools)
             .expect("construct")
     }
 
@@ -760,7 +777,7 @@ mod tests {
     #[test]
     fn an_unreadable_source_refuses_the_request() {
         let error = OpenAIResponses
-            .body(
+            .request_of(
                 &model(),
                 &[Message::new(
                     Role::User,

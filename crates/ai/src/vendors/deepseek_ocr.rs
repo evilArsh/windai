@@ -2,23 +2,38 @@ use super::schema::deepseek_ocr::{
     DsFinishReason, DsOcrDocument, DsOcrErrorBody, DsOcrPage, DsOcrPurpose, DsOcrResult,
     DsOcrResultPage,
 };
-use crate::adapter::{Body, OcrAdapter, ResponseFn};
+use crate::adapter::{Adapter, AdapterType, Body, FrameFn, ResponseFn};
 use crate::error::AdapterError;
 use crate::message::{Content, Message, Meta, Role, Usage};
 use crate::model::Model;
+use crate::tool::Tools;
+use async_trait::async_trait;
 use reqwest::multipart::{Form, Part};
 use serde_json::Value;
 use utils::file::FileBytes;
 
 pub struct DeepSeekOcr;
 
-impl OcrAdapter for DeepSeekOcr {
+#[async_trait]
+impl Adapter for DeepSeekOcr {
+    fn kind(&self) -> AdapterType {
+        AdapterType::DeepSeekOcr
+    }
+
     fn default_endpoint(&self) -> &'static str {
         "/v1/tools/ocr"
     }
 
-    async fn body(&self, model: &Model, content: &[Content]) -> Result<Body, AdapterError> {
-        let file = local_of(content).await?;
+    async fn body(
+        &self,
+        model: &Model,
+        contexts: &[Message],
+        _tools: Option<&[Tools]>,
+    ) -> Result<Body, AdapterError> {
+        let message = contexts
+            .last()
+            .ok_or_else(|| AdapterError::Unsupported("ocr requires a message".to_owned()))?;
+        let file = local_of(&message.content).await?;
         Ok(Body::Multipart(
             Form::new()
                 .part("file", Part::bytes(file.bytes).file_name(file.name))
@@ -28,6 +43,10 @@ impl OcrAdapter for DeepSeekOcr {
 
     fn response(&self) -> ResponseFn {
         response_of
+    }
+
+    fn frame(&self) -> Option<FrameFn> {
+        None
     }
 }
 
@@ -95,7 +114,7 @@ async fn local_of(content: &[Content]) -> Result<FileBytes, AdapterError> {
         .find(|content| matches!(content, Content::File { .. }))
     else {
         return Err(AdapterError::Unsupported(
-            "ocr requires the first file to have a local path or HTTP(S) source".to_owned(),
+            "ocr requires the file to have a local path or HTTP(S) source".to_owned(),
         ));
     };
     if source
@@ -125,7 +144,7 @@ fn purpose_of(model: &Model) -> DsOcrPurpose {
 #[cfg(test)]
 mod tests {
     use super::{DeepSeekOcr, local_of, purpose_of, response_of};
-    use crate::adapter::{AdapterType, OcrAdapter};
+    use crate::adapter::{Adapter, AdapterType};
     use crate::error::AdapterError;
     use crate::message::{Content, Role};
     use crate::model::Model;

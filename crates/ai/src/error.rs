@@ -9,8 +9,6 @@ pub enum AdapterError {
         message: String,
         code: Option<String>,
     },
-    #[error("transfer failed: {0}")]
-    Transfer(String),
     #[error("the file cannot be attached: {0}")]
     File(#[from] FileError),
     #[error("the endpoint cannot accept this content: {0}")]
