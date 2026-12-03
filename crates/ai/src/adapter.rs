@@ -50,6 +50,9 @@ impl AdapterType {
     pub fn is_llm(self) -> bool {
         matches!(self, Self::OpenAICompletion | Self::OpenAIResponses)
     }
+    pub fn is_ocr(self) -> bool {
+        matches!(self, Self::DeepSeekOcr)
+    }
 }
 
 #[derive(Debug, Clone)]

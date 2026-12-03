@@ -25,13 +25,12 @@ const SYMBOL_HINT: &str = "must start with a letter or an underscore and hold at
 const COMMAND_HINT: &str = "must not contain a `..` path component";
 const MAX_DESCRIPTION_LEN: usize = 500;
 const MIN_URL_LEN: usize = 8;
-
 /// The manifest read from `mod.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
-    /// Unique mod name, matching `^[a-z][a-z0-9_-]{1,62}$`.
-    #[schemars(regex(pattern = "^[a-z][a-z0-9_-]{1,62}$"), length(min = 2, max = 63))]
+    /// Unique mod name, matching `^[a-z][a-z0-9_-]{1,30}$`.
+    #[schemars(regex(pattern = "^[a-z][a-z0-9_-]{1,62}$"), length(min = 2, max = 30))]
     pub name: String,
     /// Monotonically increasing version, at least 1.
     #[schemars(range(min = 1))]
