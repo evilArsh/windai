@@ -1,6 +1,6 @@
 use agent::handler::{Agent, AgentHandle, AgentOptions};
-use agent::model::ModelTool;
 use agent::router::Router;
+use agent::tools::ModelTool;
 use ai::{AdapterType, Content, Message, Model, Role};
 use serde_json::{Map, Value, json};
 use std::str::FromStr;
@@ -38,6 +38,7 @@ pub fn ds_llm_flow_router() -> Router {
                 rule_str: None,
             },
         })
+        .expect("register the chat model")
         .model(ModelTool {
             name: "deepseek-ocr".into(),
             description: "DeepSeek OCR capability, support image, pdf, microsoft word, excel"
@@ -51,7 +52,8 @@ pub fn ds_llm_flow_router() -> Router {
                 config: None,
                 rule_str: None,
             },
-        });
+        })
+        .expect("register the ocr model");
     router
 }
 

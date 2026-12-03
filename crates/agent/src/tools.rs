@@ -1,5 +1,5 @@
 use super::error::{CoreError, Result};
-use ai::{FunctionTool, Tools};
+use ai::{Content, FunctionTool, Model, Tools};
 use async_trait::async_trait;
 use schemars::{Schema, schema_for};
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,10 @@ use serde_json::{Value, json};
 use std::fmt;
 use std::sync::LazyLock;
 
+pub(crate) const MODEL_SOURCE: &str = "agent_model";
+
 const NAME_MAX: usize = 64;
+
 static COMMON_SCHEMA: LazyLock<Schema> = LazyLock::new(|| schema_for!(ToolArg));
 
 pub const SEPARATOR: &str = "_m_";
@@ -64,6 +67,28 @@ impl<'a> ToolId<'a> {
 impl fmt::Display for ToolId<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "name: {}, source: {}", self.name, self.source)
+    }
+}
+
+#[derive(Clone)]
+pub struct ModelTool {
+    pub name: String,
+    pub description: String,
+    pub model: Model,
+}
+
+impl ModelTool {
+    pub fn as_tool(&self) -> Tool {
+        let mut input = Content::input_schema();
+        input.insert("minItems".into(), Value::from(1));
+        Tool {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            input: Some(input),
+            mode: true,
+            fork: true,
+            approval: true,
+        }
     }
 }
 

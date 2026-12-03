@@ -1,8 +1,7 @@
 use super::error::{CoreError, Result};
 use super::jobs::{Task, dsocr::DsOcrJob, llm::LlmJob, toolcall::ToolCallJob};
 use super::tree::plan::{Input, Plan, Spawn, Step};
-use crate::model::{self, ModelTool};
-use crate::tools::{self, Tool, ToolArg, ToolHost, ToolId};
+use crate::tools::{self, MODEL_SOURCE, ModelTool, Tool, ToolArg, ToolHost, ToolId};
 use ai::{Adapter, Content, Message, Tools, adapter_of};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -19,32 +18,27 @@ impl Router {
         Self::default()
     }
 
-    pub fn model(&mut self, model: ModelTool) -> &mut Self {
+    pub fn model(&mut self, model: ModelTool) -> Result<&mut Self> {
         let name = model.name.clone();
-        if let Some(node) = self.models.insert(name, model) {
-            log::warn!("[router] model {} replaced", node.name);
+        if self.models.contains_key(&model.name) {
+            return Err(CoreError::ToolNameConflict { name });
         }
-        self
+        self.models.insert(name, model);
+        Ok(self)
     }
 
-    pub fn tool_host(&mut self, host: Arc<dyn ToolHost>) -> &mut Self {
-        let source = host.source();
-        if source == model::SOURCE {
-            log::warn!(
-                "[router] tool host uses the reserved source {source}, registration ignored"
-            );
-            return self;
+    pub fn tool_host(&mut self, host: Arc<dyn ToolHost>) -> Result<&mut Self> {
+        let source = host.source().to_owned();
+        if source == MODEL_SOURCE || self.tool_host.contains_key(&source) {
+            return Err(CoreError::ToolNameConflict { name: source });
         }
-
-        if let Some(host) = self.tool_host.insert(host.source().to_owned(), host) {
-            log::warn!("[router] tool host {} replaced", host.source());
-        }
-        self
+        self.tool_host.insert(source, host);
+        Ok(self)
     }
 
     pub fn tools(&self) -> Vec<Tools> {
         let models: Vec<Tool> = self.models.values().map(ModelTool::as_tool).collect();
-        tools::declaration(model::SOURCE, &models)
+        tools::declaration(MODEL_SOURCE, &models)
             .into_iter()
             .chain(self.tool_host.values().flat_map(|host| {
                 let tools = host.list_tools();
@@ -101,7 +95,7 @@ impl Router {
                 "{tool} does not accept approval"
             )));
         }
-        let input = if id.source() == model::SOURCE {
+        let input = if id.source() == MODEL_SOURCE {
             Input::Content(content_input(arg.params)?)
         } else {
             tools::validate(tool, &arg.params, declared.input.as_ref())?;
@@ -118,7 +112,7 @@ impl Router {
     }
 
     fn tool_of(&self, id: &ToolId) -> Option<Tool> {
-        if id.source() == model::SOURCE {
+        if id.source() == MODEL_SOURCE {
             self.models.get(id.name()).map(ModelTool::as_tool)
         } else {
             self.host(id.source())?
@@ -133,7 +127,7 @@ impl Router {
     pub(crate) fn pick_model_tool(&self) -> Option<String> {
         let mut fallback = None;
         for model in self.models.values() {
-            let id = ToolId::new(&model.name, model::SOURCE);
+            let id = ToolId::new(&model.name, MODEL_SOURCE);
             let name = match id.unique_name() {
                 Ok(name) => name,
                 Err(error) => {
@@ -167,7 +161,7 @@ impl Router {
         let id = ToolId::from_name(tool_name)
             .filter(|id| id.is_valid())
             .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool_name}")))?;
-        if id.source() == model::SOURCE {
+        if id.source() == MODEL_SOURCE {
             let model = &self
                 .models
                 .get(id.name())
@@ -249,7 +243,7 @@ fn content_input(params: Value) -> Result<Vec<Content>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ai::Role;
+    use ai::{AdapterType, Model, Role};
     use serde_json::json;
     use std::sync::LazyLock;
 
@@ -283,7 +277,9 @@ mod tests {
 
     fn router() -> Arc<Router> {
         let mut router = Router::new();
-        router.tool_host(Arc::new(Echo));
+        router
+            .tool_host(Arc::new(Echo))
+            .expect("register the tool host");
         Arc::new(router)
     }
 
@@ -309,5 +305,67 @@ mod tests {
             .err()
             .expect("reject a node without params");
         assert!(error.to_string().contains("missing params"), "{error}");
+    }
+
+    fn model_tool(name: &str) -> ModelTool {
+        ModelTool {
+            name: name.into(),
+            description: "a test model".into(),
+            model: Model::new("test", AdapterType::OpenAICompletion, "", ""),
+        }
+    }
+
+    #[test]
+    fn rejects_conflicting_registrations() {
+        let mut router = Router::new();
+        router
+            .model(model_tool("chat"))
+            .expect("register the model");
+        let error = router
+            .model(model_tool("chat"))
+            .err()
+            .expect("reject the duplicate model");
+        assert!(
+            matches!(error, CoreError::ToolNameConflict { .. }),
+            "{error}"
+        );
+
+        router
+            .tool_host(Arc::new(Echo))
+            .expect("register the tool host");
+        let error = router
+            .tool_host(Arc::new(Echo))
+            .err()
+            .expect("reject the duplicate tool host");
+        assert!(
+            matches!(error, CoreError::ToolNameConflict { .. }),
+            "{error}"
+        );
+
+        let error = router
+            .tool_host(Arc::new(Reserved))
+            .err()
+            .expect("reject the reserved source");
+        assert!(
+            matches!(error, CoreError::ToolNameConflict { .. }),
+            "{error}"
+        );
+    }
+
+    struct Reserved;
+
+    #[async_trait::async_trait]
+    impl ToolHost for Reserved {
+        fn source(&self) -> &str {
+            MODEL_SOURCE
+        }
+
+        fn list_tools(&self) -> Vec<Tool> {
+            Vec::new()
+        }
+
+        async fn call(&self, _tool: &str, _arguments: Value) -> Result<Value> {
+            Ok(Value::Null)
+        }
     }
 }
