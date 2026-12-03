@@ -53,7 +53,7 @@ fn declared_sub_roots_replace_the_defaults() {
 fn missing_resource_directories_yield_empty_lists() {
     let (_tmp, package) = package(r#"{"name":"demo","version":1}"#);
     assert!(package.skills().is_empty());
-    assert!(package.prompts().expect("read the prompts").is_empty());
+    assert!(package.prompts().is_empty());
     assert!(package.mcp().expect("read the mcp servers").is_empty());
 }
 
@@ -97,10 +97,17 @@ fn prompts_are_read_in_file_name_order_and_filtered_by_extension() {
     write(&dir.join("d.json"), "ignored");
     write(&dir.join("sub").join("e.md"), "ignored");
 
-    assert_eq!(
-        package.prompts().expect("read the prompts"),
-        ["first", "second", "third"]
-    );
+    let prompts = package.prompts();
+    let contents: Vec<&str> = prompts
+        .iter()
+        .map(|prompt| prompt.content.as_str())
+        .collect();
+    assert_eq!(contents, ["first", "second", "third"]);
+    let expected: Vec<String> = ["a.txt", "b.md", "c.html"]
+        .map(|name| canonical(&dir.join(name)).to_string_lossy().into_owned())
+        .to_vec();
+    let paths: Vec<String> = prompts.into_iter().map(|prompt| prompt.path).collect();
+    assert_eq!(paths, expected);
 }
 
 #[test]

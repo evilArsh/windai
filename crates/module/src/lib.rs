@@ -1,6 +1,7 @@
 mod error;
 mod manifest;
 mod package;
+mod prompt;
 mod skills;
 
 pub use error::{ModError, Result};
@@ -10,4 +11,5 @@ pub use manifest::{
 };
 pub use mcp::{McpConfig, McpDefinition};
 pub use package::Package;
+pub use prompt::PromptMeta;
 pub use skills::SkillsMeta;

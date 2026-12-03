@@ -1,11 +1,10 @@
 use crate::error::{ModError, Result};
-use crate::manifest::{MOD_MANIFEST, MOD_PROMPT_EXTS, Manifest, SubRoot};
+use crate::manifest::{MOD_MANIFEST, Manifest, SubRoot};
+use crate::prompt::{self, PromptMeta};
 use crate::skills::{self, SkillsMeta};
 use mcp::{McpConfig, McpDefinition};
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 /// 一个解压到目录中的 mod
@@ -64,27 +63,8 @@ impl Package {
         skills::scan(&self.skills_dir())
     }
 
-    pub fn prompts(&self) -> Result<Vec<String>> {
-        let dir = self.prompts_dir();
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(self.resource(&dir, error)),
-        };
-        let mut files = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|error| self.resource(&dir, error))?;
-            let path = entry.path();
-            if !path.is_file() || !is_prompt(&path) {
-                continue;
-            }
-            files.push((entry.file_name(), self.within(&path)?));
-        }
-        files.sort_by(|left, right| left.0.cmp(&right.0));
-        files
-            .into_iter()
-            .map(|(_, path)| fs::read_to_string(&path).map_err(|error| self.resource(&path, error)))
-            .collect()
+    pub fn prompts(&self) -> Vec<PromptMeta> {
+        prompt::scan(&self.prompts_dir())
     }
 
     pub fn mcp(&self) -> Result<Vec<McpDefinition>> {
@@ -181,13 +161,4 @@ impl Package {
             reason: reason.to_string(),
         }
     }
-}
-
-fn is_prompt(path: &Path) -> bool {
-    let extension = path.extension().and_then(OsStr::to_str);
-    extension.is_some_and(|extension| {
-        MOD_PROMPT_EXTS
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(extension))
-    })
 }
