@@ -7,9 +7,16 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[derive(Clone)]
+pub struct Resource {
+    pub source: String,
+    pub content: String,
+}
+
 #[derive(Clone, Default)]
 pub struct Router {
     models: BTreeMap<String, ModelTool>,
+    resources: BTreeMap<String, Vec<Resource>>,
     tool_host: BTreeMap<String, Arc<dyn ToolHost>>,
 }
 
@@ -45,6 +52,10 @@ impl Router {
                 tools::declaration(host.source(), &tools)
             }))
             .collect()
+    }
+
+    pub fn resources(&self) -> impl Iterator<Item = &Resource> {
+        self.resources.values().flatten()
     }
 
     pub(crate) fn plan(&self, message: &Message) -> Plan {
@@ -172,8 +183,8 @@ impl Router {
                     "tool request cannot launch model {tool_name}"
                 )));
             }
-            let contexts = contexts.iter().chain(task_pending).cloned().collect();
             return Ok(Box::new(ModelJob::new(
+                task_pending,
                 contexts,
                 model.clone(),
                 Arc::clone(self),

@@ -95,9 +95,15 @@ impl Tree {
                 job,
                 result,
                 plan,
+                input,
             } => {
                 if !self.accepts_job(node, job) {
                     return vec![];
+                }
+                if let Some(input) = input
+                    && let Some(current) = self.node_mut(node)
+                {
+                    current.replace_task_pending(input);
                 }
                 let Some(plan) = plan else {
                     return self.finish_node(node, result, Phase::Done, None);

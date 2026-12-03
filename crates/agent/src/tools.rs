@@ -15,6 +15,15 @@ static COMMON_SCHEMA: LazyLock<Schema> = LazyLock::new(|| schema_for!(ToolArg));
 
 pub const SEPARATOR: &str = "_m_";
 
+// pub struct CallCtx {
+//     pub node: NodeId,
+//     pub call_id: String,
+//     pub cancel: CancellationToken,
+//     pub deadline: Instant,
+//     pub bus: Bus,          // emit / spawn / send / abort / query
+// }
+// async fn call(&self, tool: &str, args: Value, ctx: CallCtx) -> Result<Value>;
+
 #[async_trait]
 pub trait ToolHost: Send + Sync {
     fn source(&self) -> &str;

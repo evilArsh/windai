@@ -36,7 +36,6 @@ impl ToolCallJob {
         let node = ctx.node;
         let job = ctx.job;
         try_stream! {
-            // todo: extend streamable tool call
             let content = host.call(&tool, arguments).await?;
             yield Event::Completed {
                 node,
@@ -46,6 +45,7 @@ impl ToolCallJob {
                     vec![Content::new_tool_result(call_id.as_str(), content)],
                 ),
                 plan: None,
+                input: None,
             };
         }
     }

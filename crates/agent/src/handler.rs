@@ -249,18 +249,6 @@ impl Agent {
             }
         };
 
-        // // 注入skills,prompts
-        // // todo: 移出 event loop
-        // let opening = self
-        //     .tree
-        //     .node(node_id)
-        //     .and_then(|node| self.router.system_message(node));
-        // if let Some(message) = opening
-        //     && let Some(node) = self.tree.node_mut(node_id)
-        // {
-        //     node.push_context(message);
-        // }
-
         let Some(node) = self.tree.node(node_id) else {
             return vec![];
         };

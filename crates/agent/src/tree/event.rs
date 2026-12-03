@@ -58,6 +58,8 @@ pub enum Event {
         job: JobId,
         result: Message,
         plan: Option<Plan>,
+        /// todo: 被外部修改后的 task_pending, 用于替换为新的上下文
+        input: Option<Vec<Message>>,
     },
     Failed {
         node: NodeId,

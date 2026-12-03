@@ -174,6 +174,10 @@ impl Node {
         mem::take(&mut self.task_pending)
     }
 
+    pub(crate) fn replace_task_pending(&mut self, messages: Vec<Message>) {
+        self.task_pending = messages;
+    }
+
     pub(crate) fn push_context(&mut self, message: Message) {
         self.contexts.push(message);
     }
