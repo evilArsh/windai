@@ -3,6 +3,7 @@ use super::{
     event::{Effect, Event, TreeEvent},
     plan::{Plan, Spawn, Step},
 };
+use crate::context::Context;
 use ai::{Content, Message, Role};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -27,33 +28,29 @@ impl Tree {
         match event {
             Event::Enqueue { node, input } => {
                 let mut effects = Vec::new();
-                let node = match node.filter(|id| self.node(*id).is_some()) {
-                    Some(node) => node,
-                    None => match self.root() {
-                        Some(root) => root,
-                        None => {
-                            let Some(root) =
-                                self.insert_node(None, Phase::Done, None, None, None, false, false)
-                            else {
-                                return Vec::new();
-                            };
-                            effects.push(Effect::Publish(TreeEvent::NodeCreated {
-                                node: root,
-                                parent: None,
-                            }));
-                            root
-                        }
-                    },
+                let Some(node) = self.target_or_root(node, &mut effects) else {
+                    return effects;
                 };
                 let Some(current) = self.node_mut(node) else {
                     log::warn!("[tree] enqueue for unknown node ignored: {node}");
                     return effects;
                 };
-                current.push_pending(input);
+                current.push_pending(Context::message(input));
                 if !current.phase().is_terminal() {
                     return effects;
                 }
                 effects.extend(self.resume(node));
+                effects
+            }
+
+            Event::AppendPrompt { node, prompt } => {
+                let mut effects = Vec::new();
+                let Some(node) = self.target_or_root(node, &mut effects) else {
+                    return effects;
+                };
+                if let Some(current) = self.node_mut(node) {
+                    current.push_context(Context::prompt(prompt));
+                }
                 effects
             }
 
@@ -153,7 +150,7 @@ impl Tree {
                     };
                 }
                 if current.phase().is_running() {
-                    if current.task_pending().is_empty() && current.call_params().is_none() {
+                    if !current.has_input() {
                         return self.fail_node(node, "recovered job input is missing".into());
                     }
                     return self.start_round(node);
@@ -163,6 +160,25 @@ impl Tree {
                 effects
             }
         }
+    }
+
+    fn target_or_root(
+        &mut self,
+        node: Option<NodeId>,
+        effects: &mut Vec<Effect>,
+    ) -> Option<NodeId> {
+        if let Some(node) = node.filter(|id| self.node(*id).is_some()) {
+            return Some(node);
+        }
+        if let Some(root) = self.root() {
+            return Some(root);
+        }
+        let root = self.insert_node(None, Phase::Done, None, None, None, false, false)?;
+        effects.push(Effect::Publish(TreeEvent::NodeCreated {
+            node: root,
+            parent: None,
+        }));
+        Some(root)
     }
 
     fn accepts_job(&self, node: NodeId, job: JobId) -> bool {
@@ -179,10 +195,8 @@ impl Tree {
         let Some(current) = self.node_mut(node) else {
             return Vec::new();
         };
-        for message in current.take_task_pending() {
-            current.push_context(message);
-        }
-        current.push_task_pending(result);
+        current.archive_task_pending();
+        current.push_task_pending(Context::message(result));
         current.set_job(None);
         current.set_phase(Phase::Awaiting);
         current.set_error(None);
@@ -271,8 +285,8 @@ impl Tree {
             let Some(current) = self.node_mut(child) else {
                 return effects;
             };
-            for message in current.take_pending() {
-                current.push_task_pending(message);
+            for context in current.take_pending() {
+                current.push_task_pending(context);
             }
             match approval_request(current) {
                 Ok(event) => {
@@ -295,10 +309,10 @@ impl Tree {
         let Some(current) = self.node_mut(node) else {
             return;
         };
-        current.push_task_pending(Message::new(
+        current.push_task_pending(Context::message(Message::new(
             Role::Tool,
             vec![Content::new_tool_result(call_id, content)],
-        ));
+        )));
     }
 
     fn resume(&mut self, node: NodeId) -> Vec<Effect> {
@@ -316,11 +330,13 @@ impl Tree {
             return effects;
         }
         if current.phase().is_awaiting() {
-            let ready = current.task_pending().iter().flat_map(call_ids).all(|id| {
-                current.task_pending().iter().flat_map(|message| &message.content).any(|content| {
-                    matches!(content, Content::ToolCallRes { call_id, .. } if call_id == id)
-                })
-            });
+            let ready = contents(current.task_pending())
+                .filter_map(call_id)
+                .all(|id| {
+                    contents(current.task_pending()).any(|content| {
+                        matches!(content, Content::ToolCallRes { call_id, .. } if call_id == id)
+                    })
+                });
             if !ready || !self.all_children_terminal(node) {
                 return effects;
             }
@@ -345,10 +361,8 @@ impl Tree {
             let detached = current.detached();
             let matches_call = self.node(parent).is_some_and(|parent| {
                 parent.phase().is_awaiting()
-                    && parent
-                        .task_pending()
-                        .iter()
-                        .flat_map(call_ids)
+                    && contents(parent.task_pending())
+                        .filter_map(call_id)
                         .any(|id| current.call_id() == Some(id))
             });
             if !detached && !matches_call {
@@ -359,9 +373,9 @@ impl Tree {
                 && let Some(parent) = self.node_mut(parent)
             {
                 if detached {
-                    parent.push_pending(result.to_text_content(Role::User));
+                    parent.push_pending(Context::message(result.to_text_content(Role::User)));
                 } else {
-                    parent.push_task_pending(result);
+                    parent.push_task_pending(Context::message(result));
                 }
             }
             effects.extend(self.start_round(child));
@@ -377,11 +391,11 @@ impl Tree {
             return Vec::new();
         }
         if current.task_pending().is_empty() {
-            for message in current.take_pending() {
-                current.push_task_pending(message);
+            for context in current.take_pending() {
+                current.push_task_pending(context);
             }
         }
-        if current.task_pending().is_empty() && current.call_params().is_none() {
+        if !current.has_input() {
             return Vec::new();
         }
         let job = self.next_job_id();
@@ -420,9 +434,9 @@ impl Tree {
                 && let Some(parent) = self.node_mut(node)
             {
                 if detached {
-                    parent.push_pending(result.to_text_content(Role::User));
+                    parent.push_pending(Context::message(result.to_text_content(Role::User)));
                 } else {
-                    parent.push_task_pending(result);
+                    parent.push_task_pending(Context::message(result));
                 }
             }
         }
@@ -431,20 +445,19 @@ impl Tree {
         };
         let request = current.call_params().is_some();
         if !request {
-            let call_ids: Vec<String> = current
-                .task_pending()
-                .iter()
-                .flat_map(call_ids)
+            let call_ids: Vec<String> = contents(current.task_pending())
+                .filter_map(call_id)
                 .map(str::to_owned)
                 .collect();
             for id in call_ids {
-                let answered = current.task_pending().iter().flat_map(|message| &message.content)
-                    .any(|content| matches!(content, Content::ToolCallRes { call_id, .. } if call_id == &id));
+                let answered = contents(current.task_pending()).any(|content| {
+                    matches!(content, Content::ToolCallRes { call_id, .. } if call_id == &id)
+                });
                 if !answered {
-                    current.push_task_pending(Message::new(
+                    current.push_task_pending(Context::message(Message::new(
                         Role::Tool,
                         vec![Content::new_tool_result(id, json!("aborted"))],
-                    ));
+                    )));
                 }
             }
         }
@@ -485,16 +498,24 @@ fn node_output(node: &Node, text: String) -> Message {
     }
 }
 
-fn call_ids(message: &Message) -> impl Iterator<Item = &str> {
-    message.content.iter().filter_map(|content| match content {
+fn contents(contexts: &[Context]) -> impl Iterator<Item = &Content> {
+    contexts.iter().flat_map(|context| &context.data().content)
+}
+
+fn call_id(content: &Content) -> Option<&str> {
+    match content {
         Content::ToolCallReq { call_id, .. } => Some(call_id.as_str()),
         _ => None,
-    })
+    }
 }
 
 fn plan_matches(result: &Message, plan: &Plan) -> bool {
     let mut ids = HashSet::new();
-    call_ids(result).eq(plan.steps.iter().map(Step::call_id))
+    result
+        .content
+        .iter()
+        .filter_map(call_id)
+        .eq(plan.steps.iter().map(Step::call_id))
         && plan.steps.iter().all(|step| ids.insert(step.call_id()))
 }
 
@@ -507,13 +528,8 @@ fn approval_request(node: &Node) -> Result<TreeEvent, String> {
         None if node.task_pending().is_empty() => {
             return Err("approval input is missing".into());
         }
-        None => serde_json::to_value(
-            node.task_pending()
-                .iter()
-                .flat_map(|message| &message.content)
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|error| error.to_string())?,
+        None => serde_json::to_value(contents(node.task_pending()).collect::<Vec<_>>())
+            .map_err(|error| error.to_string())?,
     };
     Ok(TreeEvent::ApprovalRequested {
         node: node.id(),

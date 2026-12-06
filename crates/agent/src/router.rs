@@ -1,22 +1,16 @@
 use super::error::{CoreError, Result};
 use super::jobs::{Job, model::ModelJob, toolcall::ToolCallJob};
 use super::tree::plan::{Input, Plan, Spawn, Step};
+use crate::context::{Context, Contexts};
 use crate::tools::{self, MODEL_SOURCE, ModelTool, Tool, ToolArg, ToolHost, ToolId};
 use ai::{Content, Message, Tools};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-#[derive(Clone)]
-pub struct Resource {
-    pub source: String,
-    pub content: String,
-}
-
 #[derive(Clone, Default)]
 pub struct Router {
     models: BTreeMap<String, ModelTool>,
-    resources: BTreeMap<String, Vec<Resource>>,
     tool_host: BTreeMap<String, Arc<dyn ToolHost>>,
 }
 
@@ -52,10 +46,6 @@ impl Router {
                 tools::declaration(host.source(), &tools)
             }))
             .collect()
-    }
-
-    pub fn resources(&self) -> impl Iterator<Item = &Resource> {
-        self.resources.values().flatten()
     }
 
     pub(crate) fn plan(&self, message: &Message) -> Plan {
@@ -163,10 +153,10 @@ impl Router {
         tool_name: &str,
         call_id: Option<&str>,
         params: Option<&Value>,
-        task_pending: &[Message],
-        contexts: &[Message],
+        contexts: Arc<Contexts>,
+        task_pending: &[Context],
     ) -> Result<Box<dyn Job>> {
-        if task_pending.is_empty() && params.is_none() {
+        if params.is_none() && !task_pending.iter().any(Context::is_message) {
             return Err(CoreError::Denied("input content is empty".into()));
         }
         let id = ToolId::from_name(tool_name)
@@ -184,8 +174,8 @@ impl Router {
                 )));
             }
             return Ok(Box::new(ModelJob::new(
-                task_pending,
                 contexts,
+                task_pending.to_vec(),
                 model.clone(),
                 Arc::clone(self),
             )));

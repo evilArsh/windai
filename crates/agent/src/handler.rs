@@ -55,6 +55,13 @@ impl AgentHandle {
             .map_err(|_| CoreError::Closed)
     }
 
+    pub async fn append_prompt(&self, node: Option<NodeId>, prompt: Message) -> Result<()> {
+        self.event_tx
+            .send(Event::AppendPrompt { node, prompt })
+            .await
+            .map_err(|_| CoreError::Closed)
+    }
+
     pub async fn cancel(&self, node: NodeId) -> Result<()> {
         self.event_tx
             .send(Event::Abort { node })
@@ -263,8 +270,8 @@ impl Agent {
             tool,
             node.call_id(),
             node.call_params(),
+            node.share_contexts(),
             node.task_pending(),
-            node.contexts(),
         ) {
             Ok(task) => {
                 self.job.dispatch(ctx, task);

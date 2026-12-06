@@ -70,6 +70,11 @@ pub fn user(text: &str) -> Message {
     Message::new(Role::User, vec![Content::new_text(text)])
 }
 
+/// 一条系统消息
+pub fn system(text: &str) -> Message {
+    Message::new(Role::System, vec![Content::new_text(text)])
+}
+
 fn adapter(key: &str) -> AdapterType {
     match AdapterType::from_str(env(key).to_ascii_lowercase().as_str()) {
         Ok(adapter) => adapter,

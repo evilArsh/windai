@@ -1,14 +1,14 @@
 use super::{Job, TaskContext};
 use crate::block::{BlockAbsorb, BlockDelta};
+use crate::context::{Context, Contexts};
 use crate::error::Result;
 use crate::jobs::Lines;
-use crate::router::{Resource, Router};
+use crate::router::Router;
 use crate::rule::{apply_rules_to_body, rules_of};
 use crate::tree::event::Event;
-use ai::{Chunk, Content, Message, Model, ProviderError, Role, adapter_of, once, once_stream};
+use ai::{Chunk, Message, Model, ProviderError, Role, adapter_of, once, once_stream};
 use async_stream::try_stream;
 use futures::stream::{BoxStream, Stream, StreamExt, iter};
-use rule::RuleSet;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,27 +25,22 @@ enum ModelEvent {
 
 pub struct ModelJob {
     model: Model,
-    input: Vec<Message>,
-    contexts: Vec<Message>,
+    contexts: Arc<Contexts>,
+    task_pending: Vec<Context>,
     router: Arc<Router>,
-    rules: Option<RuleSet>,
-}
-
-fn system_message<'a>(resources: impl Iterator<Item = &'a Resource>) -> Option<Message> {
-    let text = resources
-        .map(|resource| resource.content.to_owned())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    (!text.is_empty()).then(|| Message::new(Role::System, vec![Content::new_text(text)]))
 }
 
 impl ModelJob {
-    pub fn new(input: &[Message], contexts: &[Message], model: Model, router: Arc<Router>) -> Self {
+    pub fn new(
+        contexts: Arc<Contexts>,
+        task_pending: Vec<Context>,
+        model: Model,
+        router: Arc<Router>,
+    ) -> Self {
         Self {
-            input: input.to_vec(),
-            contexts: contexts.to_vec(),
-            rules: rules_of(&model),
             model,
+            contexts,
+            task_pending,
             router,
         }
     }
@@ -63,17 +58,18 @@ impl ModelJob {
         let streaming = self.streaming();
         let Self {
             model,
-            mut input,
-            mut contexts,
+            contexts,
+            task_pending,
             router,
-            rules,
         } = self;
         let adapter = adapter_of(model.adapter);
+        let rules = rules_of(&model);
+        let messages = contexts.render(&task_pending);
         log::debug!(
             "[ModelJob] adapter={}\n{}\n\n{}\n\n",
             model,
             adapter.kind(),
-            Lines(input.last().map(slice::from_ref).unwrap_or_default())
+            Lines(messages.last().map(slice::from_ref).unwrap_or_default())
         );
         let mut absorber = BlockAbsorb::new(Role::Assistant);
         let mut pending = Vec::new();
@@ -87,11 +83,10 @@ impl ModelJob {
             }
             let tools = router.tools();
             log::debug!("[ModelTask] tools=\n{}", Lines(&tools));
-            contexts.append(&mut input);
             let mut body = adapter
                 .body(
                     &model,
-                    &contexts,
+                    &messages,
                     (!tools.is_empty()).then_some(tools.as_slice()),
                 )
                 .await?;
@@ -153,23 +148,10 @@ impl ModelJob {
 
 #[async_trait::async_trait]
 impl Job for ModelJob {
-    async fn run(mut self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
+    async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
         let node = ctx.node;
         let job = ctx.job;
         let router = self.router.clone();
-
-        // todo 需要一个机制, 让首次注入系统消息成为一种普通情况,而不是一个if特例
-        let input = if self.contexts.is_empty()
-            && self.model.adapter.is_llm()
-            && let Some(system) = system_message(router.resources())
-        {
-            self.input.insert(0, system);
-            // todo 上下文和input修改链 chain 调用, mod scripts ?
-            // 资源更新了,skills/prompt 删除了,新增了 怎么通知? 在User层发送 <system-reminder>
-            Some(self.input.clone())
-        } else {
-            None
-        };
 
         let mut events = Box::pin(self.run_inner(ctx));
         while let Some(event) = events.next().await {
@@ -182,7 +164,7 @@ impl Job for ModelJob {
                             job,
                             result,
                             plan,
-                            input,
+                            input: None,
                         })
                         .await;
                     return;
