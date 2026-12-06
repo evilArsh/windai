@@ -130,7 +130,7 @@ impl Default for RuleSet {
 /// ]
 ///  ```
 #[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 enum RawOp {
     Set {
         path: String,

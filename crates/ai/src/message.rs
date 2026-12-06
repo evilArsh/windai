@@ -40,6 +40,24 @@ pub enum Role {
     Developer,
 }
 
+impl Role {
+    pub fn is_system(self) -> bool {
+        matches!(self, Self::System)
+    }
+    pub fn is_user(self) -> bool {
+        matches!(self, Self::User)
+    }
+    pub fn is_assistant(self) -> bool {
+        matches!(self, Self::Assistant)
+    }
+    pub fn is_tool(self) -> bool {
+        matches!(self, Self::Tool)
+    }
+    pub fn is_developer(self) -> bool {
+        matches!(self, Self::Developer)
+    }
+}
+
 /// A message content block; the `kind` tag selects the variant.
 #[derive(
     Debug, Clone, PartialEq, Serialize, Deserialize, strum::AsRefStr, schemars::JsonSchema,
