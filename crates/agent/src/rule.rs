@@ -22,9 +22,13 @@ pub(crate) fn apply_rules(
     rules.apply(body, context).map_err(denied)
 }
 
-pub(crate) fn apply_rules_to_body(rules: &RuleSet, model: &Model, body: &mut Body) -> Result<()> {
+pub(crate) fn apply_rules_to_body(
+    rules: &RuleSet,
+    context: &EvalContext,
+    body: &mut Body,
+) -> Result<()> {
     if let Body::Json(value) = body {
-        apply_rules(rules, value, &context_of(model))?;
+        apply_rules(rules, value, context)?;
     }
     Ok(())
 }

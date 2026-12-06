@@ -198,8 +198,8 @@ impl Tree {
         current.archive_task_pending();
         current.push_task_pending(Context::message(result));
         current.set_job(None);
-        current.set_phase(Phase::Awaiting);
         current.set_error(None);
+        self.set_phase(node, Phase::Awaiting);
         let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
             node,
             to: Phase::Awaiting,
@@ -235,7 +235,8 @@ impl Tree {
         let Some(current) = self.node_mut(node) else {
             return Vec::new();
         };
-        current.finish_job(result, final_phase, error.clone());
+        current.finish_job(result, error.clone());
+        self.set_phase(node, final_phase);
         let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
             node,
             to: final_phase,
@@ -401,9 +402,9 @@ impl Tree {
         let job = self.next_job_id();
         if let Some(current) = self.node_mut(node) {
             current.set_job(Some(job));
-            current.set_phase(Phase::Running);
             current.set_error(None);
         }
+        self.set_phase(node, Phase::Running);
         vec![
             Effect::Publish(TreeEvent::PhaseChanged {
                 node,
@@ -463,7 +464,8 @@ impl Tree {
         }
         let output = node_output(current, "aborted".into());
         let job = current.job();
-        current.finish_job(output, Phase::Aborted, None);
+        current.finish_job(output, None);
+        self.set_phase(node, Phase::Aborted);
         let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
             node,
             to: Phase::Aborted,

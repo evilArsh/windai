@@ -224,7 +224,7 @@ impl Node {
         Some(result)
     }
 
-    pub(crate) fn finish_job(&mut self, output: Message, phase: Phase, error: Option<String>) {
+    pub(crate) fn finish_job(&mut self, output: Message, error: Option<String>) {
         self.archive_task_pending();
         self.push_context(Context::message(output.clone()));
         let request = self.call_params.take().is_some();
@@ -241,7 +241,6 @@ impl Node {
                 output
             });
         }
-        self.phase = phase;
         self.job = None;
         self.error = error;
     }

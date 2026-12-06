@@ -3,10 +3,10 @@ use crate::block::{BlockAbsorb, BlockDelta};
 use crate::context::{Context, Contexts};
 use crate::error::Result;
 use crate::jobs::Lines;
-use crate::router::Router;
-use crate::rule::{apply_rules_to_body, rules_of};
+use crate::router::{RegisteredModel, Router};
+use crate::rule::apply_rules_to_body;
 use crate::tree::event::Event;
-use ai::{Chunk, Message, Model, ProviderError, Role, adapter_of, once, once_stream};
+use ai::{Chunk, Message, ProviderError, Role, adapter_of, once, once_stream};
 use async_stream::try_stream;
 use futures::stream::{BoxStream, Stream, StreamExt, iter};
 use serde_json::Value;
@@ -24,7 +24,7 @@ enum ModelEvent {
 }
 
 pub struct ModelJob {
-    model: Model,
+    registered: Arc<RegisteredModel>,
     contexts: Arc<Contexts>,
     task_pending: Vec<Context>,
     router: Arc<Router>,
@@ -34,11 +34,11 @@ impl ModelJob {
     pub fn new(
         contexts: Arc<Contexts>,
         task_pending: Vec<Context>,
-        model: Model,
+        registered: Arc<RegisteredModel>,
         router: Arc<Router>,
     ) -> Self {
         Self {
-            model,
+            registered,
             contexts,
             task_pending,
             router,
@@ -46,7 +46,8 @@ impl ModelJob {
     }
 
     fn streaming(&self) -> bool {
-        self.model
+        self.registered
+            .model()
             .config
             .as_ref()
             .and_then(|config| config.get("stream"))
@@ -57,17 +58,16 @@ impl ModelJob {
     fn run_inner(self, ctx: TaskContext) -> impl Stream<Item = Result<ModelEvent>> + Send {
         let streaming = self.streaming();
         let Self {
-            model,
+            registered,
             contexts,
             task_pending,
             router,
         } = self;
-        let adapter = adapter_of(model.adapter);
-        let rules = rules_of(&model);
+        let adapter = adapter_of(registered.model().adapter);
         let messages = contexts.render(&task_pending);
         log::debug!(
             "[ModelJob] adapter={}\n{}\n\n{}\n\n",
-            model,
+            registered.model(),
             adapter.kind(),
             Lines(messages.last().map(slice::from_ref).unwrap_or_default())
         );
@@ -83,15 +83,16 @@ impl ModelJob {
             }
             let tools = router.tools();
             log::debug!("[ModelTask] tools=\n{}", Lines(&tools));
+            let model = registered.model();
             let mut body = adapter
                 .body(
-                    &model,
+                    model,
                     &messages,
                     (!tools.is_empty()).then_some(tools.as_slice()),
                 )
                 .await?;
-            if let Some(rules) = rules {
-                apply_rules_to_body(&rules, &model, &mut body)?;
+            if let Some(rules) = registered.rules() {
+                apply_rules_to_body(rules, registered.context(), &mut body)?;
             }
             let mut chunks: BoxStream<'_, std::result::Result<Chunk, ProviderError>> = if streaming {
                 let chunks = tokio::select! {
@@ -100,7 +101,7 @@ impl ModelJob {
                         yield ModelEvent::Finish(absorber.finish().into());
                         return
                     },
-                    chunks = once_stream(adapter.as_ref(), &model, body) => chunks,
+                    chunks = once_stream(adapter.as_ref(), model, body) => chunks,
                 };
                 chunks?
             } else {
@@ -110,7 +111,7 @@ impl ModelJob {
                         yield ModelEvent::Finish(absorber.finish().into());
                         return
                     },
-                    message = once(adapter.as_ref(), &model, body) => message,
+                    message = once(adapter.as_ref(), model, body) => message,
                 };
                 iter([Ok(Chunk::Full(message?)), Ok(Chunk::Done)]).boxed()
             };

@@ -13,6 +13,8 @@ const NAME_MAX: usize = 64;
 
 static COMMON_SCHEMA: LazyLock<Schema> = LazyLock::new(|| schema_for!(ToolArg));
 
+static INPUT_SCHEMA: LazyLock<Schema> = LazyLock::new(Content::input_schema);
+
 pub const SEPARATOR: &str = "_m_";
 
 // pub struct CallCtx {
@@ -88,7 +90,7 @@ pub struct ModelTool {
 
 impl ModelTool {
     pub fn as_tool(&self) -> Tool {
-        let mut input = Content::input_schema();
+        let mut input = INPUT_SCHEMA.clone();
         input.insert("minItems".into(), Value::from(1));
         Tool {
             name: self.name.clone(),
@@ -168,16 +170,6 @@ pub fn declaration(source: &str, tools: &[Tool]) -> Vec<Tools> {
             }))
         })
         .collect()
-}
-
-pub fn validate(name: &str, params: &Value, schema: Option<&Schema>) -> Result<()> {
-    let Some(schema) = schema else {
-        return Ok(());
-    };
-    jsonschema::validator_for(schema.as_value())
-        .map_err(|error| CoreError::Denied(format!("invalid tool schema for {}: {error}", name)))?
-        .validate(params)
-        .map_err(|error| CoreError::Denied(format!("invalid tool params: {error}")))
 }
 
 /// How the tool call runs

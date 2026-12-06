@@ -19,6 +19,8 @@ pub struct Tree {
     root: Option<NodeId>,
     node_seq: NodeId,
     job_seq: JobId,
+    /// 非终止节点数
+    active: usize,
 }
 
 impl Default for Tree {
@@ -34,6 +36,7 @@ impl Tree {
             root: None,
             job_seq: 0,
             node_seq: 0,
+            active: 0,
         }
     }
 
@@ -50,6 +53,21 @@ impl Tree {
         self.nodes.get_mut(&id)
     }
 
+    pub(crate) fn set_phase(&mut self, node: NodeId, phase: Phase) {
+        let Some(current) = self.nodes.get_mut(&node) else {
+            return;
+        };
+        match (current.phase().is_terminal(), phase.is_terminal()) {
+            (false, true) => {
+                debug_assert!(self.active > 0, "active node count underflow");
+                self.active -= 1;
+            }
+            (true, false) => self.active += 1,
+            _ => (),
+        }
+        current.set_phase(phase);
+    }
+
     pub fn root(&self) -> Option<NodeId> {
         self.root
     }
@@ -59,7 +77,15 @@ impl Tree {
     }
 
     pub fn is_quiescent(&self) -> bool {
-        self.nodes().all(|node| node.phase().is_terminal())
+        debug_assert_eq!(
+            self.active,
+            self.nodes
+                .values()
+                .filter(|node| !node.phase().is_terminal())
+                .count(),
+            "active node count drifted"
+        );
+        self.active == 0
     }
 
     /// 后台节点以外的全部同步子节点
@@ -145,6 +171,9 @@ impl Tree {
             _ => (),
         }
         self.nodes.insert(node_id, node);
+        if !phase.is_terminal() {
+            self.active += 1;
+        }
         match parent {
             Some(parent_id) => {
                 if let Some(parent) = self.nodes.get_mut(&parent_id) {
@@ -175,6 +204,11 @@ impl Tree {
                 self.root = Some(id);
             }
         }
+        self.active = self
+            .nodes
+            .values()
+            .filter(|node| !node.phase().is_terminal())
+            .count();
     }
 
     pub(crate) fn next_job_id(&mut self) -> JobId {

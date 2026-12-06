@@ -2,16 +2,52 @@ use super::error::{CoreError, Result};
 use super::jobs::{Job, model::ModelJob, toolcall::ToolCallJob};
 use super::tree::plan::{Input, Plan, Spawn, Step};
 use crate::context::{Context, Contexts};
+use crate::rule::{context_of, rules_of};
 use crate::tools::{self, MODEL_SOURCE, ModelTool, Tool, ToolArg, ToolHost, ToolId};
-use ai::{Content, Message, Tools};
+use ai::{Content, Message, Model, Tools};
+use jsonschema::Validator;
+use rule::{EvalContext, RuleSet};
 use serde_json::Value;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+/// 注册的模型与注册时编译好的规则
+pub(crate) struct RegisteredModel {
+    tool: ModelTool,
+    rules: Option<Arc<RuleSet>>,
+    context: Arc<EvalContext>,
+}
+
+impl RegisteredModel {
+    pub(crate) fn tool(&self) -> &ModelTool {
+        &self.tool
+    }
+
+    pub(crate) fn model(&self) -> &Model {
+        &self.tool.model
+    }
+
+    pub(crate) fn rules(&self) -> Option<&RuleSet> {
+        self.rules.as_deref()
+    }
+
+    pub(crate) fn context(&self) -> &EvalContext {
+        &self.context
+    }
+}
+
+struct CompiledValidator {
+    schema: Value,
+    validator: Arc<Validator>,
+}
+
+type Validators = Arc<Mutex<HashMap<String, CompiledValidator>>>;
 
 #[derive(Clone, Default)]
 pub struct Router {
-    models: BTreeMap<String, ModelTool>,
+    models: BTreeMap<String, Arc<RegisteredModel>>,
     tool_host: BTreeMap<String, Arc<dyn ToolHost>>,
+    validators: Validators,
 }
 
 impl Router {
@@ -21,10 +57,15 @@ impl Router {
 
     pub fn model(&mut self, model: ModelTool) -> Result<&mut Self> {
         let name = model.name.clone();
-        if self.models.contains_key(&model.name) {
+        if self.models.contains_key(&name) {
             return Err(CoreError::ToolNameConflict { name });
         }
-        self.models.insert(name, model);
+        let registered = RegisteredModel {
+            rules: rules_of(&model.model).map(Arc::new),
+            context: Arc::new(context_of(&model.model)),
+            tool: model,
+        };
+        self.models.insert(name, Arc::new(registered));
         Ok(self)
     }
 
@@ -38,7 +79,11 @@ impl Router {
     }
 
     pub fn tools(&self) -> Vec<Tools> {
-        let models: Vec<Tool> = self.models.values().map(ModelTool::as_tool).collect();
+        let models: Vec<Tool> = self
+            .models
+            .values()
+            .map(|registered| registered.tool().as_tool())
+            .collect();
         tools::declaration(MODEL_SOURCE, &models)
             .into_iter()
             .chain(self.tool_host.values().flat_map(|host| {
@@ -99,7 +144,7 @@ impl Router {
         let input = if id.source() == MODEL_SOURCE {
             Input::Content(content_input(arg.params)?)
         } else {
-            tools::validate(tool, &arg.params, declared.input.as_ref())?;
+            self.validate_params(&id, &declared, &arg.params)?;
             Input::Args(arg.params)
         };
         Ok(Step::Spawn(Spawn {
@@ -114,7 +159,9 @@ impl Router {
 
     fn tool_of(&self, id: &ToolId) -> Option<Tool> {
         if id.source() == MODEL_SOURCE {
-            self.models.get(id.name()).map(ModelTool::as_tool)
+            self.models
+                .get(id.name())
+                .map(|registered| registered.tool().as_tool())
         } else {
             self.host(id.source())?
                 .list_tools()
@@ -123,12 +170,53 @@ impl Router {
         }
     }
 
+    /// 按声明的 schema 缓存, 内容变化时重新编译
+    fn validator(&self, name: &str, schema: &Value) -> Result<Arc<Validator>> {
+        let cached = {
+            let validators = self
+                .validators
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            validators
+                .get(name)
+                .filter(|compiled| compiled.schema == *schema)
+                .map(|compiled| Arc::clone(&compiled.validator))
+        };
+        if let Some(validator) = cached {
+            return Ok(validator);
+        }
+        let validator = Arc::new(jsonschema::validator_for(schema).map_err(|error| {
+            CoreError::Denied(format!("invalid tool schema for {name}: {error}"))
+        })?);
+        self.validators
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                name.to_owned(),
+                CompiledValidator {
+                    schema: schema.clone(),
+                    validator: Arc::clone(&validator),
+                },
+            );
+        Ok(validator)
+    }
+
+    fn validate_params(&self, id: &ToolId, tool: &Tool, params: &Value) -> Result<()> {
+        let Some(schema) = tool.input.as_ref() else {
+            return Ok(());
+        };
+        let name = id.unique_name()?;
+        self.validator(&name, schema.as_value())?
+            .validate(params)
+            .map_err(|error| CoreError::Denied(format!("invalid tool params: {error}")))
+    }
+
     /// pick a default LLM model as tool,
     /// otherwise another no-LLM model, or None if no model
     pub(crate) fn pick_model_tool(&self) -> Option<String> {
         let mut fallback = None;
-        for model in self.models.values() {
-            let id = ToolId::new(&model.name, MODEL_SOURCE);
+        for registered in self.models.values() {
+            let id = ToolId::new(&registered.tool().name, MODEL_SOURCE);
             let name = match id.unique_name() {
                 Ok(name) => name,
                 Err(error) => {
@@ -136,7 +224,7 @@ impl Router {
                     continue;
                 }
             };
-            if model.model.adapter.is_llm() {
+            if registered.model().adapter.is_llm() {
                 return Some(name);
             }
             fallback.get_or_insert(name);
@@ -163,11 +251,10 @@ impl Router {
             .filter(|id| id.is_valid())
             .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool_name}")))?;
         if id.source() == MODEL_SOURCE {
-            let model = &self
+            let model = self
                 .models
                 .get(id.name())
-                .ok_or_else(|| CoreError::Denied(format!("unknown model: {tool_name}")))?
-                .model;
+                .ok_or_else(|| CoreError::Denied(format!("unknown model: {tool_name}")))?;
             if params.is_some() {
                 return Err(CoreError::Denied(format!(
                     "tool request cannot launch model {tool_name}"
@@ -176,7 +263,7 @@ impl Router {
             return Ok(Box::new(ModelJob::new(
                 contexts,
                 task_pending.to_vec(),
-                model.clone(),
+                Arc::clone(model),
                 Arc::clone(self),
             )));
         }
@@ -192,7 +279,7 @@ impl Router {
             call_id.ok_or_else(|| CoreError::Denied(format!("missing call_id for {tool_name}")))?;
         let params =
             params.ok_or_else(|| CoreError::Denied(format!("missing params for {tool_name}")))?;
-        tools::validate(tool_name, params, tool.input.as_ref())?;
+        self.validate_params(&id, &tool, params)?;
         Ok(Box::new(ToolCallJob::new(
             call_id.to_owned(),
             id.name().to_owned(),
