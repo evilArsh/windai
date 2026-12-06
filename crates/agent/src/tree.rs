@@ -8,7 +8,7 @@ use crate::context::Context;
 use ai::{Message, Role};
 pub use phase::Phase;
 use plan::Input;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 pub type NodeId = i64;
 pub type JobId = i64;
 
@@ -159,9 +159,7 @@ impl Tree {
         node.set_detached(detached);
         node.set_delivered(parent.is_none());
         if fork && let Some(parent) = parent.and_then(|parent| self.nodes.get(&parent)) {
-            for context in parent.contexts().entries() {
-                node.push_context(context.clone());
-            }
+            node.replace_contexts(Arc::new(parent.contexts().to_owned()));
         }
         match input {
             Some(Input::Args(params)) => node.set_call_params(Some(params)),

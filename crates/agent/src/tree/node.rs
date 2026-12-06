@@ -185,6 +185,10 @@ impl Node {
         Arc::make_mut(&mut self.contexts).extend(task_pending);
     }
 
+    pub(crate) fn replace_contexts(&mut self, contexts: Arc<Contexts>) {
+        self.contexts = contexts
+    }
+
     pub(crate) fn push_context(&mut self, context: Context) {
         Arc::make_mut(&mut self.contexts).push(context);
     }
