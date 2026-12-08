@@ -452,6 +452,7 @@ mod tests {
     fn model() -> Model {
         Model::new(
             "gpt-5.4",
+            "gpt-5.4",
             AdapterType::OpenAIResponses,
             "https://api.openai.com",
             "sk-test",

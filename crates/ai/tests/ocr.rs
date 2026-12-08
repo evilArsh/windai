@@ -37,7 +37,13 @@ fn scan(dir: &Path) -> Content {
 fn model(server: &Server, endpoint: Option<&str>, api_key: &str) -> Model {
     Model {
         endpoint: endpoint.map(str::to_string),
-        ..Model::new("ocr", AdapterType::DeepSeekOcr, server.base_url(), api_key)
+        ..Model::new(
+            "ocr",
+            "ocr",
+            AdapterType::DeepSeekOcr,
+            server.base_url(),
+            api_key,
+        )
     }
 }
 

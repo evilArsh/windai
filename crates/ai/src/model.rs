@@ -7,7 +7,9 @@ const MASK: &str = "******";
 
 #[derive(Clone, Serialize)]
 pub struct Model {
+    /// model's unique name
     pub name: String,
+    pub description: String,
     pub adapter: AdapterType,
     pub base_url: String,
     #[serde(skip)]
@@ -25,12 +27,14 @@ pub struct Model {
 impl Model {
     pub fn new(
         name: impl Into<String>,
+        description: impl Into<String>,
         adapter: AdapterType,
         base_url: impl Into<String>,
         api_key: impl Into<String>,
     ) -> Self {
         Self {
             name: name.into(),
+            description: description.into(),
             adapter,
             base_url: base_url.into(),
             api_key: api_key.into(),
@@ -45,6 +49,7 @@ impl fmt::Debug for Model {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Model")
             .field("name", &self.name)
+            .field("description", &self.description)
             .field("adapter", &self.adapter)
             .field("base_url", &self.base_url)
             .field("api_key", &MASK)
