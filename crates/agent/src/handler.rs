@@ -1,42 +1,32 @@
+use crate::context::Context;
 use crate::error::{CoreError, Result};
 use crate::jobs::{JobDispatcher, TaskContext};
 use crate::router::Router;
-use crate::tree::event::{Effect, Event, TreeEvent};
-use crate::tree::{JobId, Node, NodeId, Tree};
+use crate::tree::event::{Effect, Event};
+use crate::tree::{JobId, NodeId, Spawn, Tree};
 use ai::{Content, Message};
+use serde_json::Value;
+use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 /// 事件循环最多积压的事件数
 const EVENT_CAPACITY: usize = 1024;
 
-/// 订阅者最多滞留的事件数
+/// 订阅者最多滞留的日志数
 const SUBSCRIBER_CAPACITY: usize = 256;
-
-/// 控制指令最多积压的数量
-const COMMAND_CAPACITY: usize = 16;
-
-type Ack = oneshot::Sender<Result<()>>;
-
-/// Agent 级指令, 不经过树的事件处理
-enum Command {
-    /// 覆盖全部节点
-    Restore(Vec<Node>),
-}
 
 #[derive(Clone)]
 pub struct AgentHandle {
     event_tx: mpsc::Sender<Event>,
-    command_tx: mpsc::Sender<(Command, Ack)>,
-    // 对外事件广播给订阅者
-    tree_tx: broadcast::Sender<TreeEvent>,
+    events: broadcast::Sender<Context>,
     cancel: CancellationToken,
 }
 
 impl AgentHandle {
-    pub fn subscribe(&self) -> broadcast::Receiver<TreeEvent> {
-        self.tree_tx.subscribe()
+    pub fn subscribe(&self) -> broadcast::Receiver<Context> {
+        self.events.subscribe()
     }
 
     pub async fn enqueue(&self, node: Option<NodeId>, input: Message) -> Result<()> {
@@ -69,11 +59,6 @@ impl AgentHandle {
             .map_err(|_| CoreError::Closed)
     }
 
-    /// 仅当树静止时覆盖全部节点
-    pub async fn restore(&self, nodes: Vec<Node>) -> Result<()> {
-        self.send_command(Command::Restore(nodes)).await
-    }
-
     pub async fn approve(&self, node: NodeId, call_id: impl Into<String>) -> Result<()> {
         self.event_tx
             .send(Event::Approve {
@@ -100,15 +85,6 @@ impl AgentHandle {
             .map_err(|_| CoreError::Closed)
     }
 
-    async fn send_command(&self, command: Command) -> Result<()> {
-        let (reply, ack) = oneshot::channel();
-        self.command_tx
-            .send((command, reply))
-            .await
-            .map_err(|_| CoreError::Closed)?;
-        ack.await.map_err(|_| CoreError::Closed)?
-    }
-
     pub fn shutdown(&self) {
         self.cancel.cancel();
     }
@@ -121,13 +97,13 @@ impl AgentHandle {
 pub struct AgentOptions {
     pub cancel: CancellationToken,
     pub router: Router,
+    /// 会话 jsonl 路径
+    pub session: PathBuf,
 }
 
 pub struct Agent {
     tree: Tree,
     event_rx: mpsc::Receiver<Event>,
-    command_rx: mpsc::Receiver<(Command, Ack)>,
-    tree_tx: broadcast::Sender<TreeEvent>,
     cancel: CancellationToken,
     job: JobDispatcher,
     router: Arc<Router>,
@@ -136,25 +112,19 @@ pub struct Agent {
 impl Agent {
     pub fn new(options: AgentOptions) -> (Self, AgentHandle) {
         let (event_tx, event_rx) = mpsc::channel(EVENT_CAPACITY);
-        let (command_tx, command_rx) = mpsc::channel(COMMAND_CAPACITY);
-        let (tree_tx, _) = broadcast::channel(SUBSCRIBER_CAPACITY);
+        let (events, _) = broadcast::channel(SUBSCRIBER_CAPACITY);
         let handle = AgentHandle {
             event_tx: event_tx.clone(),
-            command_tx,
-            tree_tx: tree_tx.clone(),
+            events: events.clone(),
             cancel: options.cancel.clone(),
         };
-
         let agent = Self {
-            tree: Tree::new(),
+            tree: Tree::open(&options.session, events),
             event_rx,
-            command_rx,
-            tree_tx,
             cancel: options.cancel,
             job: JobDispatcher::new(event_tx),
             router: Arc::new(options.router),
         };
-
         (agent, handle)
     }
 
@@ -169,34 +139,13 @@ impl Agent {
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => break,
-                Some((command, reply)) = self.command_rx.recv() => {
-                    let result = self.handle_command(command);
-                    let _ = reply.send(result);
-                }
                 event = self.event_rx.recv() => match event {
-                    Some(event) => {
-                        self.apply(event);
-                    }
+                    Some(event) => self.apply(event),
                     None => break,
                 },
             }
         }
         self.job.shutdown();
-    }
-
-    fn handle_command(&mut self, command: Command) -> Result<()> {
-        match command {
-            Command::Restore(nodes) => {
-                if !self.tree.is_quiescent() {
-                    return Err(CoreError::Denied("tree is not quiescent".to_string()));
-                }
-                self.tree.restore(nodes);
-                for node in self.tree.all_node_ids() {
-                    self.apply(Event::Recovered { node });
-                }
-                Ok(())
-            }
-        }
     }
 
     fn apply(&mut self, event: Event) {
@@ -206,28 +155,18 @@ impl Agent {
                 stack.pop();
                 continue;
             };
-            let events = self.execute(effect);
-            for event in events.into_iter().rev() {
-                stack.push(self.tree.reduce(event).into_iter());
+            match effect {
+                Effect::Launch { node, params } => {
+                    for event in self.launch(node, params) {
+                        stack.push(self.tree.reduce(event).into_iter());
+                    }
+                }
+                Effect::Stop { node, job } => self.job.stop(node, job),
             }
         }
     }
 
-    fn execute(&mut self, effect: Effect) -> Vec<Event> {
-        match effect {
-            Effect::Publish(event) => {
-                self.publish(event);
-                Vec::new()
-            }
-            Effect::Launch { node } => self.launch(node),
-            Effect::Stop { node, job } => {
-                self.job.stop(node, job);
-                Vec::new()
-            }
-        }
-    }
-
-    fn launch(&mut self, node_id: NodeId) -> Vec<Event> {
+    fn launch(&mut self, node_id: NodeId, params: Option<Value>) -> Vec<Event> {
         let Some(node) = self.tree.node(node_id) else {
             log::error!("Launch failed, node {node_id} not found");
             return vec![];
@@ -240,18 +179,13 @@ impl Agent {
             );
         };
 
-        let tool = match node.tool() {
-            Some(tool) => tool,
+        let tool = match node.spawn().map(Spawn::tool) {
+            Some(tool) => tool.to_owned(),
             None => {
                 let Some(tool) = self.router.pick_model_tool() else {
                     return failed(node_id, Some(job_id), "no model can serve the node");
                 };
-                if let Some(node) = self.tree.node_mut(node_id) {
-                    node.set_tool(Some(tool));
-                }
-                let Some(tool) = self.tree.node(node_id).and_then(Node::tool) else {
-                    return vec![];
-                };
+                self.tree.select(node_id, tool.clone());
                 tool
             }
         };
@@ -264,39 +198,19 @@ impl Agent {
             job: job_id,
             cancel: self.cancel.child_token(),
         };
-        log::debug!("[Agent Launch] {}", node);
+        log::debug!("[Agent Launch] {node}");
 
-        match self.router.build(
-            tool,
-            node.call_id(),
-            node.call_params(),
-            node.share_contexts(),
-            node.task_pending(),
-        ) {
+        let call_id = node.spawn().and_then(Spawn::call_id);
+        match self
+            .router
+            .build(&tool, call_id, params.as_ref(), node.share_contexts())
+        {
             Ok(task) => {
                 self.job.dispatch(ctx, task);
                 vec![]
             }
             Err(error) => failed(node_id, Some(job_id), error.to_string()),
         }
-    }
-
-    fn publish(&self, event: TreeEvent) {
-        if self.tree_tx.receiver_count() > 0
-            && let TreeEvent::PhaseChanged { node, to, .. } = &event
-            && to.is_terminal()
-            && let Some(content) = self.tree.node(*node).and_then(Node::output)
-        {
-            self.notify(TreeEvent::Done {
-                node: *node,
-                content: content.clone(),
-            });
-        }
-        self.notify(event);
-    }
-
-    fn notify(&self, event: TreeEvent) {
-        let _ = self.tree_tx.send(event);
     }
 }
 

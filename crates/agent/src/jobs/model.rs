@@ -1,6 +1,6 @@
 use super::{Job, TaskContext};
 use crate::block::{BlockAbsorb, BlockDelta};
-use crate::context::{Context, Contexts};
+use crate::context::Contexts;
 use crate::error::Result;
 use crate::jobs::Lines;
 use crate::router::{RegisteredModel, Router};
@@ -26,21 +26,18 @@ enum ModelEvent {
 pub struct ModelJob {
     registered: Arc<RegisteredModel>,
     contexts: Arc<Contexts>,
-    task_pending: Vec<Context>,
     router: Arc<Router>,
 }
 
 impl ModelJob {
     pub fn new(
         contexts: Arc<Contexts>,
-        task_pending: Vec<Context>,
         registered: Arc<RegisteredModel>,
         router: Arc<Router>,
     ) -> Self {
         Self {
             registered,
             contexts,
-            task_pending,
             router,
         }
     }
@@ -60,11 +57,10 @@ impl ModelJob {
         let Self {
             registered,
             contexts,
-            task_pending,
             router,
         } = self;
         let adapter = adapter_of(registered.model().adapter);
-        let messages = contexts.render(&task_pending);
+        let messages = contexts.render();
         log::debug!(
             "[ModelJob] adapter={}\n{}\n\n{}\n\n",
             registered.model(),
@@ -165,13 +161,12 @@ impl Job for ModelJob {
                             job,
                             result,
                             plan,
-                            input: None,
                         })
                         .await;
                     return;
                 }
                 Ok(ModelEvent::Block(delta)) => {
-                    let _ = event_tx.send(Event::Partial { node, job, delta }).await;
+                    let _ = event_tx.send(Event::Delta { node, job, delta }).await;
                 }
                 Err(err) => {
                     log::error!("[job] model run failed on node {node} job {job}: {err}");

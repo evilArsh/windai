@@ -1,7 +1,7 @@
 use agent::error::{CoreError, Result};
 use agent::tools::{Tool, ToolHost};
 use async_trait::async_trait;
-use schemars::{Schema, schema_for};
+use schemars::schema_for;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

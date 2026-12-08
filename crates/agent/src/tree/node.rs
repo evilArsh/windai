@@ -1,6 +1,7 @@
 use crate::context::{Context, Contexts};
-use ai::{Content, Message, Role};
-use serde::{Deserialize, Serialize};
+use ai::Content;
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Value;
 use std::fmt;
 use std::mem;
@@ -10,54 +11,141 @@ use super::JobId;
 use super::NodeId;
 use super::Phase;
 
+#[derive(Debug, Default)]
+pub struct Plan {
+    pub steps: Vec<Step>,
+}
+
+#[derive(Debug)]
+pub enum Step {
+    Spawn(Spawn),
+    Deny { call_id: String, reason: String },
+}
+
+impl Step {
+    pub fn call_id(&self) -> Option<&str> {
+        match self {
+            Self::Spawn(spawn) => spawn.call_id(),
+            Self::Deny { call_id, .. } => Some(call_id),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Spawn {
+    ModelRun(ModelRun),
+    ToolCall(ToolCall),
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(default)]
+pub struct ModelRun {
+    pub tool: String,
+    /// 模型调用能力可能以 tool_call 的方式承载
+    pub call_id: Option<String>,
+    pub input: Vec<Content>,
+    pub fork: bool,
+    pub detached: bool,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub tool: String,
+    pub call_id: String,
+    pub call_params: Option<Value>,
+    pub fork: bool,
+    pub detached: bool,
+    pub suspended: bool,
+}
+
+impl Spawn {
+    pub fn tool(&self) -> &str {
+        match self {
+            Self::ModelRun(run) => &run.tool,
+            Self::ToolCall(call) => &call.tool,
+        }
+    }
+
+    pub fn call_id(&self) -> Option<&str> {
+        match self {
+            Self::ModelRun(run) => run.call_id.as_deref(),
+            Self::ToolCall(call) => Some(&call.call_id),
+        }
+    }
+
+    pub fn is_call(&self) -> bool {
+        matches!(self, Self::ToolCall(_))
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        match self {
+            Self::ModelRun(_) => false,
+            Self::ToolCall(call) => call.suspended,
+        }
+    }
+
+    pub fn is_detached(&self) -> bool {
+        match self {
+            Self::ModelRun(run) => run.detached,
+            Self::ToolCall(call) => call.detached,
+        }
+    }
+
+    pub fn need_fork(&self) -> bool {
+        match self {
+            Self::ModelRun(run) => run.fork,
+            Self::ToolCall(call) => call.fork,
+        }
+    }
+
+    pub fn take_model_content(&mut self) -> Option<Vec<Content>> {
+        match self {
+            Self::ModelRun(run) => Some(mem::take(&mut run.input)),
+            Self::ToolCall(_) => None,
+        }
+    }
+
+    pub fn take_call_args(&mut self) -> Option<Value> {
+        match self {
+            Self::ToolCall(call) => call.call_params.take(),
+            Self::ModelRun(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct Node {
     id: NodeId,
     parent: Option<NodeId>,
     children: Vec<NodeId>,
     phase: Phase,
     job: Option<JobId>,
-    /// background node
-    detached: bool,
-    tool: Option<String>,
-    call_id: Option<String>,
-    call_params: Option<Value>,
-    /// In-flight task list.
-    ///
-    /// after task finished, all contents are moved to `contexts`.
-    task_pending: Vec<Context>,
-    /// Pending task list
-    ///
-    /// when starting a task, all contents are moved to `task_pending`
+    spawn: Option<Spawn>,
     pending: Vec<Context>,
-    /// 与在途请求共享, 写入时复制
     contexts: Arc<Contexts>,
-    result: Option<Message>,
-    /// The child node result is only fetched once by the parent node.
-    delivered: bool,
-    error: Option<String>,
+    logged: Option<bool>,
 }
 
 impl fmt::Display for Node {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "node #{} [{}] tool={} job={} parent={} detached={} children={} task_pending={} contexts={} pending={} result={} delivered={} error={} call_id={}",
+            "node #{} [{}] tool={} job={} parent={} detached={} children={} contexts={} pending={} logged={} call_id={}",
             self.id,
             self.phase,
-            self.tool.as_deref().unwrap_or("-"),
+            self.spawn().map(Spawn::tool).unwrap_or("-"),
             self.job.unwrap_or(-1),
             self.parent.unwrap_or(-1),
-            self.detached,
+            self.spawn().is_some_and(Spawn::is_detached),
             self.children.len(),
-            self.task_pending.len(),
             self.contexts.len(),
             self.pending.len(),
-            self.result.is_some(),
-            self.delivered,
-            self.error.as_deref().unwrap_or("-"),
-            self.call_id.as_deref().unwrap_or("-"),
+            match self.logged {
+                None => "pending",
+                Some(true) => "yes",
+                Some(false) => "no",
+            },
+            self.spawn().and_then(Spawn::call_id).unwrap_or("-"),
         )
     }
 }
@@ -84,10 +172,6 @@ impl Node {
         &self.children
     }
 
-    pub fn tool(&self) -> Option<&str> {
-        self.tool.as_deref()
-    }
-
     pub fn phase(&self) -> Phase {
         self.phase
     }
@@ -96,44 +180,24 @@ impl Node {
         self.job
     }
 
-    pub fn detached(&self) -> bool {
-        self.detached
-    }
-
-    pub fn call_id(&self) -> Option<&str> {
-        self.call_id.as_deref()
-    }
-
-    pub fn call_params(&self) -> Option<&Value> {
-        self.call_params.as_ref()
-    }
-
-    pub fn task_pending(&self) -> &[Context] {
-        &self.task_pending
+    pub fn spawn(&self) -> Option<&Spawn> {
+        self.spawn.as_ref()
     }
 
     pub fn contexts(&self) -> &Contexts {
         &self.contexts
     }
 
-    pub(crate) fn share_contexts(&self) -> Arc<Contexts> {
-        Arc::clone(&self.contexts)
-    }
-
     pub fn pending(&self) -> &[Context] {
         &self.pending
     }
 
-    pub fn result(&self) -> Option<&Message> {
-        self.result.as_ref()
+    pub fn logged(&self) -> Option<bool> {
+        self.logged
     }
 
-    pub fn delivered(&self) -> bool {
-        self.delivered
-    }
-
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+    pub(crate) fn share_contexts(&self) -> Arc<Contexts> {
+        Arc::clone(&self.contexts)
     }
 
     pub(crate) fn push_child(&mut self, child: NodeId) {
@@ -148,41 +212,25 @@ impl Node {
         self.job = job;
     }
 
-    pub(crate) fn set_tool(&mut self, tool: Option<String>) {
-        self.tool = tool;
+    pub(crate) fn set_tool(&mut self, tool: String) {
+        match &mut self.spawn {
+            Some(Spawn::ModelRun(run)) => run.tool = tool,
+            Some(Spawn::ToolCall(_)) => (),
+            None => {
+                self.spawn = Some(Spawn::ModelRun(ModelRun {
+                    tool,
+                    ..ModelRun::default()
+                }))
+            }
+        }
     }
 
-    pub(crate) fn set_detached(&mut self, detached: bool) {
-        self.detached = detached;
+    pub(crate) fn set_spawn(&mut self, spawn: Option<Spawn>) {
+        self.spawn = spawn;
     }
 
-    pub(crate) fn set_call_id(&mut self, call_id: Option<String>) {
-        self.call_id = call_id;
-    }
-
-    pub(crate) fn set_call_params(&mut self, call_params: Option<Value>) {
-        self.call_params = call_params;
-    }
-
-    pub(crate) fn set_delivered(&mut self, delivered: bool) {
-        self.delivered = delivered;
-    }
-
-    pub(crate) fn set_error(&mut self, error: Option<String>) {
-        self.error = error;
-    }
-
-    pub(crate) fn push_task_pending(&mut self, context: Context) {
-        self.task_pending.push(context);
-    }
-
-    pub(crate) fn replace_task_pending(&mut self, contexts: Vec<Context>) {
-        self.task_pending = contexts;
-    }
-
-    pub(crate) fn archive_task_pending(&mut self) {
-        let task_pending = mem::take(&mut self.task_pending);
-        Arc::make_mut(&mut self.contexts).extend(task_pending);
+    pub(crate) fn set_logged(&mut self, logged: Option<bool>) {
+        self.logged = logged;
     }
 
     pub(crate) fn replace_contexts(&mut self, contexts: Arc<Contexts>) {
@@ -193,6 +241,10 @@ impl Node {
         Arc::make_mut(&mut self.contexts).push(context);
     }
 
+    pub(crate) fn extend_contexts(&mut self, contexts: impl IntoIterator<Item = Context>) {
+        Arc::make_mut(&mut self.contexts).extend(contexts);
+    }
+
     pub(crate) fn push_pending(&mut self, context: Context) {
         self.pending.push(context);
     }
@@ -201,51 +253,11 @@ impl Node {
         mem::take(&mut self.pending)
     }
 
-    pub(crate) fn has_input(&self) -> bool {
-        self.call_params.is_some() || self.task_pending.iter().any(Context::is_message)
+    pub(crate) fn clear_pending(&mut self) {
+        self.pending.clear();
     }
 
-    pub(crate) fn set_result(&mut self, output: Message) {
-        self.result = Some(output);
-    }
-
-    /// 最近一次完成时归档的输出
-    /// todo 语义已经变了,contexts现在是日志事实,而不是llm上下文
-    pub fn output(&self) -> Option<&Message> {
-        if self.phase.is_terminal() {
-            self.contexts.last()
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn take_result(&mut self) -> Option<Message> {
-        if self.delivered {
-            return None;
-        }
-        let result = self.result.take()?;
-        self.delivered = true;
-        Some(result)
-    }
-
-    pub(crate) fn finish_job(&mut self, output: Message, error: Option<String>) {
-        self.archive_task_pending();
-        self.push_context(Context::message(output.clone()));
-        let request = self.call_params.take().is_some();
-
-        if !self.delivered && self.parent.is_some() {
-            self.set_result(if request {
-                output
-            } else if let Some(call_id) = &self.call_id {
-                Message::new(
-                    Role::Tool,
-                    vec![Content::new_tool_result(call_id, output.to_text().into())],
-                )
-            } else {
-                output
-            });
-        }
-        self.job = None;
-        self.error = error;
+    pub(crate) fn spawn_mut(&mut self) -> Option<&mut Spawn> {
+        self.spawn.as_mut()
     }
 }

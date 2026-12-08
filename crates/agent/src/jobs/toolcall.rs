@@ -45,7 +45,6 @@ impl ToolCallJob {
                     vec![Content::new_tool_result(call_id.as_str(), content)],
                 ),
                 plan: None,
-                input: None,
             };
         }
     }

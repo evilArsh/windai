@@ -3,6 +3,7 @@ use agent::router::Router;
 use agent::tools::ModelTool;
 use ai::{AdapterType, Content, Message, Model, Role};
 use serde_json::{Map, Value, json};
+use std::path::PathBuf;
 use std::str::FromStr;
 use tokio_util::sync::CancellationToken;
 
@@ -22,6 +23,7 @@ pub fn ds_llm_flow_router() -> Router {
             description: "DeepSeek LLM capability, support 1m contexts".into(),
             model: Model {
                 name: env("TEST_MODEL"),
+                description: "the chat model under test".into(),
                 adapter: adapter("TEST_ADAPTER"),
                 base_url: env("TEST_BASE_URL"),
                 api_key: env("TEST_KEY"),
@@ -45,6 +47,7 @@ pub fn ds_llm_flow_router() -> Router {
                 .into(),
             model: Model {
                 name: env("TEST_OCR_MODEL"),
+                description: "the ocr model under test".into(),
                 adapter: adapter("TEST_OCR_ADAPTER"),
                 base_url: env("TEST_OCR_BASE_URL"),
                 api_key: env("TEST_OCR_KEY"),
@@ -58,10 +61,11 @@ pub fn ds_llm_flow_router() -> Router {
 }
 
 /// 挂上真实路由的 Agent
-pub async fn start(router: Router) -> AgentHandle {
+pub async fn start(router: Router, session: PathBuf) -> AgentHandle {
     Agent::start(AgentOptions {
         router,
         cancel: CancellationToken::new(),
+        session,
     })
 }
 

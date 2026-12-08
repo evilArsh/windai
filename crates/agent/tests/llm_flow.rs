@@ -4,12 +4,13 @@
 //! cargo test -p agent --test llm_flow -- --include-ignored --nocapture
 //! ```
 //!
-//! 提供商参数取自仓库根目录的 .env, 事件直接打印到标准输出
+//! 提供商参数取自仓库根目录的 .env, 日志直接打印到标准输出
 
+use agent::context::{Context, Kind};
 use agent::handler::AgentHandle;
-use agent::tree::NodeId;
-use agent::tree::event::TreeEvent;
-use ai::Message;
+use agent::tree::{NodeId, Phase, Tree};
+use ai::{Content, Message};
+use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio::time::timeout;
@@ -28,18 +29,24 @@ const FLOW_TIMEOUT: Duration = Duration::from_secs(180);
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_real_llm_flow_test() {
     common::init();
-    let handle = common::start(common::ds_llm_flow_router()).await;
+    let dir = tempfile::tempdir().expect("session directory");
+    let session = dir.path().join("session.jsonl");
+    let handle = common::start(common::ds_llm_flow_router(), session.clone()).await;
     let mut events = handle.subscribe();
     let mut root = None;
+    let mut outputs = BTreeMap::new();
 
     handle
         .append_prompt(None, common::system("回答必须使用简体中文"))
         .await
         .expect("append the system prompt of the first round");
 
-    let first = timeout(FLOW_TIMEOUT, drive(&handle, &mut events, TASK, &mut root))
-        .await
-        .expect("the first round reaches quiescence before the timeout");
+    let first = timeout(
+        FLOW_TIMEOUT,
+        drive(&handle, &mut events, TASK, &mut root, &mut outputs),
+    )
+    .await
+    .expect("the first round reaches quiescence before the timeout");
     assert!(!first.to_text().is_empty(), "the first round has an output");
 
     // 提示词插在日志末尾, 没有用户消息时保留到下一轮请求
@@ -55,7 +62,7 @@ async fn a_real_llm_flow_test() {
 
     let second = timeout(
         FLOW_TIMEOUT,
-        drive(&handle, &mut events, FOLLOW_UP, &mut root),
+        drive(&handle, &mut events, FOLLOW_UP, &mut root, &mut outputs),
     )
     .await
     .expect("the second round reaches quiescence before the timeout");
@@ -64,35 +71,67 @@ async fn a_real_llm_flow_test() {
         text.contains("[round2]"),
         "the mid-history system prompt reaches the model: {text}"
     );
+
+    // 会话文件能折叠成封闭树, 工具结果与最终回答都在
+    let restored = Tree::open(&session, broadcast::channel(16).0);
+    assert!(restored.is_quiescent());
+    assert_eq!(
+        restored
+            .nodes()
+            .filter(|node| node.phase() != Phase::Done)
+            .count(),
+        0,
+        "every node ends in a terminal phase"
+    );
+    let root = restored.node(node).expect("the root is recovered");
+    let messages = root.contexts().render();
+    assert!(
+        messages.iter().any(|message| message
+            .content
+            .iter()
+            .any(|content| matches!(content, Content::ToolCallRes { .. }))),
+        "the tool result survives the restart"
+    );
+    assert!(
+        messages
+            .last()
+            .is_some_and(|message| message.clone().to_text().contains("[round2]")),
+        "the last answer survives the restart"
+    );
 }
 
 async fn drive(
     handle: &AgentHandle,
-    events: &mut broadcast::Receiver<TreeEvent>,
+    events: &mut broadcast::Receiver<Context>,
     task: &str,
     root: &mut Option<NodeId>,
+    outputs: &mut BTreeMap<NodeId, Message>,
 ) -> Message {
     handle
         .enqueue(None, common::user(task))
         .await
         .expect("enqueue the user task");
-    let mut output = None;
     loop {
-        let event = events.recv().await.expect("receive an event");
-        log::debug!("{event:?}");
-        match event {
-            TreeEvent::NodeCreated { node, parent: None } => *root = Some(node),
-            TreeEvent::ApprovalRequested { node, call_id, .. } => {
-                log::debug!("approve node {node} task {call_id}");
+        let context = events.recv().await.expect("receive a log entry");
+        log::debug!("{context:?}");
+        match &context.data {
+            Kind::Spawn { parent: None, .. } => *root = Some(context.node),
+            Kind::Message { data, .. } if data.role.is_assistant() => {
+                outputs.insert(context.node, data.clone());
+            }
+            Kind::Approve { call_id, .. } => {
+                log::debug!("approve node {} task {call_id}", context.node);
                 handle
-                    .approve(node, call_id)
+                    .approve(context.node, call_id.clone())
                     .await
                     .expect("approve the tool call");
             }
-            TreeEvent::Done { node, content } if Some(node) == *root => output = Some(content),
-            TreeEvent::Sealed { .. } => break,
+            Kind::Phase { to } if to.is_terminal() && Some(context.node) == *root => {
+                return outputs
+                    .remove(&context.node)
+                    .expect("the root publishes its output");
+            }
             _ => (),
         }
     }
-    output.expect("the root node publishes its output")
 }

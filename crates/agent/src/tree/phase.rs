@@ -25,6 +25,7 @@ pub enum CancelOrigin {
 #[strum(serialize_all = "snake_case")]
 pub enum Phase {
     #[default]
+    Idle,
     Running,
     Suspended,
     Awaiting,

@@ -1,83 +1,69 @@
-use super::{
-    JobId, Node, NodeId, Phase, Tree,
-    event::{Effect, Event, TreeEvent},
-    plan::{Plan, Spawn, Step},
-};
-use crate::context::Context;
+use super::event::{Effect, Event};
+use super::{ModelRun, Node, NodeId, NodeSpec, Phase, Plan, Spawn, Step, Tree};
+use crate::context::{Context, Contexts, Kind, StopReason};
+use crate::error::CoreError;
 use ai::{Content, Message, Role};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
 impl Tree {
     pub fn reduce(&mut self, event: Event) -> Vec<Effect> {
-        if matches!(event, Event::Partial { .. }) {
-            return self.reduce_inner(event);
-        }
-        let before = self.is_quiescent();
-        let mut effects = self.reduce_inner(event);
-        if !before
-            && self.is_quiescent()
-            && let Some(root) = self.root()
-        {
-            effects.push(Effect::Publish(TreeEvent::Sealed { root }));
-        }
-        effects
-    }
-
-    fn reduce_inner(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Enqueue { node, input } => {
-                let mut effects = Vec::new();
-                let Some(node) = self.target_or_root(node, &mut effects) else {
-                    return effects;
+                let Some(node) = self.target_or_root(node) else {
+                    return vec![];
                 };
-                let Some(current) = self.node_mut(node) else {
-                    log::warn!("[tree] enqueue for unknown node ignored: {node}");
-                    return effects;
-                };
-                current.push_pending(Context::message(input));
-                if !current.phase().is_terminal() {
-                    return effects;
+                if self
+                    .node(node)
+                    .is_some_and(|node| node.spawn().is_some_and(Spawn::is_call))
+                {
+                    log::warn!("[tree] enqueue to the call node {node} ignored");
+                    return vec![];
                 }
-                effects.extend(self.resume(node));
-                effects
+                if let Some(current) = self.nodes.get_mut(&node) {
+                    current.push_pending(Context::message(node, input));
+                }
+                self.resume(node)
             }
 
             Event::AppendPrompt { node, prompt } => {
-                let mut effects = Vec::new();
-                let Some(node) = self.target_or_root(node, &mut effects) else {
-                    return effects;
+                let Some(node) = self.target_or_root(node) else {
+                    return vec![];
                 };
-                if let Some(current) = self.node_mut(node) {
-                    current.push_context(Context::prompt(prompt));
+                let context = Context::prompt(node, prompt);
+                if self.node(node).is_some_and(|node| node.logged().is_none()) {
+                    if let Some(current) = self.nodes.get_mut(&node) {
+                        current.push_pending(context);
+                    }
+                    return vec![];
                 }
-                effects
+                self.record(context).unwrap_or_default()
             }
 
             Event::Approve { node, call_id } => {
                 if !self.accepts_approval(node, &call_id) {
-                    return Vec::new();
+                    return vec![];
                 }
                 self.start_round(node)
             }
+
             Event::Deny {
                 node,
                 call_id,
                 reason,
             } => {
-                if self.accepts_approval(node, &call_id) {
-                    self.fail_node(node, reason)
-                } else {
-                    Vec::new()
+                if !self.accepts_approval(node, &call_id) {
+                    return vec![];
                 }
+                self.fail_node(node, reason)
             }
 
             Event::Abort { node } => {
-                let Some(phase) = self.node(node).map(|node| node.phase()) else {
-                    return Vec::new();
+                let Some(phase) = self.node(node).map(Node::phase) else {
+                    return vec![];
                 };
                 if phase.is_terminal() {
-                    return Vec::new();
+                    return vec![];
                 }
                 let mut effects = Vec::new();
                 for id in self.subtree_post_order(node) {
@@ -92,27 +78,17 @@ impl Tree {
                 job,
                 result,
                 plan,
-                input,
             } => {
                 if !self.accepts_job(node, job) {
                     return vec![];
                 }
-                if let Some(input) = input
-                    && let Some(current) = self.node_mut(node)
-                {
-                    current.replace_task_pending(input);
-                }
-                let Some(plan) = plan else {
-                    return self.finish_node(node, result, Phase::Done, None);
+                let Some(plan) = plan.filter(|plan| !plan.steps.is_empty()) else {
+                    return self.finish_node(node, result, Phase::Done, StopReason::End);
                 };
                 if !plan_matches(&result, &plan) {
                     return self.fail_node(node, "tool plan does not match result call IDs".into());
                 }
-                if plan.steps.is_empty() {
-                    self.finish_node(node, result, Phase::Done, None)
-                } else {
-                    self.dispatch_plan(node, result, plan)
-                }
+                self.dispatch_plan(node, result, plan)
             }
 
             Event::Failed { node, job, error } => {
@@ -123,92 +99,65 @@ impl Tree {
                     return vec![];
                 };
                 if !current.phase().is_running() {
-                    return Vec::new();
+                    return vec![];
                 }
                 self.fail_node(node, error)
             }
 
-            Event::Partial { node, job, delta } => {
+            Event::Delta { node, job, delta } => {
                 if self.accepts_job(node, job) {
-                    vec![Effect::Publish(TreeEvent::Partial { node, delta })]
-                } else {
-                    Vec::new()
+                    self.publish(&Context::delta(node, delta));
                 }
-            }
-
-            Event::Recovered { node } => {
-                let Some(current) = self.node(node) else {
-                    return Vec::new();
-                };
-                if current.job().is_some() {
-                    return Vec::new();
-                }
-                if current.phase().is_suspended() {
-                    return match approval_request(current) {
-                        Ok(event) => vec![Effect::Publish(event)],
-                        Err(error) => self.fail_node(node, error),
-                    };
-                }
-                if current.phase().is_running() {
-                    if !current.has_input() {
-                        return self.fail_node(node, "recovered job input is missing".into());
-                    }
-                    return self.start_round(node);
-                }
-                let mut effects = self.reenter_parent_if_ready(node);
-                effects.extend(self.resume(node));
-                effects
+                vec![]
             }
         }
     }
 
-    fn target_or_root(
-        &mut self,
-        node: Option<NodeId>,
-        effects: &mut Vec<Effect>,
-    ) -> Option<NodeId> {
-        if let Some(node) = node.filter(|id| self.node(*id).is_some()) {
+    fn target_or_root(&mut self, node: Option<NodeId>) -> Option<NodeId> {
+        if let Some(node) = node.filter(|id| self.nodes.contains_key(id)) {
             return Some(node);
         }
         if let Some(root) = self.root() {
             return Some(root);
         }
-        let root = self.insert_node(None, Phase::Done, None, None, None, false, false)?;
-        effects.push(Effect::Publish(TreeEvent::NodeCreated {
-            node: root,
+        self.insert_node(NodeSpec {
             parent: None,
-        }));
-        Some(root)
+            phase: Phase::Idle,
+            spawn: None,
+        })
     }
 
-    fn accepts_job(&self, node: NodeId, job: JobId) -> bool {
+    fn accepts_job(&self, node: NodeId, job: super::JobId) -> bool {
         self.node(node)
             .is_some_and(|node| node.phase().is_running() && node.job() == Some(job))
     }
 
     fn accepts_approval(&self, node: NodeId, call_id: &str) -> bool {
-        self.node(node)
-            .is_some_and(|node| node.phase().is_suspended() && node.call_id() == Some(call_id))
+        self.node(node).is_some_and(|node| {
+            node.phase().is_suspended() && node.spawn().and_then(Spawn::call_id) == Some(call_id)
+        })
     }
 
     fn dispatch_plan(&mut self, node: NodeId, result: Message, plan: Plan) -> Vec<Effect> {
-        let Some(current) = self.node_mut(node) else {
-            return Vec::new();
-        };
-        current.archive_task_pending();
-        current.push_task_pending(Context::message(result));
-        current.set_job(None);
-        current.set_error(None);
+        let context = Context::message(node, result);
+        if let Some(stop) = self.record(context) {
+            return stop;
+        }
+        if let Some(current) = self.nodes.get_mut(&node) {
+            current.set_job(None);
+        }
         self.set_phase(node, Phase::Awaiting);
-        let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
-            node,
-            to: Phase::Awaiting,
-            error: None,
-        })];
+        let mut effects = Vec::new();
         for step in plan.steps {
             match step {
                 Step::Deny { call_id, reason } => {
-                    self.push_pending_call_res(node, &call_id, Value::String(reason))
+                    let message = Message::new(
+                        Role::Tool,
+                        vec![Content::new_tool_result(call_id, Value::String(reason))],
+                    );
+                    if let Some(stop) = self.record(Context::message(node, message)) {
+                        return stop;
+                    }
                 }
                 Step::Spawn(spawn) => effects.extend(self.spawn(node, spawn)),
             }
@@ -221,8 +170,8 @@ impl Tree {
         let Some(current) = self.node(node) else {
             return vec![];
         };
-        let output = node_output(current, error.clone());
-        self.finish_node(node, output, Phase::Failed, Some(error))
+        let output = node_output(current, error);
+        self.finish_node(node, output, Phase::Failed, StopReason::Error)
     }
 
     fn finish_node(
@@ -230,247 +179,255 @@ impl Tree {
         node: NodeId,
         result: Message,
         final_phase: Phase,
-        error: Option<String>,
+        stop_reason: StopReason,
     ) -> Vec<Effect> {
-        let Some(current) = self.node_mut(node) else {
-            return Vec::new();
-        };
-        current.finish_job(result, error.clone());
+        let context = Context::message_with(node, result, stop_reason);
+        if let Some(stop) = self.record(context) {
+            return stop;
+        }
+        if let Some(current) = self.nodes.get_mut(&node) {
+            current.set_job(None);
+        }
         self.set_phase(node, final_phase);
-        let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
-            node,
-            to: final_phase,
-            error,
-        })];
-        effects.extend(self.reenter_parent_if_ready(node));
+        let mut effects = self.deliver(node);
         effects.extend(self.resume(node));
+        effects.extend(self.reenter_parent_if_ready(node));
         effects
     }
 
     fn spawn(&mut self, parent: NodeId, step: Spawn) -> Vec<Effect> {
-        let Spawn {
-            call_id,
-            tool,
-            input,
-            detached,
-            fork,
-            suspended,
-        } = step;
-        if detached {
-            self.push_pending_call_res(
-                parent,
-                &call_id,
-                background_marker(parent, &call_id, suspended),
-            );
+        let background = step.is_detached();
+        let approval = step.is_suspended();
+        let mut effects = Vec::new();
+        if background {
+            let id = step.call_id().unwrap_or_default();
+            let marker = background_marker(parent, id, approval);
+            let message = Message::new(Role::Tool, vec![Content::new_tool_result(id, marker)]);
+            if let Some(stop) = self.record(Context::message(parent, message)) {
+                return stop;
+            }
         }
-        let Some(child) = self.insert_node(
-            Some(parent),
-            if suspended {
+        let Some(child) = self.insert_node(NodeSpec {
+            parent: Some(parent),
+            phase: if approval {
                 Phase::Suspended
             } else {
                 Phase::Running
             },
-            Some(call_id),
-            Some(tool),
-            Some(input),
-            fork,
-            detached,
-        ) else {
-            return Vec::new();
+            spawn: Some(step),
+        }) else {
+            return effects;
         };
-        let mut effects = vec![Effect::Publish(TreeEvent::NodeCreated {
-            node: child,
-            parent: Some(parent),
-        })];
-        if suspended {
-            let Some(current) = self.node_mut(child) else {
+        if approval {
+            self.set_phase(child, Phase::Suspended);
+            let Some(current) = self.node(child) else {
                 return effects;
             };
-            for context in current.take_pending() {
-                current.push_task_pending(context);
-            }
             match approval_request(current) {
-                Ok(event) => {
-                    effects.push(Effect::Publish(TreeEvent::PhaseChanged {
-                        node: child,
-                        to: Phase::Suspended,
-                        error: None,
-                    }));
-                    effects.push(Effect::Publish(event));
-                }
+                Ok(context) => self.publish(&context),
                 Err(error) => effects.extend(self.fail_node(child, error)),
             }
-        } else {
-            effects.extend(self.start_round(child));
+            return effects;
         }
+        effects.extend(self.start_round(child));
         effects
-    }
-
-    fn push_pending_call_res(&mut self, node: NodeId, call_id: &str, content: Value) {
-        let Some(current) = self.node_mut(node) else {
-            return;
-        };
-        current.push_task_pending(Context::message(Message::new(
-            Role::Tool,
-            vec![Content::new_tool_result(call_id, content)],
-        )));
     }
 
     fn resume(&mut self, node: NodeId) -> Vec<Effect> {
         let Some(current) = self.node(node) else {
-            return Vec::new();
+            return vec![];
         };
-        if current.phase().is_suspended() {
-            return Vec::new();
+        if current.phase().is_suspended() || current.job().is_some() {
+            return vec![];
         }
-        let mut effects = self.collect_results(node);
-        let Some(current) = self.node(node) else {
-            return effects;
-        };
-        if current.phase().is_running() || current.result().is_some() {
-            return effects;
+        if current.phase().is_awaiting() && !self.all_children_terminal(node) {
+            return vec![];
         }
-        if current.phase().is_awaiting() {
-            let ready = contents(current.task_pending())
-                .filter_map(call_id)
-                .all(|id| {
-                    contents(current.task_pending()).any(|content| {
-                        matches!(content, Content::ToolCallRes { call_id, .. } if call_id == id)
-                    })
-                });
-            if !ready || !self.all_children_terminal(node) {
-                return effects;
-            }
+        if !current.phase().is_awaiting() && current.pending().is_empty() {
+            return vec![];
         }
-        effects.extend(self.start_round(node));
-        effects
-    }
-
-    fn collect_results(&mut self, parent: NodeId) -> Vec<Effect> {
-        let Some(current) = self.node(parent) else {
-            return Vec::new();
-        };
-        let children = current.children().to_vec();
-        let mut effects = Vec::new();
-        for child in children {
-            let Some(current) = self.node(child) else {
-                continue;
-            };
-            if current.delivered() || !current.phase().is_terminal() || current.result().is_none() {
-                continue;
-            }
-            let detached = current.detached();
-            let matches_call = self.node(parent).is_some_and(|parent| {
-                parent.phase().is_awaiting()
-                    && contents(parent.task_pending())
-                        .filter_map(call_id)
-                        .any(|id| current.call_id() == Some(id))
-            });
-            if !detached && !matches_call {
-                continue;
-            }
-            let result = self.node_mut(child).and_then(|child| child.take_result());
-            if let Some(result) = result
-                && let Some(parent) = self.node_mut(parent)
-            {
-                if detached {
-                    parent.push_pending(Context::message(result.to_text_content(Role::User)));
-                } else {
-                    parent.push_task_pending(Context::message(result));
-                }
-            }
-            effects.extend(self.start_round(child));
-        }
-        effects
+        self.start_round(node)
     }
 
     fn start_round(&mut self, node: NodeId) -> Vec<Effect> {
-        let Some(current) = self.node_mut(node) else {
-            return Vec::new();
+        let Some(current) = self.node(node) else {
+            return vec![];
         };
-        if current.result().is_some() || current.job().is_some() {
-            return Vec::new();
+        if current.job().is_some() || current.phase().is_suspended() {
+            return vec![];
         }
-        if current.task_pending().is_empty() {
-            for context in current.take_pending() {
-                current.push_task_pending(context);
+        let first = current.logged().is_none();
+        let continuation = current.phase().is_awaiting();
+        // 纯 tool_call 节点只运行一次
+        if !first && current.spawn().is_some_and(Spawn::is_call) {
+            if let Some(current) = self.nodes.get_mut(&node) {
+                current.clear_pending();
+            }
+            return vec![];
+        }
+        // 首次运行才写日志, 避免创建空节点
+        let mut effects = self.ensure_spawn(node);
+        if !effects.is_empty() {
+            return effects;
+        }
+        // 继承到子节点已有的最后一条为止
+        let fork = self.node(node).and_then(|current| {
+            current
+                .spawn()
+                .is_some_and(Spawn::need_fork)
+                .then(|| {
+                    current.parent().and_then(|parent| {
+                        current
+                            .contexts()
+                            .entries()
+                            .iter()
+                            .rev()
+                            .find_map(|context| {
+                                context
+                                    .message_data()
+                                    .is_some_and(|message| message.role.is_assistant())
+                                    .then(|| (parent, context.id.clone()))
+                            })
+                    })
+                })
+                .flatten()
+        });
+        if let Some((parent, upto)) = fork
+            && let Some(stop) = self.record(Context::fork(node, parent, upto))
+        {
+            return stop;
+        }
+
+        let mut params = None;
+        let mut contents = Vec::new();
+        if first {
+            let content = self
+                .nodes
+                .get_mut(&node)
+                .and_then(Node::spawn_mut)
+                .and_then(Spawn::take_model_content);
+            match content {
+                Some(content) => contents.extend(content),
+                None => {
+                    params = self
+                        .nodes
+                        .get_mut(&node)
+                        .and_then(Node::spawn_mut)
+                        .and_then(Spawn::take_call_args);
+                }
             }
         }
-        if !current.has_input() {
-            return Vec::new();
+        let mut queued = Vec::new();
+        if !continuation {
+            let pending = self
+                .nodes
+                .get_mut(&node)
+                .map(Node::take_pending)
+                .unwrap_or_default();
+            // 提示词保持独立, 用户消息合并成一条
+            for context in pending {
+                if matches!(&context.data, Kind::Message { data, .. } if data.role.is_user()) {
+                    if let Kind::Message { data, .. } = context.data {
+                        contents.extend(data.content);
+                    }
+                } else {
+                    queued.push(context);
+                }
+            }
+            if !contents.is_empty() {
+                queued.push(Context::message(node, Message::new(Role::User, contents)));
+            }
+        }
+        let mut queued = queued.into_iter();
+        for context in queued.by_ref() {
+            if let Some(stop) = self.record(context) {
+                // 写入失败时剩余消息只留在内存
+                if let Some(current) = self.nodes.get_mut(&node) {
+                    current.extend_contexts(queued);
+                }
+                return stop;
+            }
+        }
+        let Some(current) = self.node(node) else {
+            return vec![];
+        };
+        if current.contexts().is_empty() && params.is_none() {
+            return vec![];
         }
         let job = self.next_job_id();
-        if let Some(current) = self.node_mut(node) {
+        if let Some(current) = self.nodes.get_mut(&node) {
             current.set_job(Some(job));
-            current.set_error(None);
         }
         self.set_phase(node, Phase::Running);
-        vec![
-            Effect::Publish(TreeEvent::PhaseChanged {
-                node,
-                to: Phase::Running,
-                error: None,
+        effects.push(Effect::Launch { node, params });
+        effects
+    }
+
+    /// 写入节点的首条日志
+    fn ensure_spawn(&mut self, node: NodeId) -> Vec<Effect> {
+        let Some(current) = self.node(node) else {
+            return vec![];
+        };
+        if current.logged().is_some() {
+            return vec![];
+        }
+        if !self.restorable(node) {
+            self.set_logged(node, Some(false));
+            return vec![];
+        }
+        let spawn = current.spawn().cloned().map(|spawn| match spawn {
+            // 模型节点的内容以消息落库, 不重复写进 Spawn
+            Spawn::ModelRun(run) => Spawn::ModelRun(ModelRun {
+                input: Vec::new(),
+                ..run
             }),
-            Effect::Launch { node },
-        ]
+            call => call,
+        });
+        let context = Context::spawn(node, current.parent(), spawn);
+        self.publish(&context);
+        match self.log.append(&context) {
+            Ok(()) => {
+                self.set_logged(node, Some(true));
+                vec![]
+            }
+            Err(error) => {
+                self.set_logged(node, Some(false));
+                self.write_failed(&context, error)
+            }
+        }
     }
 
     fn abort_node(&mut self, node: NodeId) -> Vec<Effect> {
         let Some(current) = self.node(node) else {
-            return Vec::new();
+            return vec![];
         };
         if current.phase().is_terminal() {
-            return Vec::new();
+            return vec![];
         }
-        let children = current.children().to_vec();
-        for child in children {
-            let Some(current) = self.node_mut(child) else {
-                continue;
-            };
-            if !current.phase().is_terminal() {
-                continue;
-            }
-            let detached = current.detached();
-            if let Some(result) = current.take_result()
-                && let Some(parent) = self.node_mut(node)
-            {
-                if detached {
-                    parent.push_pending(Context::message(result.to_text_content(Role::User)));
-                } else {
-                    parent.push_task_pending(Context::message(result));
-                }
+        for call_id in unanswered(current.contexts()) {
+            let message = Message::new(
+                Role::Tool,
+                vec![Content::new_tool_result(call_id, json!("aborted"))],
+            );
+            let context = Context::message_with(node, message, StopReason::Aborted);
+            if let Some(stop) = self.record(context) {
+                return stop;
             }
         }
-        let Some(current) = self.node_mut(node) else {
-            return Vec::new();
+        let Some(current) = self.node(node) else {
+            return vec![];
         };
-        let request = current.call_params().is_some();
-        if !request {
-            let call_ids: Vec<String> = contents(current.task_pending())
-                .filter_map(call_id)
-                .map(str::to_owned)
-                .collect();
-            for id in call_ids {
-                let answered = contents(current.task_pending()).any(|content| {
-                    matches!(content, Content::ToolCallRes { call_id, .. } if call_id == &id)
-                });
-                if !answered {
-                    current.push_task_pending(Context::message(Message::new(
-                        Role::Tool,
-                        vec![Content::new_tool_result(id, json!("aborted"))],
-                    )));
-                }
-            }
-        }
         let output = node_output(current, "aborted".into());
         let job = current.job();
-        current.finish_job(output, None);
+        let context = Context::message_with(node, output, StopReason::Aborted);
+        if let Some(stop) = self.record(context) {
+            return stop;
+        }
+        if let Some(current) = self.nodes.get_mut(&node) {
+            current.set_job(None);
+        }
         self.set_phase(node, Phase::Aborted);
-        let mut effects = vec![Effect::Publish(TreeEvent::PhaseChanged {
-            node,
-            to: Phase::Aborted,
-            error: None,
-        })];
+        let mut effects = self.deliver(node);
         if let Some(job) = job {
             effects.push(Effect::Stop { node, job });
         }
@@ -478,20 +435,184 @@ impl Tree {
     }
 
     fn reenter_parent_if_ready(&mut self, child: NodeId) -> Vec<Effect> {
-        let Some(parent) = self
-            .node(child)
-            .filter(|node| !node.delivered())
-            .and_then(|node| node.parent())
-        else {
-            return Vec::new();
+        let Some(parent) = self.node(child).and_then(Node::parent) else {
+            return vec![];
         };
         self.resume(parent)
+    }
+
+    pub(crate) fn publish(&self, context: &Context) {
+        if self.events.receiver_count() > 0 {
+            let _ = self.events.send(context.clone());
+        }
+    }
+
+    fn record(&mut self, context: Context) -> Option<Vec<Effect>> {
+        self.write(&context)
+            .map(|error| self.write_failed(&context, error))
+    }
+
+    fn record_quiet(&mut self, context: Context) {
+        let _ = self.write(&context);
+    }
+
+    fn write(&mut self, context: &Context) -> Option<CoreError> {
+        self.publish(context);
+        if context.facts()
+            && let Some(current) = self.nodes.get_mut(&context.node)
+        {
+            current.push_context(context.clone());
+        }
+        if !self
+            .nodes
+            .get(&context.node)
+            .is_some_and(|node| node.logged() == Some(true))
+        {
+            return None;
+        }
+        match self.log.append(context) {
+            Ok(()) => None,
+            Err(error) => {
+                log::warn!("[tree] log write failed on node {}: {error}", context.node);
+                Some(error)
+            }
+        }
+    }
+
+    /// 写失败后的处置, 返回中止本轮所需的效果
+    fn write_failed(&mut self, context: &Context, error: CoreError) -> Vec<Effect> {
+        let node = context.node;
+        self.publish(&Context::fault(node, error.to_string()));
+        match &context.data {
+            Kind::Spawn { .. } | Kind::Fork { .. } => {
+                self.set_logged(node, Some(false));
+                vec![]
+            }
+            Kind::Prompt { .. } => vec![],
+            Kind::Message { data, .. } => {
+                if data.role.is_user() {
+                    let message = Message::new(
+                        Role::Assistant,
+                        vec![Content::new_text(format!(
+                            "the user message was not recorded: {error}"
+                        ))],
+                    );
+                    self.record_quiet(Context::message_with(node, message, StopReason::Error));
+                    self.fail(node)
+                } else if let Some(calls) = tool_calls(data) {
+                    for call_id in calls {
+                        let message = Message::new(
+                            Role::Tool,
+                            vec![Content::new_tool_result(
+                                call_id,
+                                Value::String("the tool was not called".into()),
+                            )],
+                        );
+                        self.record_quiet(Context::message_with(
+                            node,
+                            message,
+                            StopReason::Aborted,
+                        ));
+                    }
+                    self.fail(node)
+                } else if data.role.is_tool() {
+                    // 工具结果写失败: 继续运行, 节点转内存模式
+                    self.set_logged(node, Some(false));
+                    vec![]
+                } else {
+                    let message = Message::new(
+                        Role::Assistant,
+                        vec![Content::new_text(format!(
+                            "the answer was not recorded: {error}"
+                        ))],
+                    );
+                    self.record_quiet(Context::message_with(node, message, StopReason::Error));
+                    self.fail(node)
+                }
+            }
+            _ => vec![],
+        }
+    }
+
+    /// 节点及其祖先是否都能写入日志
+    fn restorable(&self, node: NodeId) -> bool {
+        let Some(current) = self.node(node) else {
+            return false;
+        };
+        if current.logged() == Some(false) {
+            return false;
+        }
+        match current.parent() {
+            Some(parent) => self.restorable(parent),
+            None => true,
+        }
+    }
+
+    fn set_logged(&mut self, node: NodeId, logged: Option<bool>) {
+        if let Some(current) = self.nodes.get_mut(&node) {
+            current.set_logged(logged);
+        }
+    }
+
+    /// 以失败结束节点
+    fn fail(&mut self, node: NodeId) -> Vec<Effect> {
+        let Some(current) = self.node(node) else {
+            return vec![];
+        };
+        if current.phase().is_failed() || current.phase().is_aborted() {
+            return vec![];
+        }
+        let job = current.job();
+        if let Some(current) = self.nodes.get_mut(&node) {
+            current.set_job(None);
+        }
+        self.set_phase(node, Phase::Failed);
+        let mut effects = self.deliver(node);
+        if let Some(job) = job {
+            effects.push(Effect::Stop { node, job });
+        }
+        effects
+    }
+
+    /// 把子节点的输出交付给父节点并落库
+    fn deliver(&mut self, child: NodeId) -> Vec<Effect> {
+        let Some(current) = self.node(child) else {
+            return vec![];
+        };
+        let Some(parent) = current.parent() else {
+            return vec![];
+        };
+        let Some((output, stop_reason)) = current.contexts().last_message() else {
+            return vec![];
+        };
+        let spawn = current.spawn();
+        let message = if spawn.is_some_and(Spawn::is_detached) {
+            output.clone().to_text_content(Role::User)
+        } else if spawn.is_some_and(Spawn::is_call) {
+            output.clone()
+        } else if let Some(call_id) = spawn.and_then(Spawn::call_id) {
+            Message::new(
+                Role::Tool,
+                vec![Content::new_tool_result(
+                    call_id,
+                    Value::String(output.clone().to_text()),
+                )],
+            )
+        } else {
+            output.clone()
+        };
+        self.record(Context::message_with(parent, message, stop_reason))
+            .unwrap_or_default()
     }
 }
 
 /// 请求节点以响应交付, 其它节点以文本交付
 fn node_output(node: &Node, text: String) -> Message {
-    match (node.call_params().is_some(), node.call_id()) {
+    let spawn = node.spawn();
+    match (
+        spawn.is_some_and(Spawn::is_call),
+        spawn.and_then(Spawn::call_id),
+    ) {
         (true, Some(call_id)) => Message::new(
             Role::Tool,
             vec![Content::new_tool_result(call_id, Value::String(text))],
@@ -500,45 +621,69 @@ fn node_output(node: &Node, text: String) -> Message {
     }
 }
 
-fn contents(contexts: &[Context]) -> impl Iterator<Item = &Content> {
-    contexts.iter().flat_map(|context| &context.data().content)
+/// 上下文里没有结果的工具调用
+fn unanswered(contexts: &Contexts) -> Vec<String> {
+    let mut requests = Vec::new();
+    let mut results = HashSet::new();
+    for context in contexts.entries() {
+        let Kind::Message { data, .. } = &context.data else {
+            continue;
+        };
+        for content in &data.content {
+            match content {
+                Content::ToolCallReq { call_id, .. } => requests.push(call_id.clone()),
+                Content::ToolCallRes { call_id, .. } => {
+                    results.insert(call_id.as_str());
+                }
+                _ => (),
+            }
+        }
+    }
+    requests
+        .into_iter()
+        .filter(|call_id| !results.contains(call_id.as_str()))
+        .collect()
 }
 
-fn call_id(content: &Content) -> Option<&str> {
-    match content {
-        Content::ToolCallReq { call_id, .. } => Some(call_id.as_str()),
-        _ => None,
-    }
+fn tool_calls(message: &Message) -> Option<Vec<&str>> {
+    let calls: Vec<&str> = message
+        .content
+        .iter()
+        .filter_map(|content| match content {
+            Content::ToolCallReq { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    (!calls.is_empty()).then_some(calls)
 }
 
 fn plan_matches(result: &Message, plan: &Plan) -> bool {
     let mut ids = HashSet::new();
+    let planned = || plan.steps.iter().filter_map(Step::call_id);
     result
         .content
         .iter()
-        .filter_map(call_id)
-        .eq(plan.steps.iter().map(Step::call_id))
-        && plan.steps.iter().all(|step| ids.insert(step.call_id()))
+        .filter_map(|content| match content {
+            Content::ToolCallReq { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .eq(planned())
+        && planned().all(|call_id| ids.insert(call_id))
 }
 
-fn approval_request(node: &Node) -> Result<TreeEvent, String> {
-    let (Some(call_id), Some(tool)) = (node.call_id(), node.tool()) else {
+fn approval_request(node: &Node) -> Result<Context, String> {
+    let Some(Spawn::ToolCall(call)) = node.spawn() else {
         return Err("suspended node is not a tool call".into());
     };
-    let args = match node.call_params() {
-        Some(params) => params.clone(),
-        None if node.task_pending().is_empty() => {
-            return Err("approval input is missing".into());
-        }
-        None => serde_json::to_value(contents(node.task_pending()).collect::<Vec<_>>())
-            .map_err(|error| error.to_string())?,
+    let Some(params) = call.call_params.as_ref() else {
+        return Err("approval input is missing".into());
     };
-    Ok(TreeEvent::ApprovalRequested {
-        node: node.id(),
-        call_id: call_id.to_owned(),
-        tool: tool.to_owned(),
-        args,
-    })
+    Ok(Context::approve(
+        node.id(),
+        call.call_id.clone(),
+        call.tool.clone(),
+        params.clone(),
+    ))
 }
 
 fn background_marker(node_id: NodeId, call_id: &str, suspended: bool) -> Value {

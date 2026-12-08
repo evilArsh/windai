@@ -1,18 +1,24 @@
 pub mod event;
 mod node;
 pub mod phase;
-pub mod plan;
-pub mod reduce;
+mod reduce;
 
 use crate::context::Context;
-use ai::{Message, Role};
+use crate::log::{Log, fold};
+pub use node::{ModelRun, Node, Plan, Spawn, Step, ToolCall};
 pub use phase::Phase;
-use plan::Input;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+use tokio::sync::broadcast;
+
 pub type NodeId = i64;
 pub type JobId = i64;
 
-pub use node::Node;
+/// 创建节点所需的信息
+pub(crate) struct NodeSpec {
+    pub parent: Option<NodeId>,
+    pub phase: Phase,
+    pub spawn: Option<Spawn>,
+}
 
 pub struct Tree {
     nodes: BTreeMap<NodeId, Node>,
@@ -21,22 +27,34 @@ pub struct Tree {
     job_seq: JobId,
     /// 非终止节点数
     active: usize,
-}
-
-impl Default for Tree {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// 会话日志
+    log: Log,
+    /// 全部日志的推送端
+    events: broadcast::Sender<Context>,
 }
 
 impl Tree {
-    pub fn new() -> Self {
+    pub fn open(path: impl AsRef<Path>, events: broadcast::Sender<Context>) -> Self {
+        let path = path.as_ref().to_path_buf();
+        let entries = Log::read(&path);
+        let mut tree = Self::with_log(Log::open(path), events);
+        tree.restore(fold(entries));
+        tree
+    }
+
+    pub fn in_memory(events: broadcast::Sender<Context>) -> Self {
+        Self::with_log(Log::memory(), events)
+    }
+
+    pub fn with_log(log: Log, events: broadcast::Sender<Context>) -> Self {
         Self {
             nodes: BTreeMap::new(),
             root: None,
-            job_seq: 0,
             node_seq: 0,
+            job_seq: 0,
             active: 0,
+            log,
+            events,
         }
     }
 
@@ -47,25 +65,6 @@ impl Tree {
 
     pub fn node(&self, id: NodeId) -> Option<&Node> {
         self.nodes.get(&id)
-    }
-
-    pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
-        self.nodes.get_mut(&id)
-    }
-
-    pub(crate) fn set_phase(&mut self, node: NodeId, phase: Phase) {
-        let Some(current) = self.nodes.get_mut(&node) else {
-            return;
-        };
-        match (current.phase().is_terminal(), phase.is_terminal()) {
-            (false, true) => {
-                debug_assert!(self.active > 0, "active node count underflow");
-                self.active -= 1;
-            }
-            (true, false) => self.active += 1,
-            _ => (),
-        }
-        current.set_phase(phase);
     }
 
     pub fn root(&self) -> Option<NodeId> {
@@ -98,7 +97,7 @@ impl Tree {
             .copied()
             .filter(|child| {
                 self.node(*child)
-                    .is_none_or(|node| !node.detached() && !node.delivered())
+                    .is_none_or(|node| !node.spawn().is_some_and(Spawn::is_detached))
             })
             .collect()
     }
@@ -107,13 +106,9 @@ impl Tree {
         let Some(node) = self.node(id) else {
             return true;
         };
-        self.all_terminal(node.children())
-    }
-
-    fn all_terminal(&self, children: &[NodeId]) -> bool {
-        children.iter().all(|child| {
+        node.children().iter().all(|child| {
             self.node(*child).is_none_or(|node| {
-                node.detached() || node.delivered() || node.phase().is_terminal()
+                node.spawn().is_some_and(Spawn::is_detached) || node.phase().is_terminal()
             })
         })
     }
@@ -136,16 +131,36 @@ impl Tree {
         out
     }
 
-    pub(crate) fn insert_node(
-        &mut self,
-        parent: Option<NodeId>,
-        phase: Phase,
-        call_id: Option<String>,
-        tool: Option<String>,
-        input: Option<Input>,
-        fork: bool,
-        detached: bool,
-    ) -> Option<NodeId> {
+    /// 选定服务节点的模型
+    pub(crate) fn select(&mut self, node: NodeId, tool: String) {
+        if let Some(current) = self.nodes.get_mut(&node) {
+            current.set_tool(tool.clone());
+        }
+        self.publish(&Context::select(node, tool));
+    }
+
+    pub(crate) fn set_phase(&mut self, node: NodeId, phase: Phase) {
+        let Some(current) = self.nodes.get_mut(&node) else {
+            return;
+        };
+        match (current.phase().is_terminal(), phase.is_terminal()) {
+            (false, true) => {
+                debug_assert!(self.active > 0, "active node count underflow");
+                self.active -= 1;
+            }
+            (true, false) => self.active += 1,
+            _ => (),
+        }
+        current.set_phase(phase);
+        self.publish(&Context::phase(node, phase));
+    }
+
+    pub(crate) fn insert_node(&mut self, spec: NodeSpec) -> Option<NodeId> {
+        let NodeSpec {
+            parent,
+            phase,
+            spawn,
+        } = spec;
         if let Some(parent_id) = parent
             && !self.nodes.contains_key(&parent_id)
         {
@@ -153,20 +168,11 @@ impl Tree {
             return None;
         }
         let node_id = self.next_node_id();
+        let fork = spawn.as_ref().is_some_and(Spawn::need_fork);
         let mut node = Node::new(node_id, parent, phase);
-        node.set_call_id(call_id);
-        node.set_tool(tool);
-        node.set_detached(detached);
-        node.set_delivered(parent.is_none());
+        node.set_spawn(spawn);
         if fork && let Some(parent) = parent.and_then(|parent| self.nodes.get(&parent)) {
             node.replace_contexts(Arc::new(parent.contexts().to_owned()));
-        }
-        match input {
-            Some(Input::Args(params)) => node.set_call_params(Some(params)),
-            Some(Input::Content(content)) if !content.is_empty() => {
-                node.push_pending(Context::message(Message::new(Role::User, content)));
-            }
-            _ => (),
         }
         self.nodes.insert(node_id, node);
         if !phase.is_terminal() {
@@ -192,15 +198,12 @@ impl Tree {
         self.root = None;
         self.node_seq = 0;
         self.job_seq = 0;
-        for mut node in nodes {
-            let (id, parent) = (node.id(), node.parent());
-            self.node_seq = self.node_seq.max(id);
-            self.job_seq = self.job_seq.max(node.job().unwrap_or_default());
-            node.set_job(None);
-            self.nodes.insert(id, node);
-            if parent.is_none() && self.root.is_none() {
-                self.root = Some(id);
+        for node in nodes {
+            self.node_seq = self.node_seq.max(node.id());
+            if node.parent().is_none() && self.root.is_none() {
+                self.root = Some(node.id());
             }
+            self.nodes.insert(node.id(), node);
         }
         self.active = self
             .nodes

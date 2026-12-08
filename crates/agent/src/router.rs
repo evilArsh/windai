@@ -1,6 +1,6 @@
 use super::error::{CoreError, Result};
 use super::jobs::{Job, model::ModelJob, toolcall::ToolCallJob};
-use super::tree::plan::{Input, Plan, Spawn, Step};
+use super::tree::{ModelRun, Plan, Spawn, Step, ToolCall};
 use crate::context::{Context, Contexts};
 use crate::rule::{context_of, rules_of};
 use crate::tools::{self, MODEL_SOURCE, ModelTool, Tool, ToolArg, ToolHost, ToolId};
@@ -141,20 +141,28 @@ impl Router {
                 "{tool} does not accept approval"
             )));
         }
-        let input = if id.source() == MODEL_SOURCE {
-            Input::Content(content_input(arg.params)?)
+        let fork = arg.fork.unwrap_or_default();
+        let detached = arg.mode.unwrap_or_default().is_background();
+        let spawn = if id.source() == MODEL_SOURCE {
+            Spawn::ModelRun(ModelRun {
+                tool: tool.to_owned(),
+                call_id: Some(call_id.to_owned()),
+                input: content_input(arg.params)?,
+                fork,
+                detached,
+            })
         } else {
             self.validate_params(&id, &declared, &arg.params)?;
-            Input::Args(arg.params)
+            Spawn::ToolCall(ToolCall {
+                tool: tool.to_owned(),
+                call_id: call_id.to_owned(),
+                call_params: Some(arg.params),
+                fork,
+                detached,
+                suspended,
+            })
         };
-        Ok(Step::Spawn(Spawn {
-            call_id: call_id.to_owned(),
-            tool: tool.to_owned(),
-            input,
-            detached: arg.mode.unwrap_or_default().is_background(),
-            fork: arg.fork.unwrap_or_default(),
-            suspended,
-        }))
+        Ok(Step::Spawn(spawn))
     }
 
     fn tool_of(&self, id: &ToolId) -> Option<Tool> {
@@ -242,9 +250,8 @@ impl Router {
         call_id: Option<&str>,
         params: Option<&Value>,
         contexts: Arc<Contexts>,
-        task_pending: &[Context],
     ) -> Result<Box<dyn Job>> {
-        if params.is_none() && !task_pending.iter().any(Context::is_message) {
+        if params.is_none() && !contexts.entries().iter().any(Context::is_message) {
             return Err(CoreError::Denied("input content is empty".into()));
         }
         let id = ToolId::from_name(tool_name)
@@ -262,7 +269,6 @@ impl Router {
             }
             return Ok(Box::new(ModelJob::new(
                 contexts,
-                task_pending.to_vec(),
                 Arc::clone(model),
                 Arc::clone(self),
             )));
@@ -277,8 +283,9 @@ impl Router {
             .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool_name}")))?;
         let call_id =
             call_id.ok_or_else(|| CoreError::Denied(format!("missing call_id for {tool_name}")))?;
-        let params =
-            params.ok_or_else(|| CoreError::Denied(format!("missing params for {tool_name}")))?;
+        let Some(params) = params else {
+            return Err(CoreError::Denied(format!("missing params for {tool_name}")));
+        };
         self.validate_params(&id, &tool, params)?;
         Ok(Box::new(ToolCallJob::new(
             call_id.to_owned(),
