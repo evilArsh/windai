@@ -6,15 +6,19 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-mcp = { workspace = true }
 agent = { workspace = true }
+ai = { workspace = true }
+async-trait = { workspace = true }
 log = { workspace = true }
+mcp = { workspace = true }
+module = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-url = { workspace = true }
-yaml-rust2 = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+utils = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

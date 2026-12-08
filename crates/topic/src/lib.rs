@@ -1,16 +1,7 @@
-use agent::handler::AgentHandle;
-use std::path::PathBuf;
+mod error;
+mod prompt;
+mod tools;
+mod topic;
 
-pub struct Topic {
-    pub workspace: PathBuf,
-    agent: AgentHandle,
-}
-
-impl Topic {
-    // pub fn new() -> Self {
-    //     Self {
-    //         workspace: (),
-    //         agent: (),
-    //     }
-    // }
-}
+pub use error::{Result, TopicError};
+pub use topic::{Topic, TopicState};
