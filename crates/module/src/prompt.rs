@@ -1,4 +1,5 @@
 use crate::manifest::MOD_PROMPT_EXTS;
+use crate::stamp::FileStamp;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
@@ -10,6 +11,7 @@ pub struct PromptMeta {
     /// 提示词文件的绝对路径
     pub path: String,
     pub content: String,
+    pub stamp: FileStamp,
 }
 
 pub(crate) fn scan(root: &Path) -> Vec<PromptMeta> {
@@ -55,10 +57,16 @@ pub(crate) fn scan(root: &Path) -> Vec<PromptMeta> {
 }
 
 fn from_file(path: &Path) -> std::io::Result<PromptMeta> {
-    let content = fs::read_to_string(path)?;
+    let metadata = fs::metadata(path)?;
+    let bytes = fs::read(path)?;
+    // 内容与标记出自同一次读，避免注入的内容和记录的标记来自不同版本
+    let stamp = FileStamp::of_bytes(&bytes, &metadata);
+    let content = String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
     Ok(PromptMeta {
         path: fs::canonicalize(path)?.to_string_lossy().into_owned(),
         content,
+        stamp,
     })
 }
 

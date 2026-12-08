@@ -1,3 +1,4 @@
+use crate::stamp::FileStamp;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
@@ -33,6 +34,9 @@ pub struct SkillsMeta {
     pub metadata: Option<HashMap<String, String>>,
     #[serde(rename = "allowed-tools", skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<String>,
+    #[serde(skip_serializing)]
+    #[schemars(skip)]
+    pub stamp: FileStamp,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -89,10 +93,13 @@ fn from_dir(dir: &Path) -> std::result::Result<SkillsMeta, SkillsError> {
     if !skill_file.is_file() {
         return Err(SkillsError::SkillFileNotFound);
     }
-    let content =
-        fs::read_to_string(&skill_file).map_err(|error| SkillsError::Io(error.to_string()))?;
+    let metadata = fs::metadata(&skill_file).map_err(|error| SkillsError::Io(error.to_string()))?;
+    let bytes = fs::read(&skill_file).map_err(|error| SkillsError::Io(error.to_string()))?;
+    let stamp = FileStamp::of_bytes(&bytes, &metadata);
+    let content = String::from_utf8(bytes).map_err(|error| SkillsError::Io(error.to_string()))?;
     let frontmatter = extract_frontmatter(&content)?;
     let mut meta = parse_frontmatter(&frontmatter)?;
+    meta.stamp = stamp;
     meta.path = fs::canonicalize(&skill_file)
         .map_err(|error| SkillsError::Io(error.to_string()))?
         .to_string_lossy()
@@ -121,6 +128,7 @@ fn parse_frontmatter(frontmatter: &str) -> std::result::Result<SkillsMeta, Skill
 
     Ok(SkillsMeta {
         path: String::new(),
+        stamp: FileStamp::default(),
         name: truncate(name, NAME_MAX),
         description: truncate(description, DESCRIPTION_MAX),
         license: get_str(hash, "license").map(str::to_string),

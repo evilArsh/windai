@@ -1,7 +1,9 @@
 use crate::error::{ModError, Result};
 use crate::manifest::{MOD_MANIFEST, Manifest, SubRoot};
+use crate::models;
 use crate::prompt::{self, PromptMeta};
 use crate::skills::{self, SkillsMeta};
+use ai::Model;
 use mcp::{McpConfig, McpDefinition};
 use std::collections::BTreeMap;
 use std::fs;
@@ -59,12 +61,20 @@ impl Package {
         self.relative(&self.manifest.mcp)
     }
 
+    pub fn models_dir(&self) -> PathBuf {
+        self.relative(&self.manifest.models)
+    }
+
     pub fn skills(&self) -> Vec<SkillsMeta> {
         skills::scan(&self.skills_dir())
     }
 
     pub fn prompts(&self) -> Vec<PromptMeta> {
         prompt::scan(&self.prompts_dir())
+    }
+
+    pub fn models(&self) -> Vec<Model> {
+        models::scan(&self.models_dir())
     }
 
     pub fn mcp(&self) -> Result<Vec<McpDefinition>> {

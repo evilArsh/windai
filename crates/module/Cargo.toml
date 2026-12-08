@@ -6,7 +6,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ai = { workspace = true }
 mcp = { workspace = true }
+utils = { workspace = true }
+sha2 = { workspace = true }
 log = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }

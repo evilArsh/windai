@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 use url::Url;
+use utils::name::is_name_char;
 
 /// 清单文件名
 pub const MOD_MANIFEST: &str = "mod.json";
@@ -12,6 +13,8 @@ pub const MOD_MCP_DIR: &str = "./mcp";
 pub const MOD_SKILLS_DIR: &str = "./skills";
 /// 默认的 prompts 子根目录
 pub const MOD_PROMPTS_DIR: &str = "./prompts";
+/// 默认的 models 子根目录
+pub const MOD_MODELS_DIR: &str = "./models";
 /// 可作为 prompt 读取的扩展名
 pub const MOD_PROMPT_EXTS: [&str; 3] = ["md", "txt", "html"];
 
@@ -47,6 +50,9 @@ pub struct Manifest {
     /// Sub-root holding mcp servers, relative to the mod directory.
     #[serde(default = "default_mcp")]
     pub mcp: SubRoot,
+    /// Sub-root holding model provider files, relative to the mod directory.
+    #[serde(default = "default_models")]
+    pub models: SubRoot,
     /// MCP servers started for this mod.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp_servers: BTreeMap<String, McpServer>,
@@ -173,6 +179,10 @@ fn default_mcp() -> SubRoot {
     SubRoot(MOD_MCP_DIR.to_owned())
 }
 
+fn default_models() -> SubRoot {
+    SubRoot(MOD_MODELS_DIR.to_owned())
+}
+
 fn check(ok: bool, field: impl ToString, reason: impl ToString) -> Result<()> {
     if ok {
         Ok(())
@@ -200,10 +210,7 @@ fn symbol_ok(value: &str) -> bool {
         Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
         _ => return false,
     }
-    value.len() <= 63
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    value.len() <= 63 && value.chars().all(is_name_char)
 }
 
 fn path_word_ok(value: &str) -> bool {
@@ -237,6 +244,7 @@ mod tests {
         assert_eq!(manifest.skills.as_str(), "./skills");
         assert_eq!(manifest.prompts.as_str(), "./prompts");
         assert_eq!(manifest.mcp.as_str(), "./mcp");
+        assert_eq!(manifest.models.as_str(), "./models");
         assert!(manifest.mcp_servers.is_empty());
         assert_eq!(manifest.description, None);
     }
