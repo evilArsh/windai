@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 ai = { workspace = true }
 rule = { workspace = true }
+utils = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }

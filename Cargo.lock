@@ -26,6 +26,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "utils",
 ]
 
 [[package]]
