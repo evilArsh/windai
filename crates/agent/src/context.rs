@@ -244,7 +244,13 @@ impl Contexts {
                     });
                 }
                 Kind::Message { data, .. } => messages.push(data.clone()),
-                _ => (),
+                Kind::Fork { .. }
+                | Kind::Spawn { .. }
+                | Kind::Approve { .. }
+                | Kind::Select { .. }
+                | Kind::Phase { .. }
+                | Kind::Delta { .. }
+                | Kind::Fault { .. } => {}
             }
         }
         messages

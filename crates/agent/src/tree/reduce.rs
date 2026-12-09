@@ -1,5 +1,5 @@
 use super::event::{Effect, Event};
-use super::{ModelRun, Node, NodeId, NodeSpec, Phase, Plan, Spawn, Step, Tree};
+use super::{ModelRun, Node, NodeId, Phase, Plan, Spawn, Step, Tree};
 use crate::context::{Context, Contexts, Kind, StopReason};
 use crate::error::CoreError;
 use ai::{Content, Message, Role};
@@ -120,11 +120,7 @@ impl Tree {
         if let Some(root) = self.root() {
             return Some(root);
         }
-        self.insert_node(NodeSpec {
-            parent: None,
-            phase: Phase::Idle,
-            spawn: None,
-        })
+        self.insert_node(None, Phase::Idle, None)
     }
 
     fn accepts_job(&self, node: NodeId, job: super::JobId) -> bool {
@@ -207,15 +203,15 @@ impl Tree {
                 return stop;
             }
         }
-        let Some(child) = self.insert_node(NodeSpec {
-            parent: Some(parent),
-            phase: if approval {
+        let Some(child) = self.insert_node(
+            Some(parent),
+            if approval {
                 Phase::Suspended
             } else {
                 Phase::Running
             },
-            spawn: Some(step),
-        }) else {
+            Some(step),
+        ) else {
             return effects;
         };
         if approval {
@@ -479,7 +475,6 @@ impl Tree {
         }
     }
 
-    /// 写失败后的处置, 返回中止本轮所需的效果
     fn write_failed(&mut self, context: &Context, error: CoreError) -> Vec<Effect> {
         let node = context.node;
         self.publish(&Context::fault(node, error.to_string()));
@@ -530,7 +525,11 @@ impl Tree {
                     self.fail(node)
                 }
             }
-            _ => vec![],
+            Kind::Approve { .. }
+            | Kind::Select { .. }
+            | Kind::Phase { .. }
+            | Kind::Delta { .. }
+            | Kind::Fault { .. } => vec![],
         }
     }
 
@@ -554,7 +553,6 @@ impl Tree {
         }
     }
 
-    /// 以失败结束节点
     fn fail(&mut self, node: NodeId) -> Vec<Effect> {
         let Some(current) = self.node(node) else {
             return vec![];
@@ -574,7 +572,6 @@ impl Tree {
         effects
     }
 
-    /// 把子节点的输出交付给父节点并落库
     fn deliver(&mut self, child: NodeId) -> Vec<Effect> {
         let Some(current) = self.node(child) else {
             return vec![];

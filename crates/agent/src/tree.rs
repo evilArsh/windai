@@ -13,13 +13,6 @@ use tokio::sync::broadcast;
 pub type NodeId = i64;
 pub type JobId = i64;
 
-/// 创建节点所需的信息
-pub(crate) struct NodeSpec {
-    pub parent: Option<NodeId>,
-    pub phase: Phase,
-    pub spawn: Option<Spawn>,
-}
-
 pub struct Tree {
     nodes: BTreeMap<NodeId, Node>,
     root: Option<NodeId>,
@@ -155,12 +148,12 @@ impl Tree {
         self.publish(&Context::phase(node, phase));
     }
 
-    pub(crate) fn insert_node(&mut self, spec: NodeSpec) -> Option<NodeId> {
-        let NodeSpec {
-            parent,
-            phase,
-            spawn,
-        } = spec;
+    pub(crate) fn insert_node(
+        &mut self,
+        parent: Option<NodeId>,
+        phase: Phase,
+        spawn: Option<Spawn>,
+    ) -> Option<NodeId> {
         if let Some(parent_id) = parent
             && !self.nodes.contains_key(&parent_id)
         {
