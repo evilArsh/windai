@@ -27,7 +27,7 @@ pub enum Kind {
         parent: Option<NodeId>,
         data: Option<Spawn>,
     },
-    /// 子节点继承父节点的上下文, 直到 `upto` 这一条为止
+    /// 子节点继承父节点在 upto 之前的上下文, upto 是最后一条 user 消息
     Fork { from: NodeId, upto: String },
     /// 一条消息
     Message {

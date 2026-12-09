@@ -45,7 +45,7 @@ pub fn fold(entries: Vec<Context>) -> Vec<Node> {
                     log::warn!("[log] fork target {upto} of node {} is missing", entry.node);
                     continue;
                 };
-                let prefix = parent.contexts().entries()[..=index].to_vec();
+                let prefix = parent.contexts().entries()[..index].to_vec();
                 if let Some(node) = nodes.get_mut(&entry.node) {
                     node.extend_contexts(prefix);
                 }
@@ -87,6 +87,7 @@ fn settle(node: &mut Node) {
     node.set_phase(phase);
     node.set_job(None);
     node.clear_pending();
+    node.set_delivered(true);
 }
 
 fn phase_of(node: &Node) -> Phase {

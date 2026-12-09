@@ -121,9 +121,12 @@ pub struct Node {
     phase: Phase,
     job: Option<JobId>,
     spawn: Option<Spawn>,
+    /// 父节点最后一条 user 消息的 id
+    fork_upto: Option<String>,
     pending: Vec<Context>,
     contexts: Arc<Contexts>,
     logged: Option<bool>,
+    delivered: bool,
 }
 
 impl fmt::Display for Node {
@@ -196,6 +199,10 @@ impl Node {
         self.logged
     }
 
+    pub fn delivered(&self) -> bool {
+        self.delivered
+    }
+
     pub(crate) fn share_contexts(&self) -> Arc<Contexts> {
         Arc::clone(&self.contexts)
     }
@@ -229,12 +236,20 @@ impl Node {
         self.spawn = spawn;
     }
 
+    pub(crate) fn set_fork_upto(&mut self, upto: Option<String>) {
+        self.fork_upto = upto;
+    }
+
+    pub(crate) fn take_fork_upto(&mut self) -> Option<String> {
+        self.fork_upto.take()
+    }
+
     pub(crate) fn set_logged(&mut self, logged: Option<bool>) {
         self.logged = logged;
     }
 
-    pub(crate) fn replace_contexts(&mut self, contexts: Arc<Contexts>) {
-        self.contexts = contexts
+    pub(crate) fn set_delivered(&mut self, delivered: bool) {
+        self.delivered = delivered;
     }
 
     pub(crate) fn push_context(&mut self, context: Context) {

@@ -2,7 +2,7 @@ use agent::context::{Context, Contexts, Kind, StopReason};
 use agent::handler::{Agent, AgentOptions};
 use agent::log::Log;
 use agent::router::Router;
-use agent::tree::event::Event;
+use agent::tree::event::{Effect, Event};
 use agent::tree::{ModelRun, Plan, Spawn, Step, ToolCall};
 use agent::tree::{NodeId, Phase, Tree};
 use ai::{Content, Message, Role};
@@ -127,6 +127,23 @@ fn plan(ids: &[&str]) -> Plan {
     }
 }
 
+fn model_plan(ids: &[&str]) -> Plan {
+    Plan {
+        steps: ids
+            .iter()
+            .map(|id| {
+                Step::Spawn(Spawn::ModelRun(ModelRun {
+                    tool: "agent_model".into(),
+                    call_id: Some((*id).into()),
+                    input: vec![Content::new_text("task")],
+                    fork: false,
+                    detached: false,
+                }))
+            })
+            .collect(),
+    }
+}
+
 fn spawn(node: NodeId, parent: Option<NodeId>) -> Context {
     Context::spawn(node, parent, None)
 }
@@ -239,6 +256,17 @@ fn restore_terminal_phases() {
 }
 
 #[test]
+fn restore_marks_nodes_delivered() {
+    let nodes = agent::log::fold(vec![
+        spawn(1, None),
+        Context::message(1, assistant("done")),
+        call_spawn(2, Some(1), "a"),
+        Context::message_with(2, assistant("boom"), StopReason::Error),
+    ]);
+    assert!(nodes.iter().all(|node| node.delivered()));
+}
+
+#[test]
 fn restore_unknown_parent() {
     let nodes = agent::log::fold(vec![spawn(2, Some(9))]);
     assert!(nodes.is_empty());
@@ -264,6 +292,66 @@ fn spawn_written_on_first_round() {
         .collect();
     assert_eq!(spawns.len(), 1, "only the root has run");
     assert_eq!(tree.node(2).expect("child").logged(), None);
+}
+
+#[test]
+fn approval_starts_a_suspended_call() {
+    let recorder = Recorder::new();
+    let (mut tree, _events) = tree_with(&recorder);
+    enqueue(&mut tree, "hello");
+    let mut steps = plan(&["a"]);
+    if let Step::Spawn(Spawn::ToolCall(call)) = &mut steps.steps[0] {
+        call.suspended = true;
+    }
+    complete(&mut tree, 1, calls(&["a"]), Some(steps));
+
+    let child = tree.node(1).expect("root").children()[0];
+    assert_eq!(tree.node(child).expect("child").phase(), Phase::Suspended);
+    let effects = tree.reduce(Event::Approve {
+        node: child,
+        call_id: "a".into(),
+    });
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Launch { .. })),
+        "the approved call starts"
+    );
+    assert_eq!(tree.node(child).expect("child").phase(), Phase::Running);
+}
+
+#[test]
+fn prompt_to_a_call_node_is_ignored() {
+    let recorder = Recorder::new();
+    let (mut tree, _events) = tree_with(&recorder);
+    enqueue(&mut tree, "hello");
+    let mut steps = plan(&["a"]);
+    if let Step::Spawn(Spawn::ToolCall(call)) = &mut steps.steps[0] {
+        call.suspended = true;
+    }
+    complete(&mut tree, 1, calls(&["a"]), Some(steps));
+
+    let child = tree.node(1).expect("root").children()[0];
+    let prompt = Message::new(Role::System, vec![Content::new_text("be careful")]);
+    let effects = tree.reduce(Event::AppendPrompt {
+        node: Some(child),
+        prompt,
+    });
+    assert!(effects.is_empty(), "the prompt is ignored");
+    assert!(tree.node(child).expect("child").pending().is_empty());
+
+    let effects = tree.reduce(Event::Deny {
+        node: child,
+        call_id: "a".into(),
+        reason: "refused".into(),
+    });
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Launch { node, .. } if *node == child)),
+        "the denied call does not run"
+    );
+    assert_eq!(tree.node(child).expect("child").phase(), Phase::Failed);
 }
 
 #[test]
@@ -390,6 +478,27 @@ fn answer_write_failure_keeps_the_error_in_memory() {
 }
 
 #[test]
+fn child_write_failure_resumes_the_parent() {
+    let recorder = Recorder::new();
+    let (mut tree, _events) = tree_with(&recorder);
+    enqueue(&mut tree, "hello");
+    complete(&mut tree, 1, calls(&["a"]), Some(model_plan(&["a"])));
+    let child = tree.node(1).expect("root").children()[0];
+
+    recorder.fail_at(6);
+    let effects = complete(&mut tree, child, assistant("done"), None);
+
+    assert_eq!(tree.node(child).expect("child").phase(), Phase::Failed);
+    assert_eq!(tree.node(1).expect("root").phase(), Phase::Running);
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Launch { node, .. } if *node == 1)),
+        "the parent continuation starts"
+    );
+}
+
+#[test]
 fn runtime_logs_reach_subscribers_only() {
     let recorder = Recorder::new();
     let (mut tree, mut events) = tree_with(&recorder);
@@ -509,8 +618,28 @@ fn fork_restores_the_parent_prefix() {
     let recorder = Recorder::new();
     let (mut tree, _events) = tree_with(&recorder);
     enqueue(&mut tree, "hello");
+    complete(&mut tree, 1, assistant("hi"), None);
+
+    // 第二轮生成子节点, 锚点是本轮的 user 消息, 只继承它之前的完整历史
+    enqueue(&mut tree, "again");
     complete(&mut tree, 1, calls(&["a"]), Some(plan(&["a"])));
     let child = tree.node(1).expect("root").children()[0];
+    let live_prefix = tree
+        .node(child)
+        .expect("child")
+        .contexts()
+        .entries()
+        .iter()
+        .map(|context| context.id.clone())
+        .collect::<Vec<_>>();
+    let root_prefix = tree.node(1).expect("root").contexts().entries()[..2]
+        .iter()
+        .map(|context| context.id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        live_prefix, root_prefix,
+        "the live fork inherits the prefix"
+    );
     complete(&mut tree, child, tool_result("a", "done"), None);
 
     let nodes = agent::log::fold(recorder.lines());
@@ -525,6 +654,11 @@ fn fork_restores_the_parent_prefix() {
         .map(|context| &context.id)
         .collect::<Vec<_>>();
     assert_eq!(prefix, expected, "the fork prefix is restored");
+    assert_eq!(
+        root.contexts().entries().len(),
+        5,
+        "the current turn stays in the parent"
+    );
 }
 
 #[test]
@@ -599,6 +733,40 @@ fn continuation_runs_the_projection_before_pending() {
         .filter_map(Context::message_data)
         .any(|message| message.clone().to_text().contains("queued"));
     assert!(queued, "the queued message runs after the continuation");
+}
+
+#[test]
+fn reactivated_child_does_not_deliver_again() {
+    let recorder = Recorder::new();
+    let (mut tree, _events) = tree_with(&recorder);
+    enqueue(&mut tree, "hello");
+    complete(
+        &mut tree,
+        1,
+        calls(&["a", "b"]),
+        Some(model_plan(&["a", "b"])),
+    );
+    let child = tree.node(1).expect("root").children()[0];
+
+    complete(&mut tree, child, assistant("first result"), None);
+    tree.reduce(Event::Enqueue {
+        node: Some(child),
+        input: user("run again"),
+    });
+    complete(&mut tree, child, assistant("second result"), None);
+
+    let results = tree
+        .node(1)
+        .expect("root")
+        .contexts()
+        .entries()
+        .iter()
+        .filter_map(Context::message_data)
+        .flat_map(|message| &message.content)
+        .filter(|content| matches!(content, Content::ToolCallRes { call_id, .. } if call_id == "a"))
+        .count();
+    assert_eq!(results, 1, "the child delivers once");
+    assert_eq!(tree.node(child).expect("child").phase(), Phase::Done);
 }
 
 #[test]
@@ -732,7 +900,19 @@ fn detached_child_delivers_a_message() {
             .is_some_and(Spawn::is_detached)
     );
     complete(&mut tree, child, assistant("background done"), None);
-    let delivered = tree
+    let queued = tree
+        .node(1)
+        .expect("root")
+        .pending()
+        .iter()
+        .filter_map(Context::message_data)
+        .any(|message| {
+            message.role.is_user() && message.clone().to_text().contains("background done")
+        });
+    assert!(queued, "a background node queues a user message");
+
+    complete(&mut tree, 1, assistant("done"), None);
+    let consumed = tree
         .node(1)
         .expect("root")
         .contexts()
@@ -742,7 +922,7 @@ fn detached_child_delivers_a_message() {
         .any(|message| {
             message.role.is_user() && message.clone().to_text().contains("background done")
         });
-    assert!(delivered, "a background node delivers a user message");
+    assert!(consumed, "the next round consumes the queued message");
 
     let nodes = agent::log::fold(recorder.lines());
     let restored = nodes

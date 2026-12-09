@@ -7,7 +7,7 @@ use crate::context::Context;
 use crate::log::{Log, fold};
 pub use node::{ModelRun, Node, Plan, Spawn, Step, ToolCall};
 pub use phase::Phase;
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path};
 use tokio::sync::broadcast;
 
 pub type NodeId = i64;
@@ -58,6 +58,10 @@ impl Tree {
 
     pub fn node(&self, id: NodeId) -> Option<&Node> {
         self.nodes.get(&id)
+    }
+
+    pub(crate) fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
+        self.nodes.get_mut(&id)
     }
 
     pub fn root(&self) -> Option<NodeId> {
@@ -126,17 +130,22 @@ impl Tree {
 
     /// 选定服务节点的模型
     pub(crate) fn select(&mut self, node: NodeId, tool: String) {
-        if let Some(current) = self.nodes.get_mut(&node) {
+        if let Some(current) = self.node_mut(node) {
             current.set_tool(tool.clone());
         }
         self.publish(&Context::select(node, tool));
     }
 
     pub(crate) fn set_phase(&mut self, node: NodeId, phase: Phase) {
-        let Some(current) = self.nodes.get_mut(&node) else {
-            return;
+        let before = match self.node_mut(node) {
+            Some(current) => {
+                let before = current.phase();
+                current.set_phase(phase);
+                before
+            }
+            None => return,
         };
-        match (current.phase().is_terminal(), phase.is_terminal()) {
+        match (before.is_terminal(), phase.is_terminal()) {
             (false, true) => {
                 debug_assert!(self.active > 0, "active node count underflow");
                 self.active -= 1;
@@ -144,7 +153,6 @@ impl Tree {
             (true, false) => self.active += 1,
             _ => (),
         }
-        current.set_phase(phase);
         self.publish(&Context::phase(node, phase));
     }
 
@@ -164,8 +172,18 @@ impl Tree {
         let fork = spawn.as_ref().is_some_and(Spawn::need_fork);
         let mut node = Node::new(node_id, parent, phase);
         node.set_spawn(spawn);
-        if fork && let Some(parent) = parent.and_then(|parent| self.nodes.get(&parent)) {
-            node.replace_contexts(Arc::new(parent.contexts().to_owned()));
+        if fork && let Some(parent) = parent.and_then(|parent| self.node(parent)) {
+            let entries = parent.contexts().entries();
+            let anchor = entries.iter().rposition(|context| {
+                context
+                    .message_data()
+                    .is_some_and(|message| message.role.is_user())
+            });
+            // 只继承父节点已完成的轮次
+            if let Some(index) = anchor.filter(|index| *index > 0) {
+                node.extend_contexts(entries[..index].iter().cloned());
+                node.set_fork_upto(Some(entries[index].id.clone()));
+            }
         }
         self.nodes.insert(node_id, node);
         if !phase.is_terminal() {
@@ -173,7 +191,7 @@ impl Tree {
         }
         match parent {
             Some(parent_id) => {
-                if let Some(parent) = self.nodes.get_mut(&parent_id) {
+                if let Some(parent) = self.node_mut(parent_id) {
                     parent.push_child(node_id);
                 }
             }
