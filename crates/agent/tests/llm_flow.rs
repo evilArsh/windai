@@ -1,10 +1,6 @@
-//! 一次真实请求把 Tree 从入队推到静止
-//!
 //! ```bash
 //! cargo test -p agent --test llm_flow -- --include-ignored --nocapture
 //! ```
-//!
-//! 提供商参数取自仓库根目录的 .env, 日志直接打印到标准输出
 
 use agent::context::{Context, Kind};
 use agent::handler::AgentHandle;
