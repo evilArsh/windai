@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 use url::Url;
-use utils::name::is_name_char;
+use utils::name::{is_lower_name, is_symbol};
 
 /// 清单文件名
 pub const MOD_MANIFEST: &str = "mod.json";
@@ -18,11 +18,14 @@ pub const MOD_MODELS_DIR: &str = "./models";
 /// 可作为 prompt 读取的扩展名
 pub const MOD_PROMPT_EXTS: [&str; 3] = ["md", "txt", "html"];
 
-/// 名字的字符集为 `^[a-z][a-z0-9_-]{1,62}$`
-const NAME_HINT: &str = "must start with a lowercase letter and hold 2 to 63 characters from \
+const NAME_MIN: usize = 2;
+/// 名字与标识符的长度上限
+const NAME_MAX: usize = 40;
+/// 名字的字符集为 `^[a-z][a-z0-9_-]{1,39}$`
+const NAME_HINT: &str = "must start with a lowercase letter and hold 2 to 40 characters from \
                          lowercase letters, digits, underscores and hyphens";
-/// 标识符的字符集为 `^[a-zA-Z_][a-zA-Z0-9_-]{0,62}$`
-const SYMBOL_HINT: &str = "must start with a letter or an underscore and hold at most 63 \
+/// 标识符的字符集为 `^[a-zA-Z_][a-zA-Z0-9_-]{0,39}$`
+const SYMBOL_HINT: &str = "must start with a letter or an underscore and hold at most 40 \
                            letters, digits, underscores or hyphens";
 /// 命令行的每个词都不能向上跳出所在目录
 const COMMAND_HINT: &str = "must not contain a `..` path component";
@@ -32,8 +35,8 @@ const MIN_URL_LEN: usize = 8;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
-    /// Unique mod name, matching `^[a-z][a-z0-9_-]{1,30}$`.
-    #[schemars(regex(pattern = "^[a-z][a-z0-9_-]{1,62}$"), length(min = 2, max = 30))]
+    /// Unique mod name, matching `^[a-z][a-z0-9_-]{1,39}$`.
+    #[schemars(regex(pattern = "^[a-z][a-z0-9_-]{1,39}$"), length(min = 2, max = 40))]
     pub name: String,
     /// Monotonically increasing version, at least 1.
     #[schemars(range(min = 1))]
@@ -112,7 +115,11 @@ impl Manifest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        check(name_ok(&self.name), "name", NAME_HINT)?;
+        check(
+            (NAME_MIN..=NAME_MAX).contains(&self.name.len()) && is_lower_name(&self.name),
+            "name",
+            NAME_HINT,
+        )?;
         check(
             self.version >= 1,
             "version",
@@ -127,7 +134,7 @@ impl Manifest {
         }
         for (key, server) in &self.mcp_servers {
             let field = format!("mcp_servers.{key}");
-            check(symbol_ok(key), &field, SYMBOL_HINT)?;
+            check(key.len() <= NAME_MAX && is_symbol(key), &field, SYMBOL_HINT)?;
             match (&server.command, &server.url) {
                 (Some(command), None) => {
                     check(
@@ -194,25 +201,6 @@ fn check(ok: bool, field: impl ToString, reason: impl ToString) -> Result<()> {
     }
 }
 
-fn name_ok(value: &str) -> bool {
-    let mut chars = value.chars();
-    match chars.next() {
-        Some(first) if first.is_ascii_lowercase() => {}
-        _ => return false,
-    }
-    (2..=63).contains(&value.len())
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
-}
-
-fn symbol_ok(value: &str) -> bool {
-    let mut chars = value.chars();
-    match chars.next() {
-        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
-        _ => return false,
-    }
-    value.len() <= 63 && value.chars().all(is_name_char)
-}
-
 fn path_word_ok(value: &str) -> bool {
     !value.is_empty()
         && !Path::new(value)
@@ -255,6 +243,16 @@ mod tests {
             let raw = format!(r#"{{"name":"{name}","version":1}}"#);
             assert!(Manifest::parse(&raw).is_err(), "{name} must be rejected");
         }
+    }
+
+    #[test]
+    fn a_name_holds_at_most_forty_characters() {
+        let longest = format!(r#"{{"name":"{}","version":1}}"#, "a".repeat(40));
+        assert_eq!(manifest(&longest).name.len(), 40);
+
+        let longer = format!(r#"{{"name":"{}","version":1}}"#, "a".repeat(41));
+        let result = Manifest::parse(&longer);
+        assert!(matches!(result, Err(ModError::ManifestField { .. })));
     }
 
     #[test]

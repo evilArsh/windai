@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
 use std::sync::LazyLock;
-use utils::name::is_name_char;
+use utils::name::is_name;
 
 pub(crate) const MODEL_SOURCE: &str = "agent_model";
 
@@ -55,13 +55,7 @@ impl<'a> ToolId<'a> {
         self.source
     }
     pub fn is_valid(&self) -> bool {
-        self.name.len() <= NAME_MAX
-            && Self::valid_component(self.name)
-            && Self::valid_component(self.source)
-    }
-
-    fn valid_component(component: &str) -> bool {
-        !component.is_empty() && component.chars().all(is_name_char)
+        self.name.len() <= NAME_MAX && is_name(self.name) && is_name(self.source)
     }
 
     pub fn unique_name(&self) -> Result<String> {

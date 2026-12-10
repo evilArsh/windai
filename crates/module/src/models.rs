@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use utils::name::is_name_char;
+use utils::name::is_name;
 
 const NAME_MAX: usize = 32;
 const MODEL_EXT: &str = "json";
@@ -133,5 +133,5 @@ fn from_file(path: &Path) -> Result<Vec<Model>> {
 
 /// 模型名同时是工具名的组成部分，越界会在注册时被丢弃，因此在装载处就拒绝
 fn name_ok(value: &str) -> bool {
-    (1..=NAME_MAX).contains(&value.len()) && value.chars().all(is_name_char)
+    value.len() <= NAME_MAX && is_name(value)
 }
