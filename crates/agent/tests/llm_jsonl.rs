@@ -1,24 +1,24 @@
-//! 一次真实 LLM 流程, 把全部事件写成 jsonl 供观察
+//! One real LLM flow, writing every event as jsonl for observation
 //!
-//! 日志写入 `~/.windai_test`:
+//! Logs are written to `~/.windai_test`:
 //!
-//! - `<file>` 记录全部事件, 包含 Select/Phase/Prompt/Fork
-//! - `<stem>.session.jsonl` 是 Agent 会话日志, 只记录可恢复的事件
+//! - `<file>` records every event, including Select/Phase/Prompt/Fork
+//! - `<stem>.session.jsonl` is the agent session log, holding only restorable events
 //!
-//! 环境变量:
+//! Environment variables:
 //!
-//! - `WIND_TEST_TASK` 首轮任务
-//! - `WIND_TEST_FOLLOW_UP` 追问
-//! - `WIND_TEST_CLEAR` 运行前删除本次的两个日志文件, 默认 false
-//! - `WIND_TEST_AUTO_APPROVE` 自动批准工具调用, 默认 true; 关闭后遇到审批即停止
-//! - `WIND_TEST_FILE` 流程日志文件名, 默认 flow.jsonl
+//! - `WIND_TEST_TASK` first-round task
+//! - `WIND_TEST_FOLLOW_UP` follow-up question
+//! - `WIND_TEST_CLEAR` delete both log files of this run before starting, default false
+//! - `WIND_TEST_AUTO_APPROVE` approve tool calls automatically, default true; when disabled the run stops at the first approval request
+//! - `WIND_TEST_FILE` flow log file name, default flow.jsonl
 //!
-//! 运行结束不删除日志
+//! Logs are not deleted when the run ends
 //!
-//! 两个布尔阀门的全部组合:
+//! Every combination of the two boolean switches:
 //!
 //! ```bash
-//! # clear=false, auto_approve=true, file=flow.jsonl (默认)
+//! # clear=false, auto_approve=true, file=flow.jsonl (default)
 //! cargo test -p agent --test llm_jsonl -- --include-ignored --nocapture
 //!
 //! # clear=false, auto_approve=false
@@ -31,32 +31,32 @@
 //! WIND_TEST_CLEAR=true WIND_TEST_AUTO_APPROVE=false cargo test -p agent --test llm_jsonl -- --include-ignored --nocapture
 //! ```
 //!
-//! 文件名阀门:
+//! File name switch:
 //!
 //! ```bash
-//! # 每次清空, 写入 run1 这一组日志
+//! # clear each time, write the run1 log pair
 //! WIND_TEST_CLEAR=true WIND_TEST_FILE=run1.jsonl cargo test -p agent --test llm_jsonl -- --include-ignored --nocapture
 //!
-//! # 不清空, 在已有日志后追加
+//! # keep the existing logs and append
 //! WIND_TEST_FILE=run1.jsonl cargo test -p agent --test llm_jsonl -- --include-ignored --nocapture
 //!
-//! # 不清空并停在审批请求
+//! # keep the existing logs and stop at the approval request
 //! WIND_TEST_AUTO_APPROVE=false WIND_TEST_FILE=approval.jsonl cargo test -p agent --test llm_jsonl -- --include-ignored --nocapture
 //! ```
 //!
-//! 任务与追问阀门:
+//! Task and follow-up switches:
 //!
 //! ```bash
-//! # 自定义首轮任务
+//! # custom first-round task
 //! WIND_TEST_TASK='用一句话解释 recursion' cargo test -p agent --test llm_jsonl -- --include-ignored --nocapture
 //!
-//! # 自定义首轮任务与追问
+//! # custom first-round task and follow-up
 //! WIND_TEST_TASK='先回答 2+2, 再识别 https://example.com/a.png 并设置 fork=true' \
 //! WIND_TEST_FOLLOW_UP='再回答一次 2+2' \
 //! cargo test -p agent --test llm_jsonl -- --include-ignored --nocapture
 //! ```
 //!
-//! 全部阀门叠加:
+//! All switches at once:
 //!
 //! ```bash
 //! WIND_TEST_CLEAR=true \
@@ -93,7 +93,7 @@ const DEFAULT_TASK: &str = "\
 const DEFAULT_FOLLOW_UP: &str = "再回答一次: 2+2 等于几";
 const DEFAULT_FILE: &str = "flow.jsonl";
 
-/// 一次往返的最长等待时间
+/// Longest wait for one round trip
 const FLOW_TIMEOUT: Duration = Duration::from_secs(180);
 
 struct Config {
@@ -116,7 +116,7 @@ impl Config {
     }
 }
 
-/// 全部事件流, 用于观察一次流程
+/// Every event stream, for observing one flow
 struct FlowLog {
     file: File,
     kinds: BTreeSet<String>,

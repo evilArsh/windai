@@ -60,7 +60,7 @@ pub fn ds_llm_flow_router() -> Router {
     router
 }
 
-/// 挂上真实路由的 Agent
+/// Agent wired to the real router
 pub fn start(router: Router, session: PathBuf) -> (AgentHandle, tokio::task::JoinHandle<()>) {
     let (agent, handle) = Agent::new(AgentOptions {
         router,
@@ -70,12 +70,12 @@ pub fn start(router: Router, session: PathBuf) -> (AgentHandle, tokio::task::Joi
     (handle, tokio::spawn(agent.run()))
 }
 
-/// 一条用户消息
+/// One user message
 pub fn user(text: &str) -> Message {
     Message::new(Role::User, vec![Content::new_text(text)])
 }
 
-/// 一条系统消息
+/// One system message
 pub fn system(text: &str) -> Message {
     Message::new(Role::System, vec![Content::new_text(text)])
 }
@@ -87,7 +87,7 @@ fn adapter(key: &str) -> AdapterType {
     }
 }
 
-/// 模型配置: json 对象转成 Map
+/// Model config: a json object turned into a Map
 fn config(value: Value) -> Map<String, Value> {
     match value {
         Value::Object(config) => config,

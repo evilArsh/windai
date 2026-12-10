@@ -47,7 +47,7 @@ impl JobDispatcher {
         }
     }
 
-    // todo: panic 兜底
+    // todo: catch panics
     pub fn dispatch(&self, ctx: TaskContext, task: Box<dyn Job>) {
         let node = ctx.node;
         let job = ctx.job;

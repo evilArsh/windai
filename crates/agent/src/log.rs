@@ -7,7 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-/// 会话日志, 同步追加
+/// Session log, appended synchronously
 pub struct Log {
     writer: Option<Box<dyn Write + Send>>,
     path: PathBuf,
@@ -15,7 +15,7 @@ pub struct Log {
 }
 
 impl Log {
-    /// 以追加方式打开, 失败时退化为内存模式
+    /// Opened in append mode, falls back to memory mode on failure
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let writer: Option<Box<dyn Write + Send>> = match Self::create(&path) {

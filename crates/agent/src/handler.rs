@@ -13,10 +13,10 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
-/// 事件循环最多积压的事件数
+/// Maximum number of events the event loop can backlog
 const EVENT_CAPACITY: usize = 1024;
 
-/// 订阅者最多滞留的日志数
+/// Maximum number of log entries a subscriber can lag behind
 const SUBSCRIBER_CAPACITY: usize = 256;
 
 #[derive(Clone)]
@@ -105,7 +105,7 @@ impl AgentHandle {
 pub struct AgentOptions {
     pub cancel: CancellationToken,
     pub router: Router,
-    /// 会话 jsonl 路径
+    /// Path of the session jsonl
     pub session: PathBuf,
 }
 

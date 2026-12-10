@@ -3,7 +3,7 @@ use ai::{Body, Model};
 use rule::{EvalContext, RuleSet};
 use serde_json::Value;
 
-/// 注入 `$ctx` 上下文
+/// Build the `$ctx` context
 pub(crate) fn context_of(model: &Model) -> EvalContext {
     match serde_json::to_value(model) {
         Ok(value) => EvalContext::from(value),
@@ -42,7 +42,7 @@ pub(crate) fn compile_rules(rule_str: &str) -> Result<RuleSet> {
     RuleSet::from_json(rule_str).map_err(denied)
 }
 
-/// 编译失败只记警告，规则集缺省
+/// A compilation failure only logs a warning, the rules are dropped
 pub(crate) fn rules_of(model: &Model) -> Option<RuleSet> {
     let rule_str = model.rule_str.as_deref()?.trim();
     if rule_str.is_empty() {

@@ -19,7 +19,7 @@ const TASK: &str = "用一句话回答: 2+2 等于几;
 识别https://raw.giteeusercontent.com/pcio/windflow/raw/main/docs/preview.png中的内容.";
 const FOLLOW_UP: &str = "再回答一次: 2+2 等于几";
 
-/// 一次往返的最长等待时间
+/// Longest wait for one round trip
 const FLOW_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[ignore = "need .env"]
@@ -46,7 +46,7 @@ async fn a_real_llm_flow_test() {
     .expect("the first round reaches quiescence before the timeout");
     assert!(!first.to_text().is_empty(), "the first round has an output");
 
-    // 提示词插在日志末尾, 没有用户消息时保留到下一轮请求
+    // the prompt is appended to the log and kept for the next request when there is no user message
     let node = root.expect("the root node is created");
     handle
         .append_prompt(Some(node), common::system("本轮回答必须以 [round2] 开头"))
@@ -69,7 +69,7 @@ async fn a_real_llm_flow_test() {
         "the mid-history system prompt reaches the model: {text}"
     );
 
-    // 会话文件能折叠成封闭树, 工具结果与最终回答都在
+    // the session file folds into a closed tree holding the tool result and the final answer
     handle.shutdown();
     runner.await.expect("finish writing session records");
     let restored = Tree::restore(fold(Log::read(&session)), broadcast::channel(16).0);

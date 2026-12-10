@@ -6,58 +6,58 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::mem;
 
-/// 一条日志
+/// One log entry
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Context {
-    /// 所属节点
+    /// Owning node
     pub node: NodeId,
-    /// 日志条目的唯一标识
+    /// Unique identifier of the log entry
     pub id: String,
-    /// 所属任务的用户消息 id
+    /// Id of the user message of the owning task
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
-    /// 毫秒时间戳
+    /// Timestamp in milliseconds
     pub at: i64,
     #[serde(flatten)]
     pub data: Kind,
 }
 
-/// 日志内容
+/// Log payload
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Kind {
-    /// 节点首次运行
+    /// First run of the node
     Spawn {
         parent: Option<NodeId>,
         data: Option<Spawn>,
     },
-    /// 子节点继承父节点在 upto 之前的上下文, upto 是最后一条 user 消息
+    /// The child inherits the parent context before upto, which is the last user message
     Fork { from: NodeId, upto: String },
-    /// 一条消息
+    /// One message
     Message {
         data: Message,
         #[serde(default, skip_serializing_if = "StopReason::is_end")]
         stop_reason: StopReason,
     },
-    /// 追加的提示词
+    /// Appended prompt
     Prompt { data: Message },
-    /// 待批准的调用
+    /// Call waiting for approval
     Approve {
         call_id: String,
         tool: String,
         args: Value,
     },
-    /// 选定的模型
+    /// Selected model
     Select { tool: String },
-    /// 阶段迁移
+    /// Phase transition
     Phase { to: Phase },
-    /// 流式增量
+    /// Streaming delta
     Delta { delta: Vec<BlockDelta> },
-    /// 故障记录
+    /// Recorded fault
     Fault { error: String },
 }
 
-/// 消息的结束原因
+/// Why a message stopped
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
@@ -170,7 +170,7 @@ impl Context {
         )
     }
 
-    /// 是否写入会话日志
+    /// Whether it goes into the session log
     pub fn should_record(&self) -> bool {
         matches!(
             self.data,
@@ -182,7 +182,7 @@ impl Context {
         )
     }
 
-    /// 是否进入节点的请求上下文
+    /// Whether it enters the request context of the node
     pub fn is_request_context(&self) -> bool {
         self.is_message() || matches!(&self.data, Kind::Prompt { data } if data.role.is_system())
     }
@@ -218,7 +218,7 @@ impl Context {
     }
 }
 
-/// 节点的请求上下文
+/// Request context of a node
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Contexts {
     entries: Vec<Context>,
@@ -249,7 +249,7 @@ impl Contexts {
         self.last_message().map(|(message, _)| message)
     }
 
-    /// 最近一条消息及其结束原因
+    /// Last message and its stop reason
     pub fn last_message(&self) -> Option<(&Message, StopReason)> {
         self.entries
             .iter()
@@ -260,7 +260,7 @@ impl Contexts {
             })
     }
 
-    /// 模型请求的历史投影
+    /// History projected for a model request
     pub fn messages(&self) -> Vec<Message> {
         self.entries
             .iter()
@@ -281,7 +281,7 @@ impl Contexts {
             let Kind::Message { data, .. } = &entry.data else {
                 continue;
             };
-            // 上一个任务在进入下一个任务前已全部交付
+            // every call of the previous task was delivered before the next task started
             if data.role.is_user() {
                 break;
             }
@@ -303,7 +303,7 @@ impl Contexts {
                     _ => (),
                 }
             }
-            // 本轮没有新增缺口, 更早的轮次同理
+            // this round adds no gap, so earlier rounds add none either
             if data.role.is_assistant() && missing.len() == before {
                 break;
             }
@@ -325,7 +325,7 @@ impl Contexts {
         if missing.is_empty() {
             return;
         }
-        // 补在所属任务末尾, 保留后来轮次的顺序
+        // appended at the end of the owning task, keeping later rounds in order
         for entry in mem::take(&mut self.entries).into_iter().rev() {
             if let Some(results) = entry.parent_id.as_ref().and_then(|id| missing.remove(id)) {
                 self.entries.extend(results.into_iter().rev());

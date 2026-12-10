@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-/// 注册的模型与注册时编译好的规则
+/// A registered model and its rules compiled at registration
 pub(crate) struct RegisteredModel {
     tool: ModelTool,
     rules: Option<Arc<RuleSet>>,
@@ -178,7 +178,7 @@ impl Router {
         }
     }
 
-    /// 按声明的 schema 缓存, 内容变化时重新编译
+    /// Cached per declared schema, recompiled when the content changes
     fn validator(&self, name: &str, schema: &Value) -> Result<Arc<Validator>> {
         let cached = {
             let validators = self

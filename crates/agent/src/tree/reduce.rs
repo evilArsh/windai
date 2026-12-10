@@ -380,7 +380,7 @@ impl Tree {
             return vec![];
         }
         let spawn = current.spawn().cloned().map(|spawn| match spawn {
-            // 模型节点的内容以消息落库, 不重复写进 Spawn
+            // model node content is logged as messages, not repeated in Spawn
             Spawn::ModelRun(run) => Spawn::ModelRun(ModelRun {
                 input: Vec::new(),
                 ..run

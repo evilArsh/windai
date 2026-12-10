@@ -100,17 +100,17 @@ pub struct Tool {
     pub name: String,
     pub description: String,
     pub input: Option<Schema>,
-    /// 是否允许模型选择运行模式
+    /// Whether the model may choose the run mode
     ///
-    /// 开启后可选择同步或后台执行，关闭或未指定时同步执行
+    /// When enabled the call may run sync or in background, when disabled or unset it runs sync
     pub mode: bool,
-    /// 是否允许模型选择继承父节点上下文
+    /// Whether the model may inherit the parent context
     ///
-    /// 开启后可选择复制父节点上下文，关闭或未指定时不复制
+    /// When enabled the parent context may be copied, when disabled or unset it is not copied
     pub fork: bool,
-    /// 是否允许模型根据上下文决定本次调用需要审批
+    /// Whether the model may request approval for this call
     ///
-    /// 开启后可请求人工审批，未请求或明确选择 false 时直接执行
+    /// When enabled approval may be requested, when not requested or explicitly false the call runs directly
     pub approval: bool,
 }
 

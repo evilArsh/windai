@@ -161,7 +161,7 @@ impl Block {
         changed
     }
 
-    /// 片段并入本块，返回内容是否发生变化
+    /// Merge a fragment into this block, returns whether the content changed
     pub fn absorb(&mut self, fragment: Content) -> bool {
         match fragment {
             Content::Reasoning { content, signature } => {
@@ -188,7 +188,7 @@ impl Block {
     }
 }
 
-/// 块对外的一次增量，不是累计内容
+/// One delta emitted for the block, not the accumulated content
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BlockDelta {
     pub index: i64,

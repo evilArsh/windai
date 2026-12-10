@@ -37,7 +37,7 @@ pub enum Spawn {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ModelRun {
     pub tool: String,
-    /// 模型调用能力可能以 tool_call 的方式承载
+    /// The model call may be carried by a tool_call
     pub call_id: Option<String>,
     pub input: Vec<Content>,
     pub fork: bool,
@@ -123,15 +123,15 @@ pub struct Node {
     phase: Phase,
     job: Option<JobId>,
     spawn: Option<Spawn>,
-    /// 父节点最后一条 user 消息的 id
+    /// Id of the last user message of the parent node
     fork_upto: Option<String>,
     pending: Vec<Pending>,
     contexts: Arc<Contexts>,
-    /// 已发起首轮，创建记录已发出
+    /// First round started, the spawn record has been emitted
     started: bool,
-    /// 结构记录写入成功，可从日志重建
+    /// The structural record was written, the node can be rebuilt from the log
     restorable: bool,
-    /// 当前任务最后一条 user 消息的 id
+    /// Id of the last user message of the current task
     anchor: Option<String>,
     delivered: bool,
 }

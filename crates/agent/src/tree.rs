@@ -17,9 +17,9 @@ pub struct Tree {
     root: Option<NodeId>,
     node_seq: NodeId,
     job_seq: JobId,
-    /// 非终止节点数
+    /// Number of non-terminal nodes
     active: usize,
-    /// 全部日志的推送端
+    /// Sender of every log entry
     events: broadcast::Sender<Context>,
 }
 
@@ -35,7 +35,7 @@ impl Tree {
         }
     }
 
-    /// 树所有节点
+    /// All nodes of the tree
     pub fn nodes(&self) -> impl Iterator<Item = &Node> {
         self.nodes.values()
     }
@@ -157,7 +157,7 @@ impl Tree {
                     .message_data()
                     .is_some_and(|message| message.role.is_user())
             });
-            // 只继承父节点已完成的轮次
+            // inherit only the rounds the parent already completed
             if let Some(index) = anchor {
                 node.extend_contexts(entries[..index].iter().cloned());
                 node.set_fork_upto(Some(entries[index].id.clone()));
