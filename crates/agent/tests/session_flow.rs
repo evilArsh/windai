@@ -1,0 +1,372 @@
+use agent::context::{Context, Kind, StopReason};
+use agent::error::CoreError;
+use agent::handler::{Agent, AgentHandle, AgentOptions};
+use agent::log::{Log, fold};
+use agent::router::Router;
+use agent::tools::{ModelTool, Tool, ToolHost};
+use agent::tree::Phase;
+use ai::{AdapterType, Content, Message, Model, Role};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use std::io::ErrorKind;
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+struct Session {
+    handle: AgentHandle,
+    events: broadcast::Receiver<Context>,
+    runner: JoinHandle<()>,
+}
+
+impl Session {
+    fn open(path: &Path, router: Router) -> Self {
+        let (agent, handle) = Agent::new(AgentOptions {
+            router,
+            session: path.into(),
+            cancel: Default::default(),
+        });
+        let events = handle.subscribe();
+        Self {
+            handle,
+            events,
+            runner: tokio::spawn(agent.run()),
+        }
+    }
+
+    async fn until(&mut self, matches: impl Fn(&Context) -> bool) -> Context {
+        timeout(WAIT, async {
+            loop {
+                let event = self.events.recv().await.unwrap();
+                if let Kind::Fault { error } = &event.data {
+                    panic!("unexpected fault on node {}: {error}", event.node);
+                }
+                if matches(&event) {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("expected session event before timeout")
+    }
+
+    async fn close(self) {
+        self.handle.shutdown();
+        timeout(WAIT, self.runner).await.unwrap().unwrap();
+    }
+}
+
+fn text(role: Role, value: &str) -> Message {
+    Message::new(role, vec![Content::new_text(value)])
+}
+
+fn router(listener: &TcpListener, stream: bool) -> Router {
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mut model = Model::new("chat", "", AdapterType::OpenAICompletion, url, "local-test");
+    model.config = Some(
+        [(String::from("stream"), json!(stream))]
+            .into_iter()
+            .collect(),
+    );
+    model.rule_str = Some(r#"[{"kind":"set","path":"temperature","value":0.25}]"#.into());
+    let mut router = Router::new();
+    router
+        .model(ModelTool {
+            name: "chat".into(),
+            description: String::new(),
+            model,
+        })
+        .unwrap();
+    router
+}
+
+async fn next_request(listener: &TcpListener) -> (TcpStream, Value) {
+    timeout(WAIT, async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut body = vec![0; length.expect("JSON request has a content length")];
+        reader.read_exact(&mut body).await.unwrap();
+        (reader.into_inner(), serde_json::from_slice(&body).unwrap())
+    })
+    .await
+    .expect("agent sends the model request before timeout")
+}
+
+async fn complete(mut socket: TcpStream, message: Value, reason: &str) {
+    let body = json!({"id":"r", "created":1, "object":"chat.completion", "model":"chat",
+        "choices":[{"index":0, "finish_reason":reason, "message":message}]})
+    .to_string();
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(reply.as_bytes()).await.unwrap();
+}
+
+struct Lookup;
+
+#[async_trait]
+impl ToolHost for Lookup {
+    fn source(&self) -> &str {
+        "catalog"
+    }
+    fn list_tools(&self) -> Vec<Tool> {
+        vec![Tool {
+            name: "lookup".into(),
+            description: String::new(),
+            input: Some(schemars::schema_for!(u32)),
+            mode: false,
+            fork: false,
+            approval: true,
+        }]
+    }
+    async fn call(&self, tool: &str, arguments: Value) -> Result<Value, CoreError> {
+        Ok(json!({"operation":tool,"item":arguments}))
+    }
+}
+
+#[tokio::test]
+async fn approved_tool_result_reaches_the_next_model_request_and_survives_restart() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let mut router = router(&listener, false);
+    router.tool_host(Arc::new(Lookup)).unwrap();
+    let mut session = Session::open(&path, router.clone());
+    session
+        .handle
+        .append_prompt(None, text(Role::System, "Use the catalog"))
+        .await
+        .unwrap();
+    session
+        .handle
+        .enqueue(None, text(Role::User, "Find 7"))
+        .await
+        .unwrap();
+
+    let (socket, first) = next_request(&listener).await;
+    assert_eq!(first["temperature"], 0.25);
+    assert_eq!(
+        first["messages"],
+        json!([{"role":"system","content":"Use the catalog"},{"role":"user","content":"Find 7"}])
+    );
+    assert!(
+        first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "catalog_m_lookup")
+    );
+    let call = json!({"type":"function","id":"c7","function":{"name":"catalog_m_lookup","arguments":r#"{"params":7,"approval":true}"#}});
+    complete(
+        socket,
+        json!({"role":"assistant","tool_calls":[call]}),
+        "tool_calls",
+    )
+    .await;
+
+    let approval = session
+        .until(|e| matches!(e.data, Kind::Approve { .. }))
+        .await;
+    let Kind::Approve {
+        call_id,
+        tool,
+        args,
+    } = approval.data
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (call_id.as_str(), tool.as_str(), args),
+        ("c7", "catalog_m_lookup", json!(7))
+    );
+    session
+        .handle
+        .approve(approval.node, call_id)
+        .await
+        .unwrap();
+    let (socket, next) = next_request(&listener).await;
+    let messages = next["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[2]["tool_calls"], json!([call]));
+    assert_eq!(messages[3]["role"], "tool");
+    assert_eq!(messages[3]["tool_call_id"], "c7");
+    assert_eq!(
+        serde_json::from_str::<Value>(messages[3]["content"].as_str().unwrap()).unwrap(),
+        json!({"operation":"lookup","item":7})
+    );
+    complete(
+        socket,
+        json!({"role":"assistant","content":"Found 7"}),
+        "stop",
+    )
+    .await;
+    session
+        .until(|e| e.node != approval.node && matches!(e.data, Kind::Phase { to: Phase::Done }))
+        .await;
+    session.close().await;
+
+    let mut reopened = Session::open(&path, router);
+    reopened
+        .handle
+        .enqueue(None, text(Role::User, "Next item"))
+        .await
+        .unwrap();
+    let (socket, after_restart) = next_request(&listener).await;
+    let history = after_restart["messages"].as_array().unwrap();
+    assert_eq!(&history[..4], messages);
+    assert_eq!(
+        &history[4..],
+        [
+            json!({"role":"assistant","content":"Found 7"}),
+            json!({"role":"user","content":"Next item"})
+        ]
+    );
+    complete(
+        socket,
+        json!({"role":"assistant","content":"Ready"}),
+        "stop",
+    )
+    .await;
+    reopened
+        .until(|e| matches!(e.data, Kind::Phase { to: Phase::Done }))
+        .await;
+    reopened.close().await;
+    let nodes = fold(Log::read(&path));
+    assert_eq!(nodes.len(), 2);
+    assert!(nodes.iter().all(|node| node.phase() == Phase::Done));
+    assert_eq!(
+        nodes[0].contexts().last().unwrap().content,
+        [Content::new_text("Ready")]
+    );
+}
+
+async fn start_stream(socket: &mut TcpStream) {
+    socket
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+}
+
+async fn send_text(socket: &mut TcpStream, text: &str) {
+    let chunk = json!({"id":"r", "created":1, "model":"chat", "object":"chat.completion.chunk", "choices":[{"index":0,"delta":{"content":text}}]});
+    socket
+        .write_all(format!("data: {chunk}\n\n").as_bytes())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_an_open_stream_preserves_the_aborted_turn_on_the_next_request() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stream.jsonl");
+    let mut session = Session::open(&path, router(&listener, true));
+    session
+        .handle
+        .enqueue(None, text(Role::User, "First"))
+        .await
+        .unwrap();
+    let (mut socket, first) = next_request(&listener).await;
+    assert_eq!(first["stream"], true);
+    start_stream(&mut socket).await;
+    send_text(&mut socket, "unfinished").await;
+    let partial = session
+        .until(|e| matches!(e.data, Kind::Delta { .. }))
+        .await;
+    let Kind::Delta { delta } = partial.data else {
+        unreachable!()
+    };
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0].content, Content::new_text("unfinished"));
+    session.handle.cancel(partial.node).await.unwrap();
+    session
+        .until(|e| e.node == partial.node && matches!(e.data, Kind::Phase { to: Phase::Aborted }))
+        .await;
+    let closed = timeout(WAIT, socket.read(&mut [0]))
+        .await
+        .expect("cancel closes the provider stream");
+    match closed {
+        Ok(bytes) => assert_eq!(bytes, 0),
+        Err(error) => assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            ),
+            "{error}"
+        ),
+    }
+    session
+        .handle
+        .enqueue(None, text(Role::User, "Again"))
+        .await
+        .unwrap();
+    let (mut next, request) = next_request(&listener).await;
+    assert_eq!(
+        request["messages"],
+        json!([{"role":"user","content":"First"},{"role":"assistant","content":"aborted"},{"role":"user","content":"Again"}])
+    );
+    start_stream(&mut next).await;
+    send_text(&mut next, "All ").await;
+    send_text(&mut next, "done").await;
+    next.shutdown().await.unwrap();
+    let mut fragments = Vec::new();
+    loop {
+        let event = session
+            .until(|e| matches!(e.data, Kind::Delta { .. } | Kind::Message { .. }))
+            .await;
+        match event.data {
+            Kind::Delta { delta } => {
+                fragments.extend(delta.into_iter().map(|block| (block.index, block.content)))
+            }
+            Kind::Message { data, .. } if data.role.is_assistant() => {
+                assert_eq!(data.content, [Content::new_text("All done")]);
+                break;
+            }
+            _ => (),
+        }
+    }
+    assert_eq!(
+        fragments,
+        [
+            (0, Content::new_text("All ")),
+            (0, Content::new_text("done"))
+        ]
+    );
+    session.close().await;
+    let records = Log::read(&path);
+    assert!(!records.iter().any(|r| matches!(
+        r.data,
+        Kind::Delta { .. } | Kind::Phase { .. } | Kind::Select { .. }
+    )));
+    let nodes = fold(records);
+    let entries = nodes[0].contexts().entries();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[1].stop_reason(), Some(StopReason::Aborted));
+    assert_eq!(entries[1].parent_id.as_ref(), Some(&entries[0].id));
+    assert_eq!(entries[3].parent_id.as_ref(), Some(&entries[2].id));
+    assert_eq!(nodes[0].phase(), Phase::Done);
+}

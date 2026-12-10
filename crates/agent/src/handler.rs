@@ -279,18 +279,20 @@ mod tests {
             input: Message::new(Role::User, vec![Content::new_text("task")]),
         }
     }
-    struct FailSpawn(File);
-    impl Write for FailSpawn {
+    struct RejectRecord {
+        file: File,
+        reject: fn(&Context) -> bool,
+    }
+
+    impl Write for RejectRecord {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if serde_json::from_slice::<Context>(bytes)
-                .is_ok_and(|entry| matches!(entry.data, Kind::Spawn { .. }))
-            {
-                return Err(io::Error::other("spawn write failed"));
+            if serde_json::from_slice::<Context>(bytes).is_ok_and(|entry| (self.reject)(&entry)) {
+                return Err(io::Error::other("record write failed"));
             }
-            self.0.write(bytes)
+            self.file.write(bytes)
         }
         fn flush(&mut self) -> io::Result<()> {
-            self.0.flush()
+            self.file.flush()
         }
     }
 
@@ -332,7 +334,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.jsonl");
         let (mut agent, handle) = Agent::new(options(path.clone()));
-        agent.log = Log::with_writer(Box::new(FailSpawn(File::create(&path).unwrap())));
+        agent.log = Log::with_writer(Box::new(RejectRecord {
+            file: File::create(&path).unwrap(),
+            reject: |entry| matches!(entry.data, Kind::Spawn { .. }),
+        }));
         let mut events = handle.subscribe();
         agent.apply(task());
         let failure = agent.event_rx.try_recv().unwrap();
@@ -356,6 +361,51 @@ mod tests {
         );
         assert_eq!(agent.tree.node(1).unwrap().phase(), Phase::Done);
         assert!(!agent.tree.restorable(1));
+    }
+
+    #[tokio::test]
+    async fn losing_a_user_record_only_removes_that_task_from_recovered_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let (mut agent, _) = Agent::new(options(path.clone()));
+        agent.log = Log::with_writer(Box::new(RejectRecord {
+            file: File::create(&path).unwrap(),
+            reject: |entry| {
+                entry.message_data().is_some_and(|msg| {
+                    msg.role.is_user() && msg.content == [Content::new_text("lost")]
+                })
+            },
+        }));
+        agent.apply(task());
+        agent.apply(Event::Enqueue {
+            node: None,
+            input: Message::new(Role::User, vec![Content::new_text("lost")]),
+        });
+        let failure = agent.event_rx.try_recv().unwrap();
+        assert!(
+            matches!(&failure, Event::RecordFailed { context, .. } if context.message_data().unwrap().role.is_user())
+        );
+        agent.apply(failure);
+        agent.apply(task());
+        let live = agent.tree.node(1).unwrap();
+        assert!(live.restorable());
+        let live = live.contexts().entries();
+        assert_eq!(live.len(), 6);
+        let records = Log::read(&path);
+        assert!(
+            records
+                .iter()
+                .any(|r| r.id == live[3].id && r.parent_id.as_ref() == Some(&live[2].id))
+        );
+        let nodes = fold(records);
+        assert_eq!(nodes[0].phase(), Phase::Done);
+        let ids: Vec<_> = nodes[0]
+            .contexts()
+            .entries()
+            .iter()
+            .map(|r| &r.id)
+            .collect();
+        assert_eq!(ids, [&live[0].id, &live[1].id, &live[4].id, &live[5].id]);
     }
 
     #[tokio::test]

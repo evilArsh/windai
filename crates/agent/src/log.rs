@@ -120,3 +120,55 @@ impl Log {
         OpenOptions::new().create(true).append(true).open(path)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Log;
+    use crate::context::Context;
+    use std::fs::File;
+    use std::io::{self, Write};
+
+    struct FailAfterPrefix {
+        file: File,
+        remaining: Option<usize>,
+    }
+
+    impl Write for FailAfterPrefix {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            match &mut self.remaining {
+                Some(0) => {
+                    self.remaining = None;
+                    Err(io::Error::other("partial write"))
+                }
+                Some(remaining) => {
+                    let written = self.file.write(&bytes[..bytes.len().min(*remaining)])?;
+                    *remaining -= written;
+                    Ok(written)
+                }
+                None => self.file.write(bytes),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    #[test]
+    fn append_after_a_partial_write_recovers_on_the_same_writer() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut log = Log::with_writer(Box::new(FailAfterPrefix {
+            file: file.reopen().unwrap(),
+            remaining: Some(6),
+        }));
+        let failed = Context::spawn(1, None, None);
+        assert!(log.append(&failed).is_err());
+        assert_eq!(file.as_file().metadata().unwrap().len(), 6);
+
+        let next = Context::fault(1, "next");
+        log.append(&next).unwrap();
+        let entries = Log::read(file.path());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, next.id);
+    }
+}

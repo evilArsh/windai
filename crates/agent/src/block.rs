@@ -301,3 +301,138 @@ impl BlockAbsorb {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Block, BlockAbsorb, BlockDelta};
+    use ai::{Content, Delta, Meta, Role, Usage};
+
+    fn fragments(changes: Vec<BlockDelta>) -> Vec<(i64, Content)> {
+        changes
+            .into_iter()
+            .map(|delta| (delta.index, delta.content))
+            .collect()
+    }
+
+    #[test]
+    fn interleaved_items_and_kinds_emit_fragments_at_stable_block_indices() {
+        let mut stream = BlockAbsorb::new(Role::Assistant);
+        let call = Content::new_tool_req("", "", Some("{"));
+        let first = stream.absorb_delta(Delta {
+            parts: vec![
+                (0, Content::new_text("")),
+                (9, Content::new_text("one")),
+                (9, call.clone()),
+                (2, Content::new_text("two")),
+            ],
+            meta: Meta {
+                created_at: Some(25),
+                usage: None,
+            },
+        });
+        assert_eq!(
+            fragments(first),
+            [
+                (0, Content::new_text("one")),
+                (1, call),
+                (2, Content::new_text("two"))
+            ]
+        );
+
+        let tail = Content::new_tool_req("call-1", "lookup", Some("}"));
+        let second = stream.absorb_delta(Delta {
+            parts: vec![
+                (2, Content::new_text("!")),
+                (9, tail.clone()),
+                (9, Content::new_text(".")),
+                (9, Content::new_tool_req("call-1", "lookup", None::<String>)),
+            ],
+            ..Delta::default()
+        });
+        assert_eq!(
+            fragments(second),
+            [
+                (2, Content::new_text("!")),
+                (1, tail),
+                (0, Content::new_text("."))
+            ]
+        );
+
+        let usage = Usage {
+            input_tokens: 17,
+            output_tokens: 4,
+            ..Usage::default()
+        };
+        assert!(
+            stream
+                .absorb_delta(Delta {
+                    meta: Meta {
+                        usage: Some(usage),
+                        created_at: None
+                    },
+                    ..Delta::default()
+                })
+                .is_empty()
+        );
+        let message = stream.finish();
+        assert_eq!(message.role, Role::Assistant);
+        assert_eq!(
+            message.meta,
+            Meta {
+                created_at: Some(25),
+                usage: Some(usage)
+            }
+        );
+        assert_eq!(
+            message.content,
+            [
+                Block::new(0, Content::new_text("one.")),
+                Block::new(1, Content::new_tool_req("call-1", "lookup", Some("{}"))),
+                Block::new(2, Content::new_text("two!")),
+            ]
+        );
+    }
+
+    #[test]
+    fn reasoning_and_audio_collect_data_with_late_metadata() {
+        let reasoning = |text: &str, signature: Option<&str>| Content::Reasoning {
+            content: text.into(),
+            signature: signature.map(String::from),
+        };
+        let audio = |data: &str, format: Option<&str>, transcript: Option<&str>| Content::Audio {
+            content: data.into(),
+            format: format.map(String::from),
+            transcript: transcript.map(String::from),
+            extra: None,
+        };
+        let mut stream = BlockAbsorb::new(Role::Assistant);
+        stream.absorb(Delta {
+            parts: vec![(7, reasoning("start", None)), (7, audio("AB", None, None))],
+            ..Delta::default()
+        });
+        let signature = reasoning(" end", Some("signature"));
+        let samples = audio("CD", Some("wav"), None);
+        let transcript = audio("", None, Some("spoken"));
+        let changes = stream.absorb_delta(Delta {
+            parts: vec![
+                (7, samples.clone()),
+                (7, signature.clone()),
+                (7, transcript.clone()),
+                (7, reasoning("", Some("other"))),
+                (7, audio("", Some("mp3"), Some("other"))),
+            ],
+            ..Delta::default()
+        });
+        assert_eq!(
+            fragments(changes),
+            [(1, samples), (0, signature), (1, transcript)]
+        );
+        assert_eq!(
+            stream.blocks(),
+            [
+                Block::new(0, reasoning("start end", Some("signature"))),
+                Block::new(1, audio("ABCD", Some("wav"), Some("spoken"))),
+            ]
+        );
+    }
+}

@@ -16,6 +16,7 @@ fn reader_continues_after_invalid_json_and_utf8() {
     assert_eq!(records[0].id, user.id);
 }
 
+use agent::block::BlockDelta;
 use agent::context::{Contexts, StopReason};
 use agent::log::fold;
 use agent::tree::event::{Effect, Event};
@@ -26,6 +27,16 @@ use tokio::sync::broadcast;
 
 fn text(role: Role, value: &str) -> Message {
     Message::new(role, vec![Content::new_text(value)])
+}
+
+fn tool_requests(call_ids: &[&str]) -> Message {
+    Message::new(
+        Role::Assistant,
+        call_ids
+            .iter()
+            .map(|&id| Content::new_tool_req(id, "tool", None::<String>))
+            .collect(),
+    )
 }
 
 struct Session {
@@ -99,10 +110,7 @@ impl Session {
     fn call(&mut self, spawn: Spawn) {
         self.complete(
             1,
-            Message::new(
-                Role::Assistant,
-                vec![Content::new_tool_req("call", "tool", None::<String>)],
-            ),
+            tool_requests(&["call"]),
             Some(Plan {
                 steps: vec![Step::Spawn(spawn)],
             }),
@@ -289,6 +297,97 @@ fn detached_delivery_opens_a_new_task_and_preserves_the_original_tool_anchor() {
         [Content::new_text("third"), Content::new_text("result")]
     );
     s.complete(1, text(Role::Assistant, "last"), None);
+    s.verify_restore();
+}
+
+#[test]
+fn a_late_background_result_reopens_the_parent_after_its_sync_call_finishes() {
+    let mut s = Session::new();
+    s.enqueue("task");
+    let original = s.tree.node(1).unwrap().anchor().unwrap().to_owned();
+    let background = Spawn::ModelRun(ModelRun {
+        call_id: Some("background".into()),
+        input: vec![Content::new_text("background work")],
+        detached: true,
+        ..Default::default()
+    });
+    s.complete(
+        1,
+        tool_requests(&["background", "call"]),
+        Some(Plan {
+            steps: vec![Step::Spawn(background), Step::Spawn(tool(false, false))],
+        }),
+    );
+    let root = s.tree.node(1).unwrap();
+    assert_eq!(root.phase(), Phase::Awaiting);
+    assert_eq!(root.job(), None);
+    assert!(matches!(root.contexts().last().unwrap().content.as_slice(),
+        [Content::ToolCallRes { call_id, .. }] if call_id == "background"));
+
+    s.complete(3, text(Role::Assistant, "sync done"), None);
+    assert_eq!(
+        s.tree.node(1).unwrap().contexts().last().unwrap().content,
+        [Content::new_tool_result("call", json!("sync done"))]
+    );
+    s.complete(1, text(Role::Assistant, "sync summarized"), None);
+    assert_eq!(s.tree.node(1).unwrap().phase(), Phase::Done);
+    assert!(!s.tree.is_quiescent());
+
+    s.complete(2, text(Role::Assistant, "background done"), None);
+    let root = s.tree.node(1).unwrap();
+    assert_eq!(root.phase(), Phase::Running);
+    assert_eq!(
+        root.contexts().last(),
+        Some(&text(Role::User, "background done"))
+    );
+    assert_ne!(root.anchor().unwrap(), original);
+    assert!(!s.tree.is_quiescent());
+    s.complete(1, text(Role::Assistant, "final"), None);
+    assert!(s.tree.is_quiescent());
+    s.verify_restore();
+}
+
+#[test]
+fn a_reopened_model_fork_keeps_its_history_and_delivers_only_once() {
+    let mut s = Session::new();
+    s.enqueue("previous task");
+    s.complete(1, text(Role::Assistant, "previous answer"), None);
+    s.enqueue("delegate");
+    s.call(Spawn::ModelRun(ModelRun {
+        call_id: Some("call".into()),
+        input: vec![Content::new_text("child task")],
+        fork: true,
+        ..Default::default()
+    }));
+    s.complete(2, text(Role::Assistant, "child answer"), None);
+    s.complete(1, text(Role::Assistant, "summary"), None);
+    s.tree = Tree::restore(fold(s.records()), broadcast::channel(16).0);
+    assert!(s.tree.is_quiescent());
+    assert_eq!(
+        s.tree.node(2).unwrap().contexts().messages(),
+        [
+            text(Role::User, "previous task"),
+            text(Role::Assistant, "previous answer"),
+            text(Role::User, "child task"),
+            text(Role::Assistant, "child answer"),
+        ]
+    );
+
+    s.enqueue("another task");
+    s.call(tool(false, false));
+    let history = s.tree.node(1).unwrap().contexts().messages();
+    s.apply(Event::Enqueue {
+        node: Some(2),
+        input: text(Role::User, "revisit"),
+    });
+    s.complete(2, text(Role::Assistant, "second child answer"), None);
+    let root = s.tree.node(1).unwrap();
+    assert_eq!(root.phase(), Phase::Awaiting);
+    assert_eq!(root.contexts().messages(), history);
+    assert!(!s.tree.is_quiescent());
+    s.complete(3, text(Role::Assistant, "tool answer"), None);
+    s.complete(1, text(Role::Assistant, "finished"), None);
+    assert!(s.tree.is_quiescent());
     s.verify_restore();
 }
 
@@ -511,6 +610,189 @@ fn delayed_approval_keeps_the_detached_tools_original_anchor() {
     s.complete(1, text(Role::Assistant, "second done"), None);
     s.complete(1, text(Role::Assistant, "all done"), None);
     s.verify_restore();
+}
+
+#[test]
+fn late_job_events_are_ignored_while_the_next_task_is_running() {
+    let mut s = Session::new();
+    s.enqueue("first");
+    let old_job = s.tree.node(1).unwrap().job().unwrap();
+    s.enqueue("next");
+    s.complete(1, text(Role::Assistant, "first done"), None);
+    let current_job = s.tree.node(1).unwrap().job().unwrap();
+    assert_ne!(old_job, current_job);
+
+    let mut events = s.events.resubscribe();
+    let record_count = s.records().len();
+    let delta = vec![BlockDelta {
+        index: 0,
+        content: Content::new_text("fragment"),
+    }];
+    s.apply(Event::Delta {
+        node: 1,
+        job: old_job,
+        delta: delta.clone(),
+    });
+    s.apply(Event::Failed {
+        node: 1,
+        job: Some(old_job),
+        error: "late failure".into(),
+    });
+    s.apply(Event::Completed {
+        node: 1,
+        job: old_job,
+        result: text(Role::Assistant, "late answer"),
+        plan: None,
+    });
+    assert!(matches!(
+        events.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+    assert_eq!(s.tree.node(1).unwrap().job(), Some(current_job));
+
+    s.apply(Event::Delta {
+        node: 1,
+        job: current_job,
+        delta: delta.clone(),
+    });
+    assert!(
+        matches!(events.try_recv().unwrap(), Context { node: 1, data: Kind::Delta { delta: received }, .. } if received == delta)
+    );
+    assert_eq!(s.records().len(), record_count);
+    s.complete(1, text(Role::Assistant, "next done"), None);
+    assert_eq!(
+        s.tree.node(1).unwrap().contexts().messages(),
+        [
+            text(Role::User, "first"),
+            text(Role::Assistant, "first done"),
+            text(Role::User, "next"),
+            text(Role::Assistant, "next done"),
+        ]
+    );
+    s.verify_restore();
+}
+
+#[test]
+fn the_parent_waits_for_the_approved_call_after_a_sibling_is_denied() {
+    let mut s = Session::new();
+    s.enqueue("task");
+    let calls = ["read", "write"];
+    let steps = calls
+        .iter()
+        .map(|&id| {
+            Step::Spawn(Spawn::ToolCall(ToolCall {
+                tool: "tool".into(),
+                call_id: id.into(),
+                call_params: Some(json!({"op": id})),
+                suspended: true,
+                ..Default::default()
+            }))
+        })
+        .collect();
+    s.complete(1, tool_requests(&calls), Some(Plan { steps }));
+    let mut approvals = Vec::new();
+    while let Ok(event) = s.events.try_recv() {
+        if let Kind::Approve {
+            call_id,
+            tool,
+            args,
+        } = event.data
+        {
+            approvals.push((event.node, call_id, tool, args));
+        }
+    }
+    assert_eq!(
+        approvals,
+        [
+            (2, "read".into(), "tool".into(), json!({"op": "read"})),
+            (3, "write".into(), "tool".into(), json!({"op": "write"})),
+        ]
+    );
+    let approve = |node, id: &str| Event::Approve {
+        node,
+        call_id: id.into(),
+    };
+    let deny = |node, id: &str| Event::Deny {
+        node,
+        call_id: id.into(),
+        reason: "denied".into(),
+    };
+    assert!(s.tree.reduce(approve(2, "write")).is_empty());
+    assert!(s.tree.reduce(deny(3, "read")).is_empty());
+    assert!(matches!(
+        s.events.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+    s.apply(deny(3, "write"));
+    s.apply(approve(2, "read"));
+    assert!(s.tree.reduce(deny(2, "read")).is_empty());
+    assert!(s.tree.reduce(approve(3, "write")).is_empty());
+    let parent = s.tree.node(1).unwrap();
+    assert_eq!(parent.phase(), Phase::Awaiting);
+    assert_eq!(parent.job(), None);
+    s.complete(2, text(Role::Assistant, "success"), None);
+    let parent = s.tree.node(1).unwrap();
+    assert_eq!(parent.phase(), Phase::Running);
+    assert_eq!(
+        &parent.contexts().messages()[2..],
+        &[
+            Message::new(
+                Role::Tool,
+                vec![Content::new_tool_result("write", json!("denied"))]
+            ),
+            Message::new(
+                Role::Tool,
+                vec![Content::new_tool_result("read", json!("success"))]
+            ),
+        ]
+    );
+    s.complete(1, text(Role::Assistant, "done"), None);
+    s.verify_restore();
+}
+
+#[test]
+fn mismatched_and_duplicate_call_ids_fail_before_dispatching_any_step() {
+    for (requested, planned) in [
+        (&["a", "b"][..], &["b", "a"][..]),
+        (&["a", "a"], &["a", "a"]),
+        (&["a", "b"], &["a"]),
+        (&["a"], &["a", "b"]),
+    ] {
+        let mut s = Session::new();
+        s.enqueue("task");
+        let steps = planned
+            .iter()
+            .map(|&id| {
+                Step::Spawn(Spawn::ToolCall(ToolCall {
+                    tool: "tool".into(),
+                    call_id: id.into(),
+                    ..Default::default()
+                }))
+            })
+            .collect();
+        s.complete(1, tool_requests(requested), Some(Plan { steps }));
+        let records = s.records();
+        let faults: Vec<_> = records
+            .iter()
+            .filter_map(|record| match &record.data {
+                Kind::Fault { error } => Some(error.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            faults.len(),
+            1,
+            "requested {requested:?}, planned {planned:?}"
+        );
+        assert!(faults[0].contains("call IDs"));
+        assert_eq!(
+            s.tree.node(1).unwrap().contexts().messages(),
+            [text(Role::User, "task"), text(Role::Assistant, faults[0]),]
+        );
+        assert_eq!(s.tree.all_node_ids(), [1]);
+        assert!(s.tree.is_quiescent());
+        s.verify_restore();
+    }
 }
 
 #[test]

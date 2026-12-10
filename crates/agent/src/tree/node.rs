@@ -235,6 +235,11 @@ impl Node {
         self.children.push(child);
     }
 
+    pub(crate) fn restore_child_order(&mut self) {
+        // Node IDs follow creation order, but approval can delay a child's Spawn record
+        self.children.sort_unstable();
+    }
+
     pub(crate) fn set_phase(&mut self, phase: Phase) {
         self.phase = phase;
     }

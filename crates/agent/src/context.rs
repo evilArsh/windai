@@ -335,3 +335,160 @@ impl Contexts {
         self.entries.reverse();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Context, Contexts, Kind, StopReason};
+    use crate::tree::Phase;
+    use ai::{Content, Message, Role};
+    use serde_json::json;
+
+    #[test]
+    fn message_records_default_to_end_and_omit_absent_fields() {
+        let user = json!({
+            "node": 3, "id": "task", "at": 17, "kind": "message",
+            "data": {
+                "role": "user", "content": [{"kind": "text", "content": "go"}],
+                "created_at": null, "usage": null
+            }
+        });
+        let entry: Context = serde_json::from_value(user.clone()).unwrap();
+        assert_eq!(entry.stop_reason(), Some(StopReason::End));
+        assert_eq!(entry.parent_id, None);
+        assert_eq!(serde_json::to_value(entry).unwrap(), user);
+
+        let aborted = json!({
+            "node": 3, "id": "reply", "at": 18, "kind": "message",
+            "parent_id": "task", "stop_reason": "aborted",
+            "data": {"role": "assistant", "content": [], "created_at": null, "usage": null}
+        });
+        let entry: Context = serde_json::from_value(aborted.clone()).unwrap();
+        assert_eq!(entry.stop_reason(), Some(StopReason::Aborted));
+        assert_eq!(entry.parent_id.as_deref(), Some("task"));
+        assert_eq!(serde_json::to_value(entry).unwrap(), aborted);
+    }
+
+    #[test]
+    fn single_and_bulk_insertion_apply_the_same_request_projection() {
+        let system = Message::new(Role::System, vec![Content::new_text("system")]);
+        let legacy = Context {
+            parent_id: Some("stale".into()),
+            data: Kind::Message {
+                data: system.clone(),
+                stop_reason: StopReason::Aborted,
+            },
+            ..Context::message(1, system.clone())
+        };
+        let user = Context::message(1, Message::new(Role::User, vec![Content::new_text("task")]));
+        let orphan = Context::message_with(
+            1,
+            Message::new(Role::Assistant, vec![Content::new_text("end")]),
+            StopReason::Aborted,
+        );
+        let reply = Context {
+            parent_id: Some(user.id.clone()),
+            ..orphan.clone()
+        };
+        let inputs = [
+            legacy.clone(),
+            user.clone(),
+            Context::prompt(1, user.message_data().unwrap().clone()).unwrap(),
+            orphan,
+            reply.clone(),
+        ];
+        let mut single = Contexts::default();
+        for input in inputs.iter().cloned() {
+            single.push(input);
+        }
+        let mut bulk = Contexts::default();
+        bulk.extend(inputs);
+        for history in [single, bulk] {
+            let entries = history.entries();
+            assert_eq!(entries.len(), 3);
+            assert_eq!(entries[0].id, legacy.id);
+            assert!(matches!(&entries[0].data, Kind::Prompt { data } if data == &system));
+            assert!(entries[0].parent_id.is_none());
+            assert_eq!(entries[1].id, user.id);
+            assert_eq!(entries[2].id, reply.id);
+            assert_eq!(entries[2].parent_id, reply.parent_id);
+            assert_eq!(entries[2].stop_reason(), Some(StopReason::Aborted));
+        }
+    }
+
+    #[test]
+    fn record_filter_covers_structural_entries_messages_prompts_and_faults() {
+        let user = Message::new(Role::User, vec![Content::new_text("task")]);
+        for entry in [
+            Context::spawn(2, Some(1), None),
+            Context::fork(2, 1, "task"),
+            Context::message(2, user.clone()),
+            Context::prompt(2, user).unwrap(),
+            Context::fault(2, "failed"),
+        ] {
+            assert!(entry.should_record(), "{:?}", entry.data);
+        }
+        for entry in [
+            Context::approve(2, "id", "tool", json!({})),
+            Context::select(2, "model"),
+            Context::phase(2, Phase::Done),
+            Context::delta(2, vec![]),
+        ] {
+            assert!(!entry.should_record(), "{:?}", entry.data);
+        }
+    }
+
+    #[test]
+    fn backfill_preserves_call_order_and_uses_the_original_content_indices() {
+        let call = |id| Content::new_tool_req(id, "tool", None::<String>);
+        let mut history = Contexts::default();
+        let user = Context::message(7, Message::new(Role::User, vec![Content::new_text("run")]));
+        let mut request = Context::message(
+            7,
+            Message::new(
+                Role::Assistant,
+                vec![
+                    Content::new_text("calls"),
+                    call("repeat"),
+                    call("repeat"),
+                    call("last"),
+                ],
+            ),
+        );
+        request.id = "request".into();
+        request.at = 35;
+        request.parent_id = Some(user.id.clone());
+        let mut result = Context::message(
+            7,
+            Message::new(
+                Role::Tool,
+                vec![Content::new_tool_result("repeat", json!(true))],
+            ),
+        );
+        result.parent_id = Some(user.id.clone());
+        history.extend([user.clone(), request, result]);
+
+        history.backfill();
+        let repaired = &history.entries()[3..];
+        assert_eq!(repaired.len(), 2);
+        for (entry, (id, call_id)) in repaired.iter().zip([
+            ("request:1:interrupted", "repeat"),
+            ("request:3:interrupted", "last"),
+        ]) {
+            assert_eq!(entry.id, id);
+            assert_eq!(entry.node, 7);
+            assert_eq!(entry.at, 35);
+            assert_eq!(entry.parent_id.as_deref(), Some(user.id.as_str()));
+            assert_eq!(entry.stop_reason(), Some(StopReason::Aborted));
+            assert_eq!(
+                entry.message_data(),
+                Some(&Message::new(
+                    Role::Tool,
+                    vec![Content::new_tool_result(call_id, json!("interrupted"))],
+                ))
+            );
+        }
+        let once = serde_json::to_value(&history).unwrap();
+        history.backfill();
+        assert_eq!(serde_json::to_value(history).unwrap(), once);
+    }
+}
