@@ -1,132 +1,131 @@
 use crate::context::{Context, Kind, StopReason};
-use crate::tree::{ModelRun, Node, NodeId, Phase, Spawn, ToolCall};
-use ai::{Content, Message, Role};
-use serde_json::Value;
+use crate::tree::{Node, NodeId, Phase, Spawn};
 use std::collections::{BTreeMap, HashSet};
 
 pub fn fold(entries: Vec<Context>) -> Vec<Node> {
-    let mut nodes: BTreeMap<NodeId, Node> = BTreeMap::new();
+    let mut nodes = BTreeMap::<NodeId, Node>::new();
+    let mut anchors = HashSet::new();
     for entry in entries {
-        if !entry.persist() {
-            continue;
-        }
-        let spawn = matches!(entry.data, Kind::Spawn { .. });
-        let fork = matches!(entry.data, Kind::Fork { .. });
-        if spawn {
-            if let Kind::Spawn { parent, data } = entry.data {
-                if let Some(parent) = parent
-                    && !nodes.contains_key(&parent)
-                {
-                    log::warn!("[log] spawn of node {} without parent {parent}", entry.node);
+        let id = entry.node;
+        match entry.data {
+            Kind::Spawn { parent, data } => {
+                if nodes.contains_key(&id) {
                     continue;
                 }
-                let mut node = Node::new(entry.node, parent, Phase::Done);
+                let mut node = Node::new(id, parent, Phase::Idle);
+                if let Some(parent_id) = parent {
+                    let Some(parent) = nodes.get_mut(&parent_id) else {
+                        log::warn!("[log] spawn of node {id} without parent {parent_id}");
+                        continue;
+                    };
+                    if data.as_ref().is_some_and(Spawn::is_call) {
+                        node.set_anchor(parent.anchor().map(str::to_owned));
+                    }
+                    parent.push_child(id);
+                }
                 node.set_spawn(data.map(consumed));
-                node.set_logged(Some(true));
-                if let Some(parent) = parent
-                    && let Some(parent) = nodes.get_mut(&parent)
-                {
-                    parent.push_child(entry.node);
-                }
-                nodes.insert(entry.node, node);
+                node.mark_started();
+                nodes.insert(id, node);
             }
-        } else if fork {
-            if let Kind::Fork { from, upto } = &entry.data {
-                let Some(parent) = nodes.get(from) else {
-                    log::warn!("[log] fork of node {} without parent {from}", entry.node);
+            Kind::Fork { from, upto } => {
+                if !nodes
+                    .get(&id)
+                    .is_some_and(|node| node.parent() == Some(from))
+                {
+                    continue;
+                }
+                let Some(parent) = nodes.get(&from) else {
                     continue;
                 };
-                let Some(index) = parent
-                    .contexts()
-                    .entries()
+                let entries = parent.contexts().entries();
+                let Some(end) = entries
                     .iter()
-                    .position(|context| &context.id == upto)
+                    .position(|context| context.id == upto && anchors.contains(&upto))
                 else {
-                    log::warn!("[log] fork target {upto} of node {} is missing", entry.node);
+                    log::warn!("[log] fork target {upto} of node {id} is missing");
                     continue;
                 };
-                let prefix = parent.contexts().entries()[..index].to_vec();
-                if let Some(node) = nodes.get_mut(&entry.node) {
+                let prefix = entries[..end].to_vec();
+                if let Some(node) = nodes.get_mut(&id) {
                     node.extend_contexts(prefix);
                 }
             }
-        } else if let Some(node) = nodes.get_mut(&entry.node) {
-            if entry.facts() {
-                node.push_context(entry);
+            Kind::Message {
+                ref data,
+                stop_reason,
+            } => {
+                let Some(node) = nodes.get_mut(&id) else {
+                    continue;
+                };
+                if stop_reason == StopReason::Aborted {
+                    if data.role.is_assistant()
+                        && entry
+                            .parent_id
+                            .as_ref()
+                            .is_some_and(|id| anchors.contains(id))
+                    {
+                        node.set_phase(Phase::Aborted);
+                        if node.spawn().is_some_and(Spawn::is_call) {
+                            node.set_anchor(entry.parent_id);
+                        }
+                    }
+                    continue;
+                }
+                if data.role.is_user() && entry.parent_id.is_none() {
+                    anchors.insert(entry.id.clone());
+                } else if !entry
+                    .parent_id
+                    .as_ref()
+                    .is_some_and(|id| anchors.contains(id))
+                {
+                    continue;
+                }
+                if node.spawn().is_some_and(Spawn::is_call) && data.role.is_assistant() {
+                    node.set_anchor(entry.parent_id.clone());
+                }
+                if node.push_context(entry) {
+                    node.set_phase(Phase::Idle);
+                }
             }
-        } else {
-            log::warn!("[log] context for unknown node ignored: {}", entry.node);
+            Kind::Prompt { ref data } if data.role.is_system() => {
+                if let Some(node) = nodes.get_mut(&id) {
+                    node.push_context(entry);
+                }
+            }
+            _ => (),
         }
     }
-    let mut nodes: Vec<Node> = nodes.into_values().collect();
-    for node in &mut nodes {
-        settle(node);
-    }
     nodes
+        .into_values()
+        .map(|mut node| {
+            settle(&mut node);
+            node
+        })
+        .collect()
 }
 
-fn consumed(spawn: Spawn) -> Spawn {
-    match spawn {
-        Spawn::ModelRun(run) => Spawn::ModelRun(ModelRun {
-            input: Vec::new(),
-            fork: false,
-            ..run
-        }),
-        Spawn::ToolCall(call) => Spawn::ToolCall(ToolCall {
-            call_params: None,
-            fork: false,
-            suspended: false,
-            ..call
-        }),
+fn consumed(mut spawn: Spawn) -> Spawn {
+    match &mut spawn {
+        Spawn::ModelRun(run) => {
+            run.input.clear();
+            run.fork = false;
+        }
+        Spawn::ToolCall(call) => {
+            call.call_params = None;
+            call.fork = false;
+            call.suspended = false;
+        }
     }
+    spawn
 }
 
 fn settle(node: &mut Node) {
-    backfill(node);
-    let phase = phase_of(node);
-    node.set_phase(phase);
-    node.set_job(None);
-    node.clear_pending();
+    node.contexts_mut().backfill();
+    let done = !node.phase().is_aborted()
+        && node
+            .contexts()
+            .last_message()
+            .is_some_and(|(message, reason)| reason.is_end() && !message.role.is_user());
+    node.set_phase(if done { Phase::Done } else { Phase::Aborted });
     node.set_delivered(true);
-}
-
-fn phase_of(node: &Node) -> Phase {
-    let Some((message, stop_reason)) = node.contexts().last_message() else {
-        return Phase::Aborted;
-    };
-    match stop_reason {
-        StopReason::Error => Phase::Failed,
-        StopReason::Aborted => Phase::Aborted,
-        StopReason::End if message.role.is_user() => Phase::Aborted,
-        StopReason::End => Phase::Done,
-    }
-}
-
-fn backfill(node: &mut Node) {
-    let id = node.id();
-    let mut requests: Vec<&str> = Vec::new();
-    let mut answered: HashSet<&str> = HashSet::new();
-    for context in node.contexts().entries() {
-        if let Kind::Message { data, .. } = &context.data {
-            for content in &data.content {
-                match content {
-                    Content::ToolCallReq { call_id, .. } => requests.push(call_id),
-                    Content::ToolCallRes { call_id, .. } => {
-                        answered.insert(call_id);
-                    }
-                    _ => (),
-                }
-            }
-        }
-    }
-    let missing: Vec<Content> = requests
-        .into_iter()
-        .filter(|call_id| !answered.contains(call_id))
-        .map(|call_id| Content::new_tool_result(call_id, Value::String("interrupted".into())))
-        .collect();
-    if missing.is_empty() {
-        return;
-    }
-    let message = Message::new(Role::Tool, missing);
-    node.push_context(Context::message_with(id, message, StopReason::Aborted));
 }

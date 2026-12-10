@@ -4,6 +4,7 @@
 
 use agent::context::{Context, Kind};
 use agent::handler::AgentHandle;
+use agent::log::{Log, fold};
 use agent::tree::{NodeId, Phase, Tree};
 use ai::{Content, Message};
 use std::collections::BTreeMap;
@@ -27,7 +28,7 @@ async fn a_real_llm_flow_test() {
     common::init();
     let dir = tempfile::tempdir().expect("session directory");
     let session = dir.path().join("session.jsonl");
-    let handle = common::start(common::ds_llm_flow_router(), session.clone()).await;
+    let (handle, runner) = common::start(common::ds_llm_flow_router(), session.clone());
     let mut events = handle.subscribe();
     let mut root = None;
     let mut outputs = BTreeMap::new();
@@ -69,7 +70,9 @@ async fn a_real_llm_flow_test() {
     );
 
     // 会话文件能折叠成封闭树, 工具结果与最终回答都在
-    let restored = Tree::open(&session, broadcast::channel(16).0);
+    handle.shutdown();
+    runner.await.expect("finish writing session records");
+    let restored = Tree::restore(fold(Log::read(&session)), broadcast::channel(16).0);
     assert!(restored.is_quiescent());
     assert_eq!(
         restored
@@ -80,7 +83,7 @@ async fn a_real_llm_flow_test() {
         "every node ends in a terminal phase"
     );
     let root = restored.node(node).expect("the root is recovered");
-    let messages = root.contexts().render();
+    let messages = root.contexts().messages();
     assert!(
         messages.iter().any(|message| message
             .content

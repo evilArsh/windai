@@ -1,15 +1,11 @@
+use super::{JobId, NodeId, Phase};
 use crate::context::{Context, Contexts};
-use ai::Content;
-use serde::Deserialize;
-use serde::Serialize;
+use ai::{Content, Message};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 use std::mem;
 use std::sync::Arc;
-
-use super::JobId;
-use super::NodeId;
-use super::Phase;
 
 #[derive(Debug, Default)]
 pub struct Plan {
@@ -113,6 +109,12 @@ impl Spawn {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum Pending {
+    Task(Message),
+    Prompt(Message),
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Node {
     id: NodeId,
@@ -123,9 +125,14 @@ pub struct Node {
     spawn: Option<Spawn>,
     /// 父节点最后一条 user 消息的 id
     fork_upto: Option<String>,
-    pending: Vec<Context>,
+    pending: Vec<Pending>,
     contexts: Arc<Contexts>,
-    logged: Option<bool>,
+    /// 已发起首轮，创建记录已发出
+    started: bool,
+    /// 结构记录写入成功，可从日志重建
+    restorable: bool,
+    /// 当前任务最后一条 user 消息的 id
+    anchor: Option<String>,
     delivered: bool,
 }
 
@@ -133,7 +140,7 @@ impl fmt::Display for Node {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "node #{} [{}] tool={} job={} parent={} detached={} children={} contexts={} pending={} logged={} call_id={}",
+            "node #{} [{}] tool={} job={} parent={} detached={} children={} contexts={} pending={} restorable={} call_id={}",
             self.id,
             self.phase,
             self.spawn().map(Spawn::tool).unwrap_or("-"),
@@ -143,11 +150,7 @@ impl fmt::Display for Node {
             self.children.len(),
             self.contexts.len(),
             self.pending.len(),
-            match self.logged {
-                None => "pending",
-                Some(true) => "yes",
-                Some(false) => "no",
-            },
+            self.restorable,
             self.spawn().and_then(Spawn::call_id).unwrap_or("-"),
         )
     }
@@ -159,6 +162,7 @@ impl Node {
             id,
             parent,
             phase,
+            restorable: true,
             ..Self::default()
         }
     }
@@ -191,12 +195,32 @@ impl Node {
         &self.contexts
     }
 
-    pub fn pending(&self) -> &[Context] {
+    pub fn pending(&self) -> &[Pending] {
         &self.pending
     }
 
-    pub fn logged(&self) -> Option<bool> {
-        self.logged
+    pub fn anchor(&self) -> Option<&str> {
+        self.anchor.as_deref()
+    }
+
+    pub fn restorable(&self) -> bool {
+        self.restorable
+    }
+
+    pub(crate) fn started(&self) -> bool {
+        self.started
+    }
+
+    pub(crate) fn mark_started(&mut self) {
+        self.started = true;
+    }
+
+    pub(crate) fn mark_unrestorable(&mut self) {
+        self.restorable = false;
+    }
+
+    pub(crate) fn set_anchor(&mut self, id: Option<String>) {
+        self.anchor = id;
     }
 
     pub fn delivered(&self) -> bool {
@@ -244,32 +268,36 @@ impl Node {
         self.fork_upto.take()
     }
 
-    pub(crate) fn set_logged(&mut self, logged: Option<bool>) {
-        self.logged = logged;
-    }
-
     pub(crate) fn set_delivered(&mut self, delivered: bool) {
         self.delivered = delivered;
     }
 
-    pub(crate) fn push_context(&mut self, context: Context) {
-        Arc::make_mut(&mut self.contexts).push(context);
+    pub(crate) fn contexts_mut(&mut self) -> &mut Contexts {
+        Arc::make_mut(&mut self.contexts)
+    }
+
+    pub(crate) fn push_context(&mut self, context: Context) -> bool {
+        if context.is_message()
+            && context.parent_id.is_none()
+            && context
+                .message_data()
+                .is_some_and(|data| data.role.is_user())
+        {
+            self.anchor = Some(context.id.clone());
+        }
+        self.contexts_mut().push(context)
     }
 
     pub(crate) fn extend_contexts(&mut self, contexts: impl IntoIterator<Item = Context>) {
-        Arc::make_mut(&mut self.contexts).extend(contexts);
+        self.contexts_mut().extend(contexts);
     }
 
-    pub(crate) fn push_pending(&mut self, context: Context) {
+    pub(crate) fn push_pending(&mut self, context: Pending) {
         self.pending.push(context);
     }
 
-    pub(crate) fn take_pending(&mut self) -> Vec<Context> {
+    pub(crate) fn take_pending(&mut self) -> Vec<Pending> {
         mem::take(&mut self.pending)
-    }
-
-    pub(crate) fn clear_pending(&mut self) {
-        self.pending.clear();
     }
 
     pub(crate) fn spawn_mut(&mut self) -> Option<&mut Spawn> {

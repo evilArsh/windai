@@ -69,6 +69,7 @@
 
 use agent::context::{Context, Kind};
 use agent::handler::AgentHandle;
+use agent::log::{Log, fold};
 use agent::tree::{NodeId, Phase, Tree};
 use ai::Message;
 use serde_json::Value;
@@ -156,8 +157,8 @@ async fn a_real_llm_jsonl_test() {
     println!("flow log: {}", flow_path.display());
     println!("session log: {}", session.display());
 
-    let mut root = Tree::open(&session, broadcast::channel(16).0).root();
-    let handle = common::start(common::ds_llm_flow_router(), session.clone()).await;
+    let mut root = Tree::restore(fold(Log::read(&session)), broadcast::channel(16).0).root();
+    let (handle, runner) = common::start(common::ds_llm_flow_router(), session.clone());
     let mut events = handle.subscribe();
     let mut outputs = BTreeMap::new();
 
@@ -183,6 +184,7 @@ async fn a_real_llm_jsonl_test() {
     let Some(first) = first else {
         println!("the flow stops at the approval request; rerun with WIND_TEST_AUTO_APPROVE=true");
         handle.shutdown();
+        runner.await.expect("finish writing session records");
         return;
     };
     assert!(!first.to_text().is_empty(), "the first round has an output");
@@ -214,6 +216,7 @@ async fn a_real_llm_jsonl_test() {
     let Some(second) = second else {
         println!("the flow stops at the approval request; rerun with WIND_TEST_AUTO_APPROVE=true");
         handle.shutdown();
+        runner.await.expect("finish writing session records");
         return;
     };
     assert!(
@@ -230,7 +233,8 @@ async fn a_real_llm_jsonl_test() {
     }
 
     handle.shutdown();
-    let restored = Tree::open(&session, broadcast::channel(16).0);
+    runner.await.expect("finish writing session records");
+    let restored = Tree::restore(fold(Log::read(&session)), broadcast::channel(16).0);
     assert!(restored.is_quiescent(), "the restored session is quiescent");
     assert!(
         restored.nodes().all(|node| node.phase() == Phase::Done),

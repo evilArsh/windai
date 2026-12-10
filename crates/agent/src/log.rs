@@ -4,13 +4,14 @@ use crate::context::Context;
 use crate::error::{CoreError, Result};
 pub use fold::fold;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// 会话日志, 同步追加
 pub struct Log {
     writer: Option<Box<dyn Write + Send>>,
     path: PathBuf,
+    needs_separator: bool,
 }
 
 impl Log {
@@ -24,13 +25,21 @@ impl Log {
                 None
             }
         };
-        Self { writer, path }
+        let needs_separator = writer.is_some()
+            && path.metadata().is_ok_and(|file| file.len() > 0)
+            && !Self::ends_with_newline(&path).unwrap_or(false);
+        Self {
+            writer,
+            path,
+            needs_separator,
+        }
     }
 
     pub fn memory() -> Self {
         Self {
             writer: None,
             path: PathBuf::new(),
+            needs_separator: false,
         }
     }
 
@@ -38,6 +47,7 @@ impl Log {
         Self {
             writer: Some(writer),
             path: PathBuf::new(),
+            needs_separator: false,
         }
     }
 
@@ -49,12 +59,16 @@ impl Log {
         let Some(writer) = self.writer.as_mut() else {
             return Err(CoreError::Internal("the session log is not open".into()));
         };
-        let mut line =
-            serde_json::to_vec(context).map_err(|error| CoreError::Internal(error.to_string()))?;
+        let mut line = Vec::new();
+        if self.needs_separator {
+            line.push(b'\n');
+        }
+        serde_json::to_writer(&mut line, context)
+            .map_err(|error| CoreError::Internal(error.to_string()))?;
         line.push(b'\n');
-        writer
-            .write_all(&line)
-            .map_err(|error| CoreError::Internal(error.to_string()))
+        let result = writer.write_all(&line);
+        self.needs_separator = result.is_err();
+        result.map_err(|error| CoreError::Internal(error.to_string()))
     }
 
     pub fn read(path: &Path) -> Vec<Context> {
@@ -68,7 +82,7 @@ impl Log {
             }
         };
         let mut entries = Vec::new();
-        for (index, line) in BufReader::new(file).lines().enumerate() {
+        for (index, line) in BufReader::new(file).split(b'\n').enumerate() {
             let line = match line {
                 Ok(line) => line,
                 Err(error) => {
@@ -76,18 +90,25 @@ impl Log {
                     break;
                 }
             };
-            if line.trim().is_empty() {
+            if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            match serde_json::from_str(&line) {
+            match serde_json::from_slice(&line) {
                 Ok(context) => entries.push(context),
                 Err(error) => {
                     log::warn!("[log] broken line {}: {error}", index + 1);
-                    break;
                 }
             }
         }
         entries
+    }
+
+    fn ends_with_newline(path: &Path) -> std::io::Result<bool> {
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        Ok(last == *b"\n")
     }
 
     fn create(path: &Path) -> std::io::Result<File> {

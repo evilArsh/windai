@@ -91,7 +91,7 @@ fn message_of(document: DsOcrDocument) -> Result<Message, AdapterError> {
         usage: Some(document.usage),
     };
     Ok(Message {
-        role: Role::Assistant,
+        role: Role::User,
         content,
         meta,
     })

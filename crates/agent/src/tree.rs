@@ -4,10 +4,9 @@ pub mod phase;
 mod reduce;
 
 use crate::context::Context;
-use crate::log::{Log, fold};
-pub use node::{ModelRun, Node, Plan, Spawn, Step, ToolCall};
+pub use node::{ModelRun, Node, Pending, Plan, Spawn, Step, ToolCall};
 pub use phase::Phase;
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 use tokio::sync::broadcast;
 
 pub type NodeId = i64;
@@ -20,33 +19,18 @@ pub struct Tree {
     job_seq: JobId,
     /// 非终止节点数
     active: usize,
-    /// 会话日志
-    log: Log,
     /// 全部日志的推送端
     events: broadcast::Sender<Context>,
 }
 
 impl Tree {
-    pub fn open(path: impl AsRef<Path>, events: broadcast::Sender<Context>) -> Self {
-        let path = path.as_ref().to_path_buf();
-        let entries = Log::read(&path);
-        let mut tree = Self::with_log(Log::open(path), events);
-        tree.restore(fold(entries));
-        tree
-    }
-
-    pub fn in_memory(events: broadcast::Sender<Context>) -> Self {
-        Self::with_log(Log::memory(), events)
-    }
-
-    pub fn with_log(log: Log, events: broadcast::Sender<Context>) -> Self {
+    pub fn new(events: broadcast::Sender<Context>) -> Self {
         Self {
             nodes: BTreeMap::new(),
             root: None,
             node_seq: 0,
             job_seq: 0,
             active: 0,
-            log,
             events,
         }
     }
@@ -84,21 +68,6 @@ impl Tree {
         self.active == 0
     }
 
-    /// 后台节点以外的全部同步子节点
-    pub fn barrier_children(&self, id: NodeId) -> Vec<NodeId> {
-        let Some(node) = self.node(id) else {
-            return Vec::new();
-        };
-        node.children()
-            .iter()
-            .copied()
-            .filter(|child| {
-                self.node(*child)
-                    .is_none_or(|node| !node.spawn().is_some_and(Spawn::is_detached))
-            })
-            .collect()
-    }
-
     pub fn all_children_terminal(&self, id: NodeId) -> bool {
         let Some(node) = self.node(id) else {
             return true;
@@ -128,12 +97,14 @@ impl Tree {
         out
     }
 
-    /// 选定服务节点的模型
-    pub(crate) fn select(&mut self, node: NodeId, tool: String) {
-        if let Some(current) = self.node_mut(node) {
-            current.set_tool(tool.clone());
-        }
-        self.publish(&Context::select(node, tool));
+    pub(crate) fn ancestors(&self, node: NodeId) -> impl Iterator<Item = &Node> {
+        std::iter::successors(self.node(node), |node| {
+            node.parent().and_then(|id| self.node(id))
+        })
+    }
+
+    pub fn restorable(&self, node: NodeId) -> bool {
+        self.ancestors(node).all(Node::restorable)
     }
 
     pub(crate) fn set_phase(&mut self, node: NodeId, phase: Phase) {
@@ -171,6 +142,13 @@ impl Tree {
         let node_id = self.next_node_id();
         let fork = spawn.as_ref().is_some_and(Spawn::need_fork);
         let mut node = Node::new(node_id, parent, phase);
+        if spawn.as_ref().is_some_and(Spawn::is_call) {
+            node.set_anchor(
+                parent
+                    .and_then(|id| self.ancestors(id).find_map(Node::anchor))
+                    .map(str::to_owned),
+            );
+        }
         node.set_spawn(spawn);
         if fork && let Some(parent) = parent.and_then(|parent| self.node(parent)) {
             let entries = parent.contexts().entries();
@@ -180,7 +158,7 @@ impl Tree {
                     .is_some_and(|message| message.role.is_user())
             });
             // 只继承父节点已完成的轮次
-            if let Some(index) = anchor.filter(|index| *index > 0) {
+            if let Some(index) = anchor {
                 node.extend_contexts(entries[..index].iter().cloned());
                 node.set_fork_upto(Some(entries[index].id.clone()));
             }
@@ -204,23 +182,22 @@ impl Tree {
         Some(node_id)
     }
 
-    pub(crate) fn restore(&mut self, nodes: Vec<Node>) {
-        self.nodes.clear();
-        self.root = None;
-        self.node_seq = 0;
-        self.job_seq = 0;
+    pub fn restore(nodes: Vec<Node>, events: broadcast::Sender<Context>) -> Self {
+        let mut tree = Self::new(events);
         for node in nodes {
-            self.node_seq = self.node_seq.max(node.id());
-            if node.parent().is_none() && self.root.is_none() {
-                self.root = Some(node.id());
+            tree.job_seq = tree.job_seq.max(node.job().unwrap_or_default());
+            tree.node_seq = tree.node_seq.max(node.id());
+            if node.parent().is_none() && tree.root.is_none() {
+                tree.root = Some(node.id());
             }
-            self.nodes.insert(node.id(), node);
+            tree.nodes.insert(node.id(), node);
         }
-        self.active = self
+        tree.active = tree
             .nodes
             .values()
             .filter(|node| !node.phase().is_terminal())
             .count();
+        tree
     }
 
     pub(crate) fn next_job_id(&mut self) -> JobId {

@@ -60,7 +60,7 @@ impl ModelJob {
             router,
         } = self;
         let adapter = adapter_of(registered.model().adapter);
-        let messages = contexts.render();
+        let messages = contexts.messages();
         log::debug!(
             "[ModelJob] adapter={}\n{}\n\n{}\n\n",
             registered.model(),

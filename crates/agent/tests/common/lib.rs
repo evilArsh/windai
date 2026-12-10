@@ -61,12 +61,13 @@ pub fn ds_llm_flow_router() -> Router {
 }
 
 /// 挂上真实路由的 Agent
-pub async fn start(router: Router, session: PathBuf) -> AgentHandle {
-    Agent::start(AgentOptions {
+pub fn start(router: Router, session: PathBuf) -> (AgentHandle, tokio::task::JoinHandle<()>) {
+    let (agent, handle) = Agent::new(AgentOptions {
         router,
         cancel: CancellationToken::new(),
         session,
-    })
+    });
+    (handle, tokio::spawn(agent.run()))
 }
 
 /// 一条用户消息

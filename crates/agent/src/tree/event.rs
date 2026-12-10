@@ -1,10 +1,20 @@
 use super::{JobId, NodeId, Plan};
 use crate::block::BlockDelta;
+use crate::context::Context;
 use ai::Message;
 use serde_json::Value;
 
 #[derive(Debug)]
 pub enum Event {
+    Shutdown,
+    RecordFailed {
+        context: Context,
+        error: String,
+    },
+    Select {
+        node: NodeId,
+        tool: String,
+    },
     Enqueue {
         node: Option<NodeId>,
         input: Message,
@@ -45,8 +55,8 @@ pub enum Event {
 
 #[derive(Debug)]
 pub enum Effect {
-    /// 派发节点的任务, params 是外部工具调用的入参
+    Record(Context),
+    Select { node: NodeId },
     Launch { node: NodeId, params: Option<Value> },
-    /// 停止节点的任务
     Stop { node: NodeId, job: JobId },
 }

@@ -1,12 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CancelOrigin {
-    External,
-    Ancestor(i64),
-}
-
 #[derive(
     Default,
     Debug,
@@ -30,7 +23,6 @@ pub enum Phase {
     Suspended,
     Awaiting,
     Done,
-    Failed,
     Aborted,
 }
 
@@ -55,12 +47,8 @@ impl Phase {
         matches!(self, Phase::Done)
     }
 
-    pub fn is_failed(&self) -> bool {
-        matches!(self, Phase::Failed)
-    }
-
     pub fn is_terminal(&self) -> bool {
-        self.is_done() || self.is_failed() || self.is_aborted()
+        self.is_done() || self.is_aborted()
     }
 
     pub fn is_aborted(&self) -> bool {
