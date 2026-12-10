@@ -278,9 +278,17 @@ impl Contexts {
         let mut missing = Vec::new();
         let mut responses = HashMap::new();
         for entry in self.entries.iter().rev() {
-            let (Kind::Message { data, .. }, Some(anchor)) = (&entry.data, &entry.parent_id) else {
+            let Kind::Message { data, .. } = &entry.data else {
                 continue;
             };
+            // 上一个任务在进入下一个任务前已全部交付
+            if data.role.is_user() {
+                break;
+            }
+            let Some(anchor) = &entry.parent_id else {
+                continue;
+            };
+            let before = missing.len();
             for (index, part) in data.content.iter().enumerate().rev() {
                 match part {
                     Content::ToolCallRes { call_id, .. } if data.role.is_tool() => {
@@ -294,6 +302,10 @@ impl Contexts {
                     }
                     _ => (),
                 }
+            }
+            // 本轮没有新增缺口, 更早的轮次同理
+            if data.role.is_assistant() && missing.len() == before {
+                break;
             }
         }
         missing.reverse();

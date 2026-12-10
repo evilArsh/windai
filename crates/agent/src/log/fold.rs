@@ -62,6 +62,8 @@ pub fn fold(entries: Vec<Context>) -> Vec<Node> {
                 if data.role.is_user() {
                     entry.parent_id = None;
                     anchors.insert(entry.id.clone());
+                    // 先补齐上一个任务, 之后的扫描只覆盖当前任务
+                    node.contexts_mut().backfill();
                 } else if !entry
                     .parent_id
                     .as_ref()
