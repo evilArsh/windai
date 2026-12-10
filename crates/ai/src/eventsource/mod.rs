@@ -41,6 +41,28 @@ mod tests {
         assert_eq!(events[0].data, "{\"a\":1}");
     }
 
+    #[test]
+    fn a_complete_frame_is_ready_while_the_connection_remains_open() {
+        for frame in [b"data: first\n\n".as_slice(), b"data: first\r\n\r\n"] {
+            let bytes = stream::iter([Ok::<_, std::io::Error>(frame)]).chain(stream::pending());
+            let mut events = EventStream::new(bytes);
+            let event = events
+                .try_next()
+                .now_or_never()
+                .expect("complete SSE frame");
+            assert_eq!(event.unwrap().unwrap().data, "first");
+        }
+    }
+
+    #[tokio::test]
+    async fn eof_only_delivers_frames_terminated_by_a_blank_line() {
+        let events = events_of(vec![b"data: first\r", b"\n\r", b"\ndata: second\r\r"]).await;
+        let data: Vec<_> = events.iter().map(|e| e.data.as_str()).collect();
+        assert_eq!(data, ["first", "second"]);
+        let truncated = events_of(vec![b"data: first\ndata: second\n"]).await;
+        assert!(truncated.is_empty());
+    }
+
     #[tokio::test]
     async fn a_multibyte_character_split_across_chunks_survives() {
         let text = "你好".as_bytes();

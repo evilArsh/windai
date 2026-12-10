@@ -37,11 +37,6 @@ pub fn is_lf(c: char) -> bool {
 }
 
 #[inline]
-pub fn is_cr(c: char) -> bool {
-    c == '\u{000D}'
-}
-
-#[inline]
 pub fn is_space(c: char) -> bool {
     c == '\u{0020}'
 }
@@ -73,18 +68,8 @@ pub fn is_any_char(c: char) -> bool {
 }
 
 #[inline]
-fn crlf(input: &str) -> IResult<&str, &str> {
-    tag("\u{000D}\u{000A}")(input)
-}
-
-#[inline]
 fn end_of_line(input: &str) -> IResult<&str, &str> {
-    alt((
-        crlf,
-        take_while_m_n(1, 1, is_cr),
-        take_while_m_n(1, 1, is_lf),
-    ))
-    .parse(input)
+    alt((tag("\r\n"), tag("\r"), tag("\n"))).parse(input)
 }
 
 #[inline]

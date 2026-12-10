@@ -278,7 +278,11 @@ where
                 Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(err.into()))),
                 Poll::Ready(None) => {
                     *this.state = EventStreamState::Terminated;
-                    if let Some(event) = this.builder.dispatch() {
+                    // A lone CR on a blank line was waiting for a possible LF
+                    if this.buffer == "\r"
+                        && let Some(event) = this.builder.dispatch()
+                    {
+                        *this.last_event_id = event.id.clone();
                         return Poll::Ready(Some(Ok(event)));
                     }
                     return Poll::Ready(None);
