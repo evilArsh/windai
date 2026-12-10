@@ -1,11 +1,11 @@
-use crate::context::{Context, Kind, StopReason};
+use crate::context::{Context, Kind};
 use crate::tree::{Node, NodeId, Phase, Spawn};
 use std::collections::{BTreeMap, HashSet};
 
 pub fn fold(entries: Vec<Context>) -> Vec<Node> {
     let mut nodes = BTreeMap::<NodeId, Node>::new();
     let mut anchors = HashSet::new();
-    for entry in entries {
+    for mut entry in entries {
         let id = entry.node;
         match entry.data {
             Kind::Spawn { parent, data } => {
@@ -50,28 +50,17 @@ pub fn fold(entries: Vec<Context>) -> Vec<Node> {
                     node.extend_contexts(prefix);
                 }
             }
-            Kind::Message {
-                ref data,
-                stop_reason,
-            } => {
+            Kind::Message { ref data, .. } | Kind::Prompt { ref data } if data.role.is_system() => {
+                if let Some(node) = nodes.get_mut(&id) {
+                    node.push_context(entry);
+                }
+            }
+            Kind::Message { ref data, .. } => {
                 let Some(node) = nodes.get_mut(&id) else {
                     continue;
                 };
-                if stop_reason == StopReason::Aborted {
-                    if data.role.is_assistant()
-                        && entry
-                            .parent_id
-                            .as_ref()
-                            .is_some_and(|id| anchors.contains(id))
-                    {
-                        node.set_phase(Phase::Aborted);
-                        if node.spawn().is_some_and(Spawn::is_call) {
-                            node.set_anchor(entry.parent_id);
-                        }
-                    }
-                    continue;
-                }
-                if data.role.is_user() && entry.parent_id.is_none() {
+                if data.role.is_user() {
+                    entry.parent_id = None;
                     anchors.insert(entry.id.clone());
                 } else if !entry
                     .parent_id
@@ -83,14 +72,7 @@ pub fn fold(entries: Vec<Context>) -> Vec<Node> {
                 if node.spawn().is_some_and(Spawn::is_call) && data.role.is_assistant() {
                     node.set_anchor(entry.parent_id.clone());
                 }
-                if node.push_context(entry) {
-                    node.set_phase(Phase::Idle);
-                }
-            }
-            Kind::Prompt { ref data } if data.role.is_system() => {
-                if let Some(node) = nodes.get_mut(&id) {
-                    node.push_context(entry);
-                }
+                node.push_context(entry);
             }
             _ => (),
         }
@@ -121,11 +103,10 @@ fn consumed(mut spawn: Spawn) -> Spawn {
 
 fn settle(node: &mut Node) {
     node.contexts_mut().backfill();
-    let done = !node.phase().is_aborted()
-        && node
-            .contexts()
-            .last_message()
-            .is_some_and(|(message, reason)| reason.is_end() && !message.role.is_user());
+    let done = node
+        .contexts()
+        .last_message()
+        .is_some_and(|(message, reason)| reason.is_end() && !message.role.is_user());
     node.set_phase(if done { Phase::Done } else { Phase::Aborted });
     node.set_delivered(true);
 }

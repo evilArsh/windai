@@ -319,44 +319,82 @@ fn model_result_uses_the_parent_anchor_on_delivery() {
 }
 
 #[test]
-fn abort_discards_interrupted_outputs_and_backfills_with_the_request_anchor() {
+fn abort_restores_the_recorded_tool_and_assistant_messages() {
     let mut s = Session::new();
     s.enqueue("task");
     s.call(tool(false, false));
     s.apply(Event::Abort { node: 1 });
-    assert!(s.tree.is_quiescent());
     assert!(s.tree.nodes().all(|node| node.phase().is_aborted()));
-    let records = s.records();
-    let interrupted: HashSet<_> = records
-        .iter()
-        .filter(|e| e.stop_reason() == Some(StopReason::Aborted))
-        .map(|e| e.id.clone())
-        .collect();
-    assert_eq!(interrupted.len(), 3);
-    let nodes = fold(records);
-    let root = &nodes[0];
-    assert!(nodes.iter().all(|node| node.phase().is_aborted()));
-    assert!(
-        nodes
+    assert_eq!(
+        s.records()
             .iter()
-            .flat_map(|node| node.contexts().entries())
-            .all(|e| !interrupted.contains(&e.id))
+            .filter(|entry| entry.stop_reason() == Some(StopReason::Aborted))
+            .count(),
+        3
     );
-    assert_eq!(root.contexts().entries().len(), 3);
+    s.verify_restore();
+}
+
+#[test]
+fn aborted_user_anchors_later_messages_and_orphans_do_not_change_the_phase() {
+    let mut user = Context::message_with(1, text(Role::User, "task"), StopReason::Aborted);
+    user.parent_id = Some("stale".into());
+    let mut answer = Context::message(1, text(Role::Assistant, "done"));
+    answer.parent_id = Some(user.id.clone());
+    let orphan = Context::message_with(
+        1,
+        text(Role::Assistant, "missing parent"),
+        StopReason::Aborted,
+    );
+    let mut dangling = orphan.clone();
+    dangling.parent_id = Some("unknown".into());
+    let ids = [user.id.clone(), answer.id.clone()];
+    let nodes = fold(vec![
+        Context::spawn(1, None, None),
+        user,
+        answer,
+        orphan,
+        dangling,
+    ]);
+    let entries = nodes[0].contexts().entries();
     assert_eq!(
-        root.contexts().entries()[2].parent_id.as_deref(),
-        root.anchor()
+        entries.iter().map(|entry| &entry.id).collect::<Vec<_>>(),
+        ids.iter().collect::<Vec<_>>()
     );
+    assert_eq!(nodes[0].anchor(), Some(ids[0].as_str()));
+    assert_eq!(nodes[0].phase(), Phase::Done);
+}
+
+#[test]
+fn system_entries_recover_as_independent_prompts_without_a_user_anchor() {
+    let message = text(Role::System, "system message");
+    let system = Context::message(1, message.clone());
+    assert!(matches!(system.data, Kind::Prompt { .. }));
+    let legacy = Context {
+        data: Kind::Message {
+            data: message.clone(),
+            stop_reason: StopReason::End,
+        },
+        ..system
+    };
+    let mut prompt = Context::prompt(1, text(Role::System, "system prompt")).unwrap();
+    prompt.parent_id = Some("unknown".into());
+    let mut reply = Context::message(1, text(Role::Assistant, "orphan"));
+    reply.parent_id = Some(legacy.id.clone());
+    let nodes = fold(vec![Context::spawn(1, None, None), legacy, prompt, reply]);
+    let root = &nodes[0];
     assert_eq!(
-        root.contexts().last_message().unwrap(),
-        (
-            &Message::new(
-                Role::Tool,
-                vec![Content::new_tool_result("call", json!("interrupted"))]
-            ),
-            StopReason::Aborted
-        )
+        root.contexts().messages(),
+        [message, text(Role::System, "system prompt")]
     );
+    assert!(
+        root.contexts()
+            .entries()
+            .iter()
+            .all(|entry| matches!(entry.data, Kind::Prompt { .. }) && entry.parent_id.is_none())
+    );
+    assert!(root.anchor().is_none());
+    assert!(root.phase().is_aborted());
 }
 
 #[test]
@@ -509,7 +547,6 @@ fn a_reopened_session_keeps_the_repaired_tool_result_before_the_next_task() {
     let mut s = Session::new();
     s.enqueue("interrupted task");
     s.call(tool(false, false));
-    s.apply(Event::Abort { node: 1 });
     s.tree = Tree::restore(fold(s.records()), broadcast::channel(16).0);
     s.prompt(Role::System, "new prompt");
     s.enqueue("next task");

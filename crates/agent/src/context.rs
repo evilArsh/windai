@@ -108,7 +108,11 @@ impl Context {
     }
 
     pub fn message_with(node: NodeId, data: Message, stop_reason: StopReason) -> Self {
-        Self::new(node, Kind::Message { data, stop_reason })
+        if data.role.is_system() {
+            Self::new(node, Kind::Prompt { data })
+        } else {
+            Self::new(node, Kind::Message { data, stop_reason })
+        }
     }
 
     pub(crate) fn interrupted_tool(&self, node: NodeId, call_id: &str, text: &str) -> Self {
@@ -183,11 +187,16 @@ impl Context {
         self.is_message() || matches!(&self.data, Kind::Prompt { data } if data.role.is_system())
     }
 
-    fn valid_request(&self) -> bool {
-        self.is_request_context()
-            && self.message_data().is_some_and(|message| {
-                matches!(message.role, Role::User | Role::System) == self.parent_id.is_none()
-            })
+    fn into_request(mut self) -> Option<Self> {
+        match self.data {
+            Kind::Message { data, .. } | Kind::Prompt { data } if data.role.is_system() => {
+                self.parent_id = None;
+                self.data = Kind::Prompt { data };
+            }
+            Kind::Message { ref data, .. } if data.role.is_user() == self.parent_id.is_none() => (),
+            _ => return None,
+        }
+        Some(self)
     }
 
     pub fn is_message(&self) -> bool {
@@ -229,11 +238,11 @@ impl Contexts {
     }
 
     pub fn push(&mut self, context: Context) -> bool {
-        let valid = context.valid_request();
-        if valid {
-            self.entries.push(context);
-        }
-        valid
+        let Some(context) = context.into_request() else {
+            return false;
+        };
+        self.entries.push(context);
+        true
     }
 
     pub fn last(&self) -> Option<&Message> {
@@ -262,7 +271,7 @@ impl Contexts {
 
     pub fn extend(&mut self, contexts: impl IntoIterator<Item = Context>) {
         self.entries
-            .extend(contexts.into_iter().filter(Context::valid_request));
+            .extend(contexts.into_iter().filter_map(Context::into_request));
     }
 
     pub(crate) fn unanswered(&self) -> Vec<(&Context, usize, &str)> {
