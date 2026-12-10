@@ -79,10 +79,10 @@ impl Default for RuleSet {
 /// # examples
 /// ```json
 /// [
-///   {"type": "set", "path": "x", "value": 1},
-///   {"type": "remove", "path": "x"},
+///   {"kind": "set", "path": "x", "value": 1},
+///   {"kind": "remove", "path": "x"},
 ///   {
-///       "type": "map_value",
+///       "kind": "map_value",
 ///       "path": "reasoning_effort",
 ///       "mappings": {
 ///           "medium": {"thinking": {"type": "enabled"}},
@@ -91,15 +91,15 @@ impl Default for RuleSet {
 ///       "default": {"thinking": {"type": "disabled"}},
 ///       "remove_source": true
 ///   },
-///   {"type": "compute", "path": "max_tokens", "expr": "min($value, 4096)"},
+///   {"kind": "compute", "path": "max_tokens", "expr": "min($value, 4096)"},
 ///   {
-///     "type": "when",
+///     "kind": "when",
 ///     "cond": {
 ///         "eq": ["$ctx.provider", "deepseek"]
 ///     },
 ///     "then": [
 ///       {
-///         "type": "map_value",
+///         "kind": "map_value",
 ///         "path": "reasoning_effort",
 ///         "mappings": {
 ///           "medium": { "thinking": { "type": "enabled" } },
@@ -109,22 +109,22 @@ impl Default for RuleSet {
 ///         "remove_source": true
 ///       }
 ///     ],
-///     "else": [{ "type": "remove", "path": "reasoning_effort" }]
+///     "else": [{ "kind": "remove", "path": "reasoning_effort" }]
 ///   },
 ///   {
-///     "type": "for_each",
+///     "kind": "for_each",
 ///     "path": "messages",
 ///     "then": [
-///       { "type": "when", "cond": { "eq": ["$value.role", "assistant"] },
-///         "then": [{ "type": "remove", "path": "reasoning_content" }] }
+///       { "kind": "when", "cond": { "eq": ["$value.role", "assistant"] },
+///         "then": [{ "kind": "remove", "path": "reasoning_content" }] }
 ///     ]
 ///   }
 ///   {
 ///     "__tips": "don't need 'path' if the value is an array object self",
-///     "type": "for_each",
+///     "kind": "for_each",
 ///     "then": [
-///       { "type": "when", "cond": { "eq": ["$value.role", "assistant"] },
-///         "then": [{ "type": "remove", "path": "reasoning_content" }] }
+///       { "kind": "when", "cond": { "eq": ["$value.role", "assistant"] },
+///         "then": [{ "kind": "remove", "path": "reasoning_content" }] }
 ///     ]
 ///   }
 /// ]

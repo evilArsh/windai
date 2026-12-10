@@ -260,7 +260,7 @@ fn ruleset_empty_rules() {
 
 #[test]
 fn ruleset_bare_array() {
-    let rs = RuleSet::from_json(r#"[{"type": "set", "path": "x", "value": 2}]"#).unwrap();
+    let rs = RuleSet::from_json(r#"[{"kind": "set", "path": "x", "value": 2}]"#).unwrap();
     let mut body = json!({"x": 1});
     rs.apply(&mut body, &EvalContext::new()).unwrap();
     assert_eq!(body, json!({"x": 2}));
@@ -280,7 +280,7 @@ fn ruleset_root_must_be_array_or_object() {
 
 #[test]
 fn test_set_field() {
-    let rs = RuleSet::from_json(r#"{"rules": [{"type": "set", "path": "stream", "value": true}]}"#)
+    let rs = RuleSet::from_json(r#"{"rules": [{"kind": "set", "path": "stream", "value": true}]}"#)
         .unwrap();
     let mut body = json!({"model": "gpt-4"});
     rs.apply(&mut body, &EvalContext::new()).unwrap();
@@ -290,7 +290,7 @@ fn test_set_field() {
 #[test]
 fn test_set_nested_field() {
     let rs = RuleSet::from_json(
-        r#"{"rules": [{"type": "set", "path": "thinking.type", "value": "enabled"}]}"#,
+        r#"{"rules": [{"kind": "set", "path": "thinking.type", "value": "enabled"}]}"#,
     )
     .unwrap();
     let mut body = json!({"model": "deepseek"});
@@ -301,7 +301,7 @@ fn test_set_nested_field() {
 #[test]
 fn set_overwrite() {
     let rs =
-        RuleSet::from_json(r#"{"rules": [{"type": "set", "path": "x", "value": 2}]}"#).unwrap();
+        RuleSet::from_json(r#"{"rules": [{"kind": "set", "path": "x", "value": 2}]}"#).unwrap();
     let mut body = json!({"x": 1});
     rs.apply(&mut body, &EvalContext::new()).unwrap();
     assert_eq!(body["x"], 2);
@@ -310,7 +310,7 @@ fn set_overwrite() {
 #[test]
 fn set_deep_create() {
     let rs =
-        RuleSet::from_json(r#"{"rules": [{"type": "set", "path": "a.b.c.d", "value": "deep"}]}"#)
+        RuleSet::from_json(r#"{"rules": [{"kind": "set", "path": "a.b.c.d", "value": "deep"}]}"#)
             .unwrap();
     let mut body = json!({});
     rs.apply(&mut body, &EvalContext::new()).unwrap();
@@ -320,7 +320,7 @@ fn set_deep_create() {
 #[test]
 fn set_non_object_mid_error() {
     let rs =
-        RuleSet::from_json(r#"{"rules": [{"type": "set", "path": "x.y", "value": 1}]}"#).unwrap();
+        RuleSet::from_json(r#"{"rules": [{"kind": "set", "path": "x.y", "value": 1}]}"#).unwrap();
     let mut body = json!({"x": 42});
     assert!(rs.apply(&mut body, &EvalContext::new()).is_err());
 }
@@ -328,7 +328,7 @@ fn set_non_object_mid_error() {
 #[test]
 fn set_null_value() {
     let rs =
-        RuleSet::from_json(r#"{"rules": [{"type": "set", "path": "x", "value": null}]}"#).unwrap();
+        RuleSet::from_json(r#"{"rules": [{"kind": "set", "path": "x", "value": null}]}"#).unwrap();
     let mut body = json!({"x": 42});
     rs.apply(&mut body, &EvalContext::new()).unwrap();
     assert_eq!(body["x"], Value::Null);
@@ -337,7 +337,7 @@ fn set_null_value() {
 #[test]
 fn set_on_array_root_errors() {
     let rs =
-        RuleSet::from_json(r#"{"rules": [{"type": "set", "path": "x", "value": 1}]}"#).unwrap();
+        RuleSet::from_json(r#"{"rules": [{"kind": "set", "path": "x", "value": 1}]}"#).unwrap();
     assert!(rs.apply(&mut json!([]), &EvalContext::new()).is_err());
 }
 
@@ -345,7 +345,7 @@ fn set_on_array_root_errors() {
 
 #[test]
 fn test_remove_field() {
-    let rs = RuleSet::from_json(r#"{"rules": [{"type": "remove", "path": "reasoning_effort"}]}"#)
+    let rs = RuleSet::from_json(r#"{"rules": [{"kind": "remove", "path": "reasoning_effort"}]}"#)
         .unwrap();
     let mut body = json!({"reasoning_effort": "medium", "model": "x"});
     rs.apply(&mut body, &EvalContext::new()).unwrap();
@@ -355,7 +355,7 @@ fn test_remove_field() {
 
 #[test]
 fn remove_nested() {
-    let rs = RuleSet::from_json(r#"{"rules": [{"type": "remove", "path": "a.b"}]}"#).unwrap();
+    let rs = RuleSet::from_json(r#"{"rules": [{"kind": "remove", "path": "a.b"}]}"#).unwrap();
     let mut body = json!({"a": {"b": 1, "c": 2}});
     rs.apply(&mut body, &EvalContext::new()).unwrap();
     assert!(body["a"].get("b").is_none());
@@ -364,7 +364,7 @@ fn remove_nested() {
 
 #[test]
 fn remove_non_existent_silent() {
-    let rs = RuleSet::from_json(r#"{"rules": [{"type": "remove", "path": "missing"}]}"#).unwrap();
+    let rs = RuleSet::from_json(r#"{"rules": [{"kind": "remove", "path": "missing"}]}"#).unwrap();
     let mut body = json!({"x": 1});
     assert!(rs.apply(&mut body, &EvalContext::new()).is_ok());
 }
@@ -376,7 +376,7 @@ fn test_map_value() {
     let rs = RuleSet::from_json(
         r#"{
             "rules": [{
-                "type": "map_value",
+                "kind": "map_value",
                 "path": "reasoning_effort",
                 "mappings": {
                     "medium": {"thinking": {"type": "enabled"}},
@@ -402,7 +402,7 @@ fn test_map_value() {
 #[test]
 fn map_value_source_missing_error() {
     let rs = RuleSet::from_json(
-        r#"{"rules": [{"type": "map_value", "path": "missing", "mappings": {"a": {"x": 1}}}]}"#,
+        r#"{"rules": [{"kind": "map_value", "path": "missing", "mappings": {"a": {"x": 1}}}]}"#,
     )
     .unwrap();
     // 没有匹配到值，不会报错
@@ -412,7 +412,7 @@ fn map_value_source_missing_error() {
 #[test]
 fn map_value_source_missing_with_default() {
     let rs = RuleSet::from_json(
-        r#"{"rules": [{"type": "map_value", "path": "foo", "mappings": {"a": {"x": 1}}, "default": {"y": 2}}]}"#,
+        r#"{"rules": [{"kind": "map_value", "path": "foo", "mappings": {"a": {"x": 1}}, "default": {"y": 2}}]}"#,
     )
     .unwrap();
     let mut body = json!({});
@@ -424,7 +424,7 @@ fn map_value_source_missing_with_default() {
 #[test]
 fn map_value_no_match_no_default() {
     let rs = RuleSet::from_json(
-        r#"{"rules": [{"type": "map_value", "path": "x", "mappings": {"a": {"y": 1}}}]}"#,
+        r#"{"rules": [{"kind": "map_value", "path": "x", "mappings": {"a": {"y": 1}}}]}"#,
     )
     .unwrap();
     let mut body = json!({"x": "unknown"});
@@ -437,7 +437,7 @@ fn map_value_no_match_no_default() {
 #[test]
 fn map_value_keep_source() {
     let rs = RuleSet::from_json(
-            r#"{"rules": [{"type": "map_value", "path": "x", "mappings": {"a": {"y": 1}}, "remove_source": false}]}"#,
+            r#"{"rules": [{"kind": "map_value", "path": "x", "mappings": {"a": {"y": 1}}, "remove_source": false}]}"#,
         )
         .unwrap();
     let mut body = json!({"x": "a"});
@@ -449,7 +449,7 @@ fn map_value_keep_source() {
 #[test]
 fn map_value_numeric_key() {
     let rs = RuleSet::from_json(
-        r#"{"rules": [{"type": "map_value", "path": "x", "mappings": {"42": {"y": "answer"}}}]}"#,
+        r#"{"rules": [{"kind": "map_value", "path": "x", "mappings": {"42": {"y": "answer"}}}]}"#,
     )
     .unwrap();
     let mut body = json!({"x": 42});
@@ -460,7 +460,7 @@ fn map_value_numeric_key() {
 #[test]
 fn map_value_null_key() {
     let rs = RuleSet::from_json(
-            r#"{"rules": [{"type": "map_value", "path": "x", "mappings": {"null": {"y": "was_null"}}}]}"#,
+            r#"{"rules": [{"kind": "map_value", "path": "x", "mappings": {"null": {"y": "was_null"}}}]}"#,
         )
         .unwrap();
     let mut body = json!({"x": null});
@@ -471,7 +471,7 @@ fn map_value_null_key() {
 #[test]
 fn map_value_merge_deep() {
     let rs = RuleSet::from_json(
-            r#"{"rules": [{"type": "map_value", "path": "x", "mappings": {"a": {"deep": {"nested": 1, "extra": 2}}}}]}"#,
+            r#"{"rules": [{"kind": "map_value", "path": "x", "mappings": {"a": {"deep": {"nested": 1, "extra": 2}}}}]}"#,
         )
         .unwrap();
     let mut body = json!({"x": "a", "deep": {"nested": 0, "other": 3}});
@@ -487,7 +487,7 @@ fn map_value_merge_deep() {
 #[test]
 fn test_compute() {
     let rs = RuleSet::from_json(
-        r#"{"rules": [{"type": "compute", "path": "max_tokens", "expr": "min($value, 4096)"}]}"#,
+        r#"{"rules": [{"kind": "compute", "path": "max_tokens", "expr": "min($value, 4096)"}]}"#,
     )
     .unwrap();
     let mut body = json!({"max_tokens": 8192});
@@ -502,7 +502,7 @@ fn test_compute() {
 #[test]
 fn test_compute_with_context() {
     let rs = RuleSet::from_json(
-            r#"{"rules": [{"type": "compute", "path": "max_tokens", "expr": "min($value, 8192 - $ctx.input_tokens)"}]}"#,
+            r#"{"rules": [{"kind": "compute", "path": "max_tokens", "expr": "min($value, 8192 - $ctx.input_tokens)"}]}"#,
         )
         .unwrap();
     let ctx = EvalContext::new().with("input_tokens", 7000);
@@ -514,7 +514,7 @@ fn test_compute_with_context() {
 #[test]
 fn compute_path_missing_error() {
     let rs = RuleSet::from_json(
-        r#"{"rules": [{"type": "compute", "path": "missing", "expr": "$value + 1"}]}"#,
+        r#"{"rules": [{"kind": "compute", "path": "missing", "expr": "$value + 1"}]}"#,
     )
     .unwrap();
     assert!(rs.apply(&mut json!({}), &EvalContext::new()).is_err());
@@ -523,7 +523,7 @@ fn compute_path_missing_error() {
 #[test]
 fn compute_invalid_expr() {
     let rs =
-        RuleSet::from_json(r#"{"rules": [{"type": "compute", "path": "x", "expr": "$value +"}]}"#)
+        RuleSet::from_json(r#"{"rules": [{"kind": "compute", "path": "x", "expr": "$value +"}]}"#)
             .unwrap();
     let mut body = json!({"x": 1});
     assert!(rs.apply(&mut body, &EvalContext::new()).is_err());
@@ -532,7 +532,7 @@ fn compute_invalid_expr() {
 #[test]
 fn compute_string_concat() {
     let rs = RuleSet::from_json(
-        r#"{"rules": [{"type": "compute", "path": "x", "expr": "$value + \"_suffix\""}]}"#,
+        r#"{"rules": [{"kind": "compute", "path": "x", "expr": "$value + \"_suffix\""}]}"#,
     )
     .unwrap();
     let mut body = json!({"x": "hello"});
@@ -543,7 +543,7 @@ fn compute_string_concat() {
 #[test]
 fn compute_bool_negate() {
     let rs = RuleSet::from_json(
-        r#"{"rules": [{"type": "compute", "path": "flag", "expr": "!$value"}]}"#,
+        r#"{"rules": [{"kind": "compute", "path": "flag", "expr": "!$value"}]}"#,
     )
     .unwrap();
     let mut body = json!({"flag": true});
@@ -554,7 +554,7 @@ fn compute_bool_negate() {
 #[test]
 fn compute_arithmetic() {
     let rs = RuleSet::from_json(
-        r#"{"rules": [{"type": "compute", "path": "x", "expr": "($value + 10) * 2"}]}"#,
+        r#"{"rules": [{"kind": "compute", "path": "x", "expr": "($value + 10) * 2"}]}"#,
     )
     .unwrap();
     let mut body = json!({"x": 5});
@@ -565,7 +565,7 @@ fn compute_arithmetic() {
 #[test]
 fn compute_float() {
     let rs = RuleSet::from_json(
-        r#"{"rules": [{"type": "compute", "path": "x", "expr": "$value * 1.5"}]}"#,
+        r#"{"rules": [{"kind": "compute", "path": "x", "expr": "$value * 1.5"}]}"#,
     )
     .unwrap();
     let mut body = json!({"x": 4});
@@ -576,7 +576,7 @@ fn compute_float() {
 #[test]
 fn compute_multiple_ctx_vars() {
     let rs = RuleSet::from_json(
-        r#"{"rules": [{"type": "compute", "path": "r", "expr": "$ctx.a + $ctx.b * $value"}]}"#,
+        r#"{"rules": [{"kind": "compute", "path": "r", "expr": "$ctx.a + $ctx.b * $value"}]}"#,
     )
     .unwrap();
     let ctx = EvalContext::new().with("a", 10).with("b", 3);
@@ -589,7 +589,7 @@ fn compute_multiple_ctx_vars() {
 fn compute_non_value_expr() {
     // 完全忽略 $value 的表达式
     let rs =
-        RuleSet::from_json(r#"{"rules": [{"type": "compute", "path": "x", "expr": "1 + 2"}]}"#)
+        RuleSet::from_json(r#"{"rules": [{"kind": "compute", "path": "x", "expr": "1 + 2"}]}"#)
             .unwrap();
     let mut body = json!({"x": null});
     rs.apply(&mut body, &EvalContext::new()).unwrap();
@@ -599,7 +599,7 @@ fn compute_non_value_expr() {
 #[test]
 fn compute_str_len() {
     let rs = RuleSet::from_json(
-        r#"{"rules": [{"type": "compute", "path": "x", "expr": "len($value)"}]}"#,
+        r#"{"rules": [{"kind": "compute", "path": "x", "expr": "len($value)"}]}"#,
     )
     .unwrap();
     let mut body = json!({"x": "hello"});
@@ -614,9 +614,9 @@ fn test_when_eq() {
     let rs = RuleSet::from_json(
         r#"{
             "rules": [{
-                "type": "when",
+                "kind": "when",
                 "cond": {"eq": ["$ctx.provider", "deepseek"]},
-                "then": [{"type": "set", "path": "thinking.type", "value": "enabled"}]
+                "then": [{"kind": "set", "path": "thinking.type", "value": "enabled"}]
             }]
         }"#,
     )
@@ -637,10 +637,10 @@ fn test_when_else() {
     let rs = RuleSet::from_json(
         r#"{
             "rules": [{
-                "type": "when",
+                "kind": "when",
                 "cond": {"eq": ["$ctx.provider", "deepseek"]},
-                "then": [{"type": "set", "path": "thinking.type", "value": "enabled"}],
-                "else": [{"type": "remove", "path": "reasoning_effort"}]
+                "then": [{"kind": "set", "path": "thinking.type", "value": "enabled"}],
+                "else": [{"kind": "remove", "path": "reasoning_effort"}]
             }]
         }"#,
     )
@@ -662,9 +662,9 @@ fn test_exists_condition() {
     let rs = RuleSet::from_json(
         r#"{
             "rules": [{
-                "type": "when",
+                "kind": "when",
                 "cond": {"exists": "reasoning_effort"},
-                "then": [{"type": "set", "path": "thinking.type", "value": "enabled"}]
+                "then": [{"kind": "set", "path": "thinking.type", "value": "enabled"}]
             }]
         }"#,
     )
@@ -683,7 +683,7 @@ fn test_exists_condition() {
 fn test_and_or_not() {
     // and
     let rs = RuleSet::from_json(
-            r#"{"rules": [{"type": "when", "cond": {"and": [{"eq": ["$ctx.provider", "deepseek"]}, {"exists": "reasoning_effort"}]}, "then": [{"type": "set", "path": "x", "value": 1}]}]}"#,
+            r#"{"rules": [{"kind": "when", "cond": {"and": [{"eq": ["$ctx.provider", "deepseek"]}, {"exists": "reasoning_effort"}]}, "then": [{"kind": "set", "path": "x", "value": 1}]}]}"#,
         )
         .unwrap();
     let mut body = json!({"reasoning_effort": "medium"});
@@ -696,7 +696,7 @@ fn test_and_or_not() {
 
     // or
     let rs = RuleSet::from_json(
-            r#"{"rules": [{"type": "when", "cond": {"or": [{"eq": ["$ctx.provider", "deepseek"]}, {"eq": ["$ctx.provider", "openai"]}]}, "then": [{"type": "set", "path": "y", "value": 1}]}]}"#,
+            r#"{"rules": [{"kind": "when", "cond": {"or": [{"eq": ["$ctx.provider", "deepseek"]}, {"eq": ["$ctx.provider", "openai"]}]}, "then": [{"kind": "set", "path": "y", "value": 1}]}]}"#,
         )
         .unwrap();
     let mut body = json!({});
@@ -706,7 +706,7 @@ fn test_and_or_not() {
 
     // not
     let rs = RuleSet::from_json(
-            r#"{"rules": [{"type": "when", "cond": {"not": {"exists": "reasoning_effort"}}, "then": [{"type": "set", "path": "z", "value": "no_reasoning"}]}]}"#,
+            r#"{"rules": [{"kind": "when", "cond": {"not": {"exists": "reasoning_effort"}}, "then": [{"kind": "set", "path": "z", "value": "no_reasoning"}]}]}"#,
         )
         .unwrap();
     let mut body = json!({});
@@ -717,7 +717,7 @@ fn test_and_or_not() {
 #[test]
 fn test_neq_condition() {
     let rs = RuleSet::from_json(
-            r#"{"rules": [{"type": "when", "cond": {"neq": ["$ctx.provider", "deepseek"]}, "then": [{"type": "remove", "path": "reasoning_effort"}]}]}"#,
+            r#"{"rules": [{"kind": "when", "cond": {"neq": ["$ctx.provider", "deepseek"]}, "then": [{"kind": "remove", "path": "reasoning_effort"}]}]}"#,
         )
         .unwrap();
     let mut body = json!({"reasoning_effort": "medium"});
@@ -731,10 +731,10 @@ fn test_deepseek_example() {
     let rs = RuleSet::from_json(
         r#"{
             "rules": [{
-                "type": "when",
+                "kind": "when",
                 "cond": {"eq": ["$ctx.provider", "deepseek"]},
                 "then": [{
-                    "type": "map_value",
+                    "kind": "map_value",
                     "path": "reasoning_effort",
                     "mappings": {
                         "medium": {"thinking": {"type": "enabled"}},
@@ -743,7 +743,7 @@ fn test_deepseek_example() {
                     "default": {"thinking": {"type": "disabled"}},
                     "remove_source": true
                 }],
-                "else": [{"type": "remove", "path": "reasoning_effort"}]
+                "else": [{"kind": "remove", "path": "reasoning_effort"}]
             }]
         }"#,
     )
@@ -760,13 +760,13 @@ fn when_nested() {
     let rs = RuleSet::from_json(
         r#"{
             "rules": [{
-                "type": "when",
+                "kind": "when",
                 "cond": {"eq": ["$ctx.provider", "deepseek"]},
                 "then": [{
-                    "type": "when",
+                    "kind": "when",
                     "cond": {"eq": ["$ctx.model", "deepseek-r1"]},
-                    "then": [{"type": "set", "path": "x", "value": "r1"}],
-                    "else": [{"type": "set", "path": "x", "value": "other"}]
+                    "then": [{"kind": "set", "path": "x", "value": "r1"}],
+                    "else": [{"kind": "set", "path": "x", "value": "other"}]
                 }]
             }]
         }"#,
@@ -788,7 +788,7 @@ fn when_nested() {
 #[test]
 fn when_false_without_else_is_noop() {
     let rs = RuleSet::from_json(
-            r#"{"rules": [{"type": "when", "cond": {"eq": [1, 2]}, "then": [{"type": "set", "path": "x", "value": 1}]}]}"#,
+            r#"{"rules": [{"kind": "when", "cond": {"eq": [1, 2]}, "then": [{"kind": "set", "path": "x", "value": 1}]}]}"#,
         )
         .unwrap();
     let mut body = json!({"y": 2});
@@ -803,8 +803,8 @@ fn chained_rules_see_prior_changes() {
     let rs = RuleSet::from_json(
             r#"{
             "rules": [
-                {"type": "when", "cond": {"exists": "a"}, "then": [{"type": "set", "path": "b", "value": 1}]},
-                {"type": "when", "cond": {"exists": "b"}, "then": [{"type": "set", "path": "c", "value": 2}]}
+                {"kind": "when", "cond": {"exists": "a"}, "then": [{"kind": "set", "path": "b", "value": 1}]},
+                {"kind": "when", "cond": {"exists": "b"}, "then": [{"kind": "set", "path": "c", "value": 2}]}
             ]
         }"#,
         )
@@ -820,8 +820,8 @@ fn set_then_compute() {
     let rs = RuleSet::from_json(
         r#"{
             "rules": [
-                {"type": "set", "path": "x", "value": 10},
-                {"type": "compute", "path": "x", "expr": "$value * $value"}
+                {"kind": "set", "path": "x", "value": 10},
+                {"kind": "compute", "path": "x", "expr": "$value * $value"}
             ]
         }"#,
     )
@@ -836,8 +836,8 @@ fn set_then_remove_same_path() {
     let rs = RuleSet::from_json(
         r#"{
             "rules": [
-                {"type": "set", "path": "x", "value": 1},
-                {"type": "remove", "path": "x"}
+                {"kind": "set", "path": "x", "value": 1},
+                {"kind": "remove", "path": "x"}
             ]
         }"#,
     )
@@ -852,8 +852,8 @@ fn map_value_then_compute() {
     let rs = RuleSet::from_json(
             r#"{
             "rules": [
-                {"type": "map_value", "path": "level", "mappings": {"high": {"count": 100}}, "default": {"count": 10}},
-                {"type": "compute", "path": "count", "expr": "$value * 2"}
+                {"kind": "map_value", "path": "level", "mappings": {"high": {"count": 100}}, "default": {"count": 10}},
+                {"kind": "compute", "path": "count", "expr": "$value * 2"}
             ]
         }"#,
         )
@@ -874,7 +874,7 @@ fn neq_with_value_ref_body() {
 #[test]
 fn compute_math_max() {
     let rs = RuleSet::from_json(
-        r#"{"rules": [{"type": "compute", "path": "x", "expr": "max(0, $value)"}]}"#,
+        r#"{"rules": [{"kind": "compute", "path": "x", "expr": "max(0, $value)"}]}"#,
     )
     .unwrap();
     let mut body = json!({"x": -5});
@@ -887,9 +887,9 @@ fn multi_rule_all_types() {
     let rs = RuleSet::from_json(
             r#"{
             "rules": [
-                {"type": "set", "path": "stream", "value": true},
-                {"type": "map_value", "path": "mode", "mappings": {"fast": {"speed": "high"}}, "default": {"speed": "low"}, "remove_source": true},
-                {"type": "compute", "path": "max_tokens", "expr": "min($value, 8192)"}
+                {"kind": "set", "path": "stream", "value": true},
+                {"kind": "map_value", "path": "mode", "mappings": {"fast": {"speed": "high"}}, "default": {"speed": "low"}, "remove_source": true},
+                {"kind": "compute", "path": "max_tokens", "expr": "min($value, 8192)"}
             ]
         }"#,
         )
@@ -909,9 +909,9 @@ fn a_context_variable_can_be_a_nested_path() {
     // 规则里写 $ctx.provider.name，上下文按路径取
     let ctx = EvalContext::new().with("provider", json!({ "name": "deepseek" }));
     let rules = RuleSet::from_json(
-        r#"{"rules":[{"type":"when",
+        r#"{"rules":[{"kind": "when",
              "cond":{"eq":["$ctx.provider.name","deepseek"]},
-             "then":[{"type":"set","path":"hit","value":true}]}]}"#,
+             "then":[{"kind": "set","path":"hit","value":true}]}]}"#,
     )
     .expect("compile");
     let mut body = json!({});
@@ -924,9 +924,9 @@ fn a_context_path_that_does_not_resolve_is_not_an_error() {
     // 条件取不到值时按不成立处理，不是让整条链路失败
     let ctx = EvalContext::new();
     let rules = RuleSet::from_json(
-        r#"{"rules":[{"type":"when",
+        r#"{"rules":[{"kind": "when",
              "cond":{"eq":["$ctx.provider.name","deepseek"]},
-             "then":[{"type":"set","path":"hit","value":true}]}]}"#,
+             "then":[{"kind": "set","path":"hit","value":true}]}]}"#,
     )
     .expect("compile");
     let mut body = json!({});
@@ -942,12 +942,12 @@ fn a_context_path_that_does_not_resolve_is_not_an_error() {
 /// 只删 assistant 元素的字段，其它元素与字段原样保留
 const STRIP_ASSISTANT_REASONING: &str = r#"{
     "rules": [{
-        "type": "for_each",
+        "kind": "for_each",
         "path": "messages",
         "then": [{
-            "type": "when",
+            "kind": "when",
             "cond": { "eq": ["$value.role", "assistant"] },
-            "then": [{ "type": "remove", "path": "reasoning_content" }]
+            "then": [{ "kind": "remove", "path": "reasoning_content" }]
         }]
     }]
 }"#;
@@ -955,8 +955,8 @@ const STRIP_ASSISTANT_REASONING: &str = r#"{
 #[test]
 fn for_each_applies_to_every_element() {
     let rules = RuleSet::from_json(
-        r#"{"rules":[{"type":"for_each","path":"messages",
-             "then":[{"type":"remove","path":"reasoning_content"}]}]}"#,
+        r#"{"rules":[{"kind": "for_each","path":"messages",
+             "then":[{"kind": "remove","path":"reasoning_content"}]}]}"#,
     )
     .expect("compile");
     let mut body = json!({
@@ -976,8 +976,8 @@ fn for_each_applies_to_every_element() {
 fn for_each_runs_each_element_as_its_root() {
     // 子规则写入的是当前元素，不是整个请求体
     let rules = RuleSet::from_json(
-        r#"{"rules":[{"type":"for_each","path":"messages",
-             "then":[{"type":"set","path":"meta.seen","value":true}]}]}"#,
+        r#"{"rules":[{"kind": "for_each","path":"messages",
+             "then":[{"kind": "set","path":"meta.seen","value":true}]}]}"#,
     )
     .expect("compile");
     let mut body = json!({ "messages": [{ "role": "user" }, { "role": "user" }] });
@@ -1009,8 +1009,8 @@ fn for_each_conditions_read_the_element() {
 #[test]
 fn for_each_skips_elements_that_are_not_objects() {
     let rules = RuleSet::from_json(
-        r#"{"rules":[{"type":"for_each","path":"messages",
-             "then":[{"type":"remove","path":"reasoning_content"}]}]}"#,
+        r#"{"rules":[{"kind": "for_each","path":"messages",
+             "then":[{"kind": "remove","path":"reasoning_content"}]}]}"#,
     )
     .expect("compile");
     let mut body = json!({
@@ -1031,8 +1031,8 @@ fn for_each_skips_elements_that_are_not_objects() {
 #[test]
 fn for_each_of_an_absent_path_is_a_no_op() {
     let rules = RuleSet::from_json(
-        r#"{"rules":[{"type":"for_each","path":"messages",
-             "then":[{"type":"remove","path":"reasoning_content"}]}]}"#,
+        r#"{"rules":[{"kind": "for_each","path":"messages",
+             "then":[{"kind": "remove","path":"reasoning_content"}]}]}"#,
     )
     .expect("compile");
     let mut body = json!({ "model": "m" });
@@ -1043,8 +1043,8 @@ fn for_each_of_an_absent_path_is_a_no_op() {
 #[test]
 fn for_each_refuses_a_value_that_is_not_an_array() {
     let rules = RuleSet::from_json(
-        r#"{"rules":[{"type":"for_each","path":"messages",
-             "then":[{"type":"remove","path":"reasoning_content"}]}]}"#,
+        r#"{"rules":[{"kind": "for_each","path":"messages",
+             "then":[{"kind": "remove","path":"reasoning_content"}]}]}"#,
     )
     .expect("compile");
     let mut body = json!({ "messages": { "role": "user" } });
@@ -1057,8 +1057,8 @@ fn for_each_refuses_a_value_that_is_not_an_array() {
 #[test]
 fn for_each_propagates_a_failing_child_rule() {
     let rules = RuleSet::from_json(
-        r#"{"rules":[{"type":"for_each","path":"messages",
-             "then":[{"type":"remove","path":"meta.flag"}]}]}"#,
+        r#"{"rules":[{"kind": "for_each","path":"messages",
+             "then":[{"kind": "remove","path":"meta.flag"}]}]}"#,
     )
     .expect("compile");
     let mut body = json!({ "messages": [{ "meta": "不是对象" }] });
@@ -1071,9 +1071,9 @@ fn for_each_propagates_a_failing_child_rule() {
 #[test]
 fn for_each_can_nest() {
     let rules = RuleSet::from_json(
-        r#"{"rules":[{"type":"for_each","path":"groups",
-             "then":[{"type":"for_each","path":"items",
-                      "then":[{"type":"remove","path":"tmp"}]}]}]}"#,
+        r#"{"rules":[{"kind": "for_each","path":"groups",
+             "then":[{"kind": "for_each","path":"items",
+                      "then":[{"kind": "remove","path":"tmp"}]}]}]}"#,
     )
     .expect("compile");
     let mut body = json!({
@@ -1093,9 +1093,9 @@ fn for_each_can_nest() {
 #[test]
 fn a_value_path_reads_a_field_of_the_current_root() {
     let rules = RuleSet::from_json(
-        r#"{"rules":[{"type":"when",
+        r#"{"rules":[{"kind": "when",
              "cond":{"eq":["$value.role","assistant"]},
-             "then":[{"type":"set","path":"hit","value":true}]}]}"#,
+             "then":[{"kind": "set","path":"hit","value":true}]}]}"#,
     )
     .expect("compile");
     let mut body = json!({ "role": "assistant" });
@@ -1106,9 +1106,9 @@ fn a_value_path_reads_a_field_of_the_current_root() {
 #[test]
 fn a_value_path_reads_a_nested_field() {
     let rules = RuleSet::from_json(
-        r#"{"rules":[{"type":"when",
+        r#"{"rules":[{"kind": "when",
              "cond":{"eq":["$value.meta.role","assistant"]},
-             "then":[{"type":"set","path":"hit","value":true}]}]}"#,
+             "then":[{"kind": "set","path":"hit","value":true}]}]}"#,
     )
     .expect("compile");
     let mut body = json!({ "meta": { "role": "assistant" } });
@@ -1119,9 +1119,9 @@ fn a_value_path_reads_a_nested_field() {
 #[test]
 fn a_value_path_that_does_not_resolve_is_not_an_error() {
     let rules = RuleSet::from_json(
-        r#"{"rules":[{"type":"when",
+        r#"{"rules":[{"kind": "when",
              "cond":{"eq":["$value.missing.deep","assistant"]},
-             "then":[{"type":"set","path":"hit","value":true}]}]}"#,
+             "then":[{"kind": "set","path":"hit","value":true}]}]}"#,
     )
     .expect("compile");
     let mut body = json!({ "role": "assistant" });
@@ -1132,11 +1132,11 @@ fn a_value_path_that_does_not_resolve_is_not_an_error() {
 #[test]
 fn for_each_accepts_an_array_root_with_explicit_or_omitted_path() {
     for rule in [
-        json!({"type": "for_each", "path": "$", "then": [
-            {"type": "set", "path": "seen", "value": true}
+        json!({"kind": "for_each", "path": "$", "then": [
+            {"kind": "set", "path": "seen", "value": true}
         ]}),
-        json!({"type": "for_each", "then": [
-            {"type": "set", "path": "seen", "value": true}
+        json!({"kind": "for_each", "then": [
+            {"kind": "set", "path": "seen", "value": true}
         ]}),
     ] {
         let rules = RuleSet::from_json(&json!([rule]).to_string()).unwrap();
@@ -1159,10 +1159,10 @@ fn for_each_accepts_an_array_root_with_explicit_or_omitted_path() {
 fn root_path_inside_for_each_replaces_only_the_current_element() {
     let rules = RuleSet::from_json(
         r#"[
-        {"type":"for_each","then":[
-            {"type":"for_each","path":"items","then":[
-                {"type":"when","cond":{"eq":["$value.kind","file"]},
-                 "then":[{"type":"set","path":"$","value":{"kind":"text"}}]}
+        {"kind": "for_each","then":[
+            {"kind": "for_each","path":"items","then":[
+                {"kind": "when","cond":{"eq":["$value.kind","file"]},
+                 "then":[{"kind": "set","path":"$","value":{"kind":"text"}}]}
             ]}
         ]}
     ]"#,
@@ -1182,7 +1182,7 @@ fn root_path_inside_for_each_replaces_only_the_current_element() {
 
 #[test]
 fn set_can_replace_the_root() {
-    let rules = RuleSet::from_json(r#"[{"type":"set","path":"$","value":[]}]"#).unwrap();
+    let rules = RuleSet::from_json(r#"[{"kind": "set","path":"$","value":[]}]"#).unwrap();
     for mut body in [json!([{"x": 1}]), json!({"x": 1}), json!(null)] {
         rules.apply(&mut body, &ctx()).unwrap();
         assert_eq!(body, json!([]));
@@ -1192,7 +1192,7 @@ fn set_can_replace_the_root() {
 #[test]
 fn compute_can_read_and_replace_the_root() {
     let rules =
-        RuleSet::from_json(r#"[{"type":"compute","path":"$","expr":"$value + 1"}]"#).unwrap();
+        RuleSet::from_json(r#"[{"kind": "compute","path":"$","expr":"$value + 1"}]"#).unwrap();
     let mut body = json!(2);
     rules.apply(&mut body, &ctx()).unwrap();
     assert_eq!(body, json!(3));
@@ -1202,8 +1202,8 @@ fn compute_can_read_and_replace_the_root() {
 fn exists_can_select_the_root_even_when_null() {
     let rules = RuleSet::from_json(
         r#"[
-        {"type":"when","cond":{"exists":"$"},
-         "then":[{"type":"set","path":"$","value":true}]}
+        {"kind": "when","cond":{"exists":"$"},
+         "then":[{"kind": "set","path":"$","value":true}]}
     ]"#,
     )
     .unwrap();
@@ -1215,7 +1215,7 @@ fn exists_can_select_the_root_even_when_null() {
 
 #[test]
 fn remove_cannot_delete_the_root() {
-    let rules = RuleSet::from_json(r#"[{"type":"remove","path":"$"}]"#).unwrap();
+    let rules = RuleSet::from_json(r#"[{"kind": "remove","path":"$"}]"#).unwrap();
     let mut body = json!({"keep": 1});
     let error = rules.apply(&mut body, &ctx()).unwrap_err();
     assert!(
@@ -1229,7 +1229,7 @@ fn remove_cannot_delete_the_root() {
 fn an_empty_path_still_selects_an_empty_field_name() {
     let rules = RuleSet::from_json(
         r#"[
-        {"type":"for_each","path":"","then":[{"type":"set","path":"","value":2}]}
+        {"kind": "for_each","path":"","then":[{"kind": "set","path":"","value":2}]}
     ]"#,
     )
     .unwrap();
@@ -1241,10 +1241,10 @@ fn an_empty_path_still_selects_an_empty_field_name() {
 #[test]
 fn only_for_each_can_omit_its_path() {
     for rule in [
-        json!({"type": "set", "value": []}),
-        json!({"type": "remove"}),
-        json!({"type": "compute", "expr": "1"}),
-        json!({"type": "map_value", "mappings": {}}),
+        json!({"kind": "set", "value": []}),
+        json!({"kind": "remove"}),
+        json!({"kind": "compute", "expr": "1"}),
+        json!({"kind": "map_value", "mappings": {}}),
     ] {
         assert!(RuleSet::from_json(&json!([rule]).to_string()).is_err());
     }
