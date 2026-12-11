@@ -63,7 +63,7 @@ impl Router {
         if self.models.contains_key(&id) {
             return Err(CoreError::ToolNameConflict { name: model.name });
         }
-        if id.valid_name().is_none() {
+        if id.declared_name().is_none() {
             return Ok(self);
         }
         let registered = RegisteredModel {
@@ -130,7 +130,7 @@ impl Router {
             .iter()
             .find(|(_, model)| model.model().adapter.is_llm())
             .or_else(|| self.models.first_key_value())
-            .map(|(id, _)| id.full_name())
+            .and_then(|(id, _)| id.declared_name())
     }
 
     pub(crate) fn host(&self, source: &str) -> Option<Arc<dyn ToolHost>> {
@@ -234,9 +234,13 @@ impl RequestTools {
         }
         let fork = arg.fork.unwrap_or_default();
         let detached = arg.mode.unwrap_or_default().is_background();
+        let address = declared
+            .id
+            .declared_name()
+            .ok_or_else(|| CoreError::Denied(format!("invalid tool address: {tool}")))?;
         let spawn = if declared.id.host_source == MODEL_SOURCE {
             Spawn::ModelRun(ModelRun {
-                tool: declared.id.full_name(),
+                tool: address.clone(),
                 call_id: Some(call_id.to_owned()),
                 input: content_input(arg.params)?,
                 fork,
@@ -244,7 +248,7 @@ impl RequestTools {
             })
         } else {
             Spawn::ToolCall(ToolCall {
-                tool: declared.id.full_name(),
+                tool: address,
                 call_id: call_id.to_owned(),
                 call_params: Some(arg.params),
                 fork,
@@ -384,6 +388,26 @@ mod tests {
             router.pick_model_tool().as_deref(),
             Some("agent_m_demo_m_model_m_b-chat")
         );
+    }
+
+    #[test]
+    fn a_dotted_model_name_is_declared_and_resolved_through_its_escape() {
+        let mut router = Router::new();
+        let declared = "agent_m_demo_m_model_m_gpt-6_d_2-sol";
+        router
+            .model(model("gpt-6.2-sol", AdapterType::OpenAICompletion))
+            .unwrap();
+        assert_eq!(router.pick_model_tool().as_deref(), Some(declared));
+
+        let request = router.prepare_tools();
+        let arguments = json!({ "params": [Content::new_text("hello")] });
+        let Step::Spawn(spawn) = request
+            .decide("c", declared, Some(&arguments.to_string()))
+            .expect("resolve the escaped model name")
+        else {
+            panic!("expected a spawn step");
+        };
+        assert_eq!(spawn.tool(), declared);
     }
 
     #[test]

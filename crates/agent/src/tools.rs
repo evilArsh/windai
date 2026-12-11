@@ -21,6 +21,16 @@ static INPUT_SCHEMA: LazyLock<Schema> = LazyLock::new(Content::input_schema);
 
 pub const SEPARATOR: &str = "_m_";
 
+const DOT_ESCAPE: &str = "_d_";
+
+pub(crate) fn escape(part: &str) -> String {
+    part.replace('.', DOT_ESCAPE)
+}
+
+fn unescape(part: &str) -> String {
+    part.replace(DOT_ESCAPE, ".")
+}
+
 pub struct CallCtx {
     pub node: NodeId,
     pub call_id: String,
@@ -61,9 +71,19 @@ impl ToolId {
     }
 
     pub(crate) fn from_full_name(name: &str) -> Option<Self> {
-        let mut parts = name.split(SEPARATOR);
-        let id = Self::new(parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-        (parts.next().is_none() && id.parts().iter().all(|part| is_name(part))).then_some(id)
+        let parts: Vec<&str> = name.split(SEPARATOR).collect();
+        let [host_source, source, server_name, tool_name] = parts.as_slice() else {
+            return None;
+        };
+        if !parts.iter().all(|part| is_name(part)) {
+            return None;
+        }
+        Some(Self::new(
+            &unescape(host_source),
+            &unescape(source),
+            &unescape(server_name),
+            &unescape(tool_name),
+        ))
     }
 
     fn parts(&self) -> [&str; 4] {
@@ -83,10 +103,12 @@ impl ToolId {
         self.parts().join(SEPARATOR)
     }
 
-    pub(crate) fn valid_name(&self) -> Option<String> {
-        let parts = self.parts();
+    pub(crate) fn declared_name(&self) -> Option<String> {
+        let parts: Vec<String> = self.parts().iter().map(|part| escape(part)).collect();
         let name = parts.join(SEPARATOR);
-        if parts.iter().all(|part| is_name(part)) && name.split(SEPARATOR).eq(parts) {
+        if parts.iter().all(|part| is_name(part))
+            && name.split(SEPARATOR).eq(parts.iter().map(String::as_str))
+        {
             Some(name)
         } else {
             log::warn!("invalid or ambiguous tool name {self:?}, skipped");
