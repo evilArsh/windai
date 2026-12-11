@@ -3,7 +3,7 @@ use super::{ModelRun, Node, NodeId, Pending, Phase, Plan, Spawn, Step, Tree};
 use crate::context::{Context, Kind, StopReason};
 use ai::{Content, Message, Role};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 impl Tree {
     pub fn reduce(&mut self, event: Event) -> Vec<Effect> {
@@ -123,9 +123,6 @@ impl Tree {
                 let Some(plan) = plan.filter(|plan| !plan.steps.is_empty()) else {
                     return self.finish_node(node, result);
                 };
-                if !plan_matches(&result, &plan) {
-                    return self.fail_node(node, "tool plan does not match result call IDs".into());
-                }
                 self.dispatch_plan(node, result, plan)
             }
 
@@ -178,6 +175,9 @@ impl Tree {
     }
 
     fn dispatch_plan(&mut self, node: NodeId, result: Message, plan: Plan) -> Vec<Effect> {
+        let Some(mut approval_names) = match_requests(&result, &plan) else {
+            return self.fail_node(node, "the result repeats a tool call ID".into());
+        };
         let mut effects = self.emit(Context::message(node, result));
         self.clear_job(node);
         self.set_phase(node, Phase::Awaiting);
@@ -191,7 +191,10 @@ impl Tree {
                     );
                     effects.extend(self.emit(Context::message(node, message)));
                 }
-                Step::Spawn(spawn) => effects.extend(self.spawn(node, spawn)),
+                Step::Spawn(spawn) => {
+                    let name = spawn.call_id().and_then(|id| approval_names.remove(id));
+                    effects.extend(self.spawn(node, spawn, name));
+                }
             }
         }
         effects.extend(self.resume(node));
@@ -222,9 +225,9 @@ impl Tree {
         effects
     }
 
-    fn spawn(&mut self, parent: NodeId, step: Spawn) -> Vec<Effect> {
+    fn spawn(&mut self, parent: NodeId, step: Spawn, approval_name: Option<String>) -> Vec<Effect> {
         let background = step.is_detached();
-        let approval = step.is_suspended();
+        let approval = approval_name.is_some();
         let mut effects = Vec::new();
         if background {
             let id = step.call_id().unwrap_or_default();
@@ -243,12 +246,12 @@ impl Tree {
         ) else {
             return effects;
         };
-        if approval {
+        if let Some(name) = approval_name {
             self.set_phase(child, Phase::Suspended);
             let Some(current) = self.node(child) else {
                 return effects;
             };
-            match approval_request(current) {
+            match approval_request(current, name) {
                 Ok(context) => self.publish(&context),
                 Err(error) => effects.extend(self.fail_node(child, error)),
             }
@@ -527,21 +530,30 @@ impl Tree {
     }
 }
 
-fn plan_matches(result: &Message, plan: &Plan) -> bool {
-    let mut ids = HashSet::new();
-    let planned = || plan.steps.iter().filter_map(Step::call_id);
-    result
-        .content
-        .iter()
-        .filter_map(|content| match content {
-            Content::ToolCallReq { call_id, .. } => Some(call_id.as_str()),
-            _ => None,
-        })
-        .eq(planned())
-        && planned().all(|call_id| ids.insert(call_id))
+fn match_requests(result: &Message, plan: &Plan) -> Option<HashMap<String, String>> {
+    let mut names = HashMap::new();
+    for content in &result.content {
+        let Content::ToolCallReq {
+            call_id, call_name, ..
+        } = content
+        else {
+            continue;
+        };
+        if names.insert(call_id.as_str(), call_name.as_str()).is_some() {
+            return None;
+        }
+    }
+    let mut approvals = HashMap::new();
+    for step in &plan.steps {
+        if matches!(step, Step::Spawn(spawn) if spawn.is_suspended()) {
+            let id = step.call_id()?;
+            approvals.insert(id.to_owned(), (*names.get(id)?).to_owned());
+        }
+    }
+    Some(approvals)
 }
 
-fn approval_request(node: &Node) -> Result<Context, String> {
+fn approval_request(node: &Node, name: String) -> Result<Context, String> {
     let Some(Spawn::ToolCall(call)) = node.spawn() else {
         return Err("suspended node is not a tool call".into());
     };
@@ -551,7 +563,7 @@ fn approval_request(node: &Node) -> Result<Context, String> {
     Ok(Context::approve(
         node.id(),
         call.call_id.clone(),
-        call.tool.clone(),
+        name,
         params.clone(),
     ))
 }

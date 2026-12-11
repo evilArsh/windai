@@ -250,7 +250,9 @@ impl Node {
 
     pub(crate) fn set_tool(&mut self, tool: String) {
         match &mut self.spawn {
-            Some(Spawn::ModelRun(run)) => run.tool = tool,
+            Some(Spawn::ModelRun(run)) => {
+                run.tool = tool;
+            }
             Some(Spawn::ToolCall(_)) => (),
             None => {
                 self.spawn = Some(Spawn::ModelRun(ModelRun {

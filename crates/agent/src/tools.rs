@@ -1,16 +1,19 @@
-use super::error::{CoreError, Result};
+use super::error::Result;
+use super::tree::NodeId;
 use ai::{Content, FunctionTool, Model, Tools};
 use async_trait::async_trait;
 use schemars::{Schema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::fmt;
 use std::sync::LazyLock;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use utils::name::is_name;
 
-pub(crate) const MODEL_SOURCE: &str = "agent_model";
+pub(crate) const MODEL_SOURCE: &str = "agent";
+pub(crate) const MODEL_SERVER: &str = "model";
 
-const NAME_MAX: usize = 64;
+pub(crate) const NAME_MAX: usize = 64;
 
 static COMMON_SCHEMA: LazyLock<Schema> = LazyLock::new(|| schema_for!(ToolArg));
 
@@ -18,86 +21,85 @@ static INPUT_SCHEMA: LazyLock<Schema> = LazyLock::new(Content::input_schema);
 
 pub const SEPARATOR: &str = "_m_";
 
-// pub struct CallCtx {
-//     pub node: NodeId,
-//     pub call_id: String,
-//     pub cancel: CancellationToken,
-//     pub deadline: Instant,
-//     pub bus: Bus,          // emit / spawn / send / abort / query
-// }
-// async fn call(&self, tool: &str, args: Value, ctx: CallCtx) -> Result<Value>;
+pub struct CallCtx {
+    pub node: NodeId,
+    pub call_id: String,
+    pub cancel: CancellationToken,
+    pub deadline: Instant,
+}
 
 #[async_trait]
 pub trait ToolHost: Send + Sync {
     fn source(&self) -> &str;
     fn list_tools(&self) -> Vec<Tool>;
-    async fn call(&self, tool: &str, arguments: Value) -> Result<Value>;
+    async fn call(
+        &self,
+        source: &str,
+        server_name: &str,
+        tool_name: &str,
+        arguments: Value,
+        ctx: CallCtx,
+    ) -> Result<Value>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ToolId<'a> {
-    source: &'a str,
-    name: &'a str,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ToolId {
+    pub host_source: String,
+    pub source: String,
+    pub server_name: String,
+    pub tool_name: String,
 }
-impl<'a> ToolId<'a> {
-    pub fn new(name: &'a str, source: &'a str) -> Self {
-        Self { name, source }
-    }
-    pub fn from_name(name: &'a str) -> Option<Self> {
-        let (source, name) = name.rsplit_once(SEPARATOR)?;
-        Some(Self { name, source })
-    }
 
-    pub fn name(&self) -> &str {
-        self.name
-    }
-    pub fn source(&self) -> &str {
-        self.source
-    }
-    pub fn is_valid(&self) -> bool {
-        self.name.len() <= NAME_MAX && is_name(self.name) && is_name(self.source)
-    }
-
-    pub fn unique_name(&self) -> Result<String> {
-        if self.is_valid() {
-            Ok(format!("{}{SEPARATOR}{}", self.source, self.name))
-        } else {
-            Err(CoreError::Denied(format!("invalid tool: {self}")))
+impl ToolId {
+    pub fn new(host_source: &str, source: &str, server_name: &str, tool_name: &str) -> Self {
+        Self {
+            host_source: host_source.into(),
+            source: source.into(),
+            server_name: server_name.into(),
+            tool_name: tool_name.into(),
         }
     }
-}
 
-impl fmt::Display for ToolId<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "name: {}, source: {}", self.name, self.source)
+    pub(crate) fn from_full_name(name: &str) -> Option<Self> {
+        let mut parts = name.split(SEPARATOR);
+        let id = Self::new(parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        (parts.next().is_none() && id.parts().iter().all(|part| is_name(part))).then_some(id)
     }
-}
 
-#[derive(Clone)]
-pub struct ModelTool {
-    pub name: String,
-    pub description: String,
-    pub model: Model,
-}
+    fn parts(&self) -> [&str; 4] {
+        [
+            &self.host_source,
+            &self.source,
+            &self.server_name,
+            &self.tool_name,
+        ]
+    }
 
-impl ModelTool {
-    pub fn as_tool(&self) -> Tool {
-        let mut input = INPUT_SCHEMA.clone();
-        input.insert("minItems".into(), Value::from(1));
-        Tool {
-            name: self.name.clone(),
-            description: self.description.clone(),
-            input: Some(input),
-            mode: true,
-            fork: true,
-            approval: true,
+    pub(crate) fn prefix(&self) -> String {
+        self.parts()[..3].join(SEPARATOR)
+    }
+
+    pub(crate) fn full_name(&self) -> String {
+        self.parts().join(SEPARATOR)
+    }
+
+    pub(crate) fn valid_name(&self) -> Option<String> {
+        let parts = self.parts();
+        let name = parts.join(SEPARATOR);
+        if parts.iter().all(|part| is_name(part)) && name.split(SEPARATOR).eq(parts) {
+            Some(name)
+        } else {
+            log::warn!("invalid or ambiguous tool name {self:?}, skipped");
+            None
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tool {
-    pub name: String,
+    pub source: String,
+    pub server_name: String,
+    pub tool_name: String,
     pub description: String,
     pub input: Option<Schema>,
     /// Whether the model may choose the run mode
@@ -114,54 +116,62 @@ pub struct Tool {
     pub approval: bool,
 }
 
-pub fn declaration(source: &str, tools: &[Tool]) -> Vec<Tools> {
-    tools
-        .iter()
-        .filter_map(|tool| {
-            let id = ToolId::new(&tool.name, source);
-            let name = match id.unique_name() {
-                Ok(name) => name,
-                Err(error) => {
-                    log::warn!("{error}, declaration skipped");
-                    return None;
+impl Tool {
+    pub fn matches(&self, source: &str, server_name: &str, tool_name: &str) -> bool {
+        self.source == source && self.server_name == server_name && self.tool_name == tool_name
+    }
+}
+
+pub(crate) fn tool_of(model: &Model) -> Tool {
+    let mut input = INPUT_SCHEMA.clone();
+    input.insert("minItems".into(), Value::from(1));
+    Tool {
+        source: model.source.clone(),
+        server_name: MODEL_SERVER.into(),
+        tool_name: model.name.clone(),
+        description: model.description.clone(),
+        input: Some(input),
+        mode: true,
+        fork: true,
+        approval: true,
+    }
+}
+
+pub(crate) fn declaration(name: String, tool: &Tool) -> Tools {
+    let mut schema = COMMON_SCHEMA.clone();
+    if let Some(properties) = schema
+        .pointer_mut("/properties")
+        .and_then(Value::as_object_mut)
+    {
+        let params = match &tool.input {
+            Some(input) => {
+                let mut input = input.clone();
+                if let Some(object) = input.as_object_mut() {
+                    object
+                        .entry("$id")
+                        .or_insert_with(|| json!("urn:windai:tool-input"));
                 }
-            };
-            let mut schema = COMMON_SCHEMA.clone();
-            if let Some(properties) = schema
-                .pointer_mut("/properties")
-                .and_then(Value::as_object_mut)
-            {
-                let params = match &tool.input {
-                    Some(input) => {
-                        let mut input = input.clone();
-                        if let Some(object) = input.as_object_mut() {
-                            object
-                                .entry("$id")
-                                .or_insert_with(|| json!("urn:windai:tool-input"));
-                        }
-                        input.to_value()
-                    }
-                    None => json!({}),
-                };
-                properties.insert("params".to_owned(), params);
-                if !tool.mode {
-                    properties.remove("mode");
-                }
-                if !tool.fork {
-                    properties.remove("fork");
-                }
-                if !tool.approval {
-                    properties.remove("approval");
-                }
+                input.to_value()
             }
-            schema.insert("required".to_string(), json!(["params"]));
-            Some(Tools::Function(FunctionTool {
-                name,
-                description: Some(tool.description.clone()),
-                parameters: Some(schema.as_value().clone()),
-            }))
-        })
-        .collect()
+            None => json!({}),
+        };
+        properties.insert("params".to_owned(), params);
+        if !tool.mode {
+            properties.remove("mode");
+        }
+        if !tool.fork {
+            properties.remove("fork");
+        }
+        if !tool.approval {
+            properties.remove("approval");
+        }
+    }
+    schema.insert("required".to_string(), json!(["params"]));
+    Tools::Function(FunctionTool {
+        name,
+        description: Some(tool.description.clone()),
+        parameters: Some(schema.as_value().clone()),
+    })
 }
 
 /// How the tool call runs

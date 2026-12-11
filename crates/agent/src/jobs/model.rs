@@ -6,7 +6,7 @@ use crate::jobs::Lines;
 use crate::router::{RegisteredModel, Router};
 use crate::rule::apply_rules_to_body;
 use crate::tree::event::Event;
-use ai::{Chunk, Message, ProviderError, Role, adapter_of, once, once_stream};
+use ai::{Chunk, Message, ProviderError, Role, Tools, adapter_of, once, once_stream};
 use async_stream::try_stream;
 use futures::stream::{BoxStream, Stream, StreamExt, iter};
 use serde_json::Value;
@@ -52,12 +52,16 @@ impl ModelJob {
             .unwrap_or(false)
     }
 
-    fn run_inner(self, ctx: TaskContext) -> impl Stream<Item = Result<ModelEvent>> + Send {
+    fn run_inner<'a>(
+        self,
+        ctx: TaskContext,
+        tools: &'a [Tools],
+    ) -> impl Stream<Item = Result<ModelEvent>> + Send + 'a {
         let streaming = self.streaming();
         let Self {
             registered,
             contexts,
-            router,
+            ..
         } = self;
         let adapter = adapter_of(registered.model().adapter);
         let messages = contexts.messages();
@@ -77,14 +81,13 @@ impl ModelJob {
                 yield ModelEvent::Finish(absorber.finish().into());
                 return
             }
-            let tools = router.tools();
-            log::debug!("[ModelTask] tools=\n{}", Lines(&tools));
+            log::debug!("[ModelTask] tools=\n{}", Lines(tools));
             let model = registered.model();
             let mut body = adapter
                 .body(
                     model,
                     &messages,
-                    (!tools.is_empty()).then_some(tools.as_slice()),
+                    (!tools.is_empty()).then_some(tools),
                 )
                 .await?;
             if let Some(rules) = registered.rules() {
@@ -148,13 +151,13 @@ impl Job for ModelJob {
     async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
         let node = ctx.node;
         let job = ctx.job;
-        let router = self.router.clone();
+        let tools = self.router.prepare_tools();
 
-        let mut events = Box::pin(self.run_inner(ctx));
+        let mut events = Box::pin(self.run_inner(ctx, &tools.declarations));
         while let Some(event) = events.next().await {
             match event {
                 Ok(ModelEvent::Finish(result)) => {
-                    let plan = Some(router.plan(&result));
+                    let plan = Some(tools.plan(&result));
                     let _ = event_tx
                         .send(Event::Completed {
                             node,

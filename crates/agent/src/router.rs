@@ -1,30 +1,28 @@
+mod names;
+
+use self::names::ToolNames;
 use super::error::{CoreError, Result};
-use super::jobs::{Job, model::ModelJob, toolcall::ToolCallJob};
+use super::jobs::{Job, TaskContext, model::ModelJob, toolcall::ToolCallJob};
 use super::tree::{ModelRun, Plan, Spawn, Step, ToolCall};
 use crate::context::{Context, Contexts};
 use crate::rule::{context_of, rules_of};
-use crate::tools::{self, MODEL_SOURCE, ModelTool, Tool, ToolArg, ToolHost, ToolId};
+use crate::tools::{self, MODEL_SERVER, MODEL_SOURCE, Tool, ToolArg, ToolHost, ToolId};
 use ai::{Content, Message, Model, Tools};
-use jsonschema::Validator;
 use rule::{EvalContext, RuleSet};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// A registered model and its rules compiled at registration
 pub(crate) struct RegisteredModel {
-    tool: ModelTool,
+    model: Model,
     rules: Option<Arc<RuleSet>>,
     context: Arc<EvalContext>,
 }
 
 impl RegisteredModel {
-    pub(crate) fn tool(&self) -> &ModelTool {
-        &self.tool
-    }
-
     pub(crate) fn model(&self) -> &Model {
-        &self.tool.model
+        &self.model
     }
 
     pub(crate) fn rules(&self) -> Option<&RuleSet> {
@@ -36,18 +34,23 @@ impl RegisteredModel {
     }
 }
 
-struct CompiledValidator {
-    schema: Value,
-    validator: Arc<Validator>,
+#[derive(Default)]
+pub(crate) struct RequestTools {
+    pub declarations: Vec<Tools>,
+    entries: HashMap<String, DeclaredTool>,
 }
 
-type Validators = Arc<Mutex<HashMap<String, CompiledValidator>>>;
+struct DeclaredTool {
+    id: ToolId,
+    mode: bool,
+    fork: bool,
+    approval: bool,
+}
 
 #[derive(Clone, Default)]
 pub struct Router {
-    models: BTreeMap<String, Arc<RegisteredModel>>,
+    models: BTreeMap<ToolId, Arc<RegisteredModel>>,
     tool_host: BTreeMap<String, Arc<dyn ToolHost>>,
-    validators: Validators,
 }
 
 impl Router {
@@ -55,17 +58,20 @@ impl Router {
         Self::default()
     }
 
-    pub fn model(&mut self, model: ModelTool) -> Result<&mut Self> {
-        let name = model.name.clone();
-        if self.models.contains_key(&name) {
-            return Err(CoreError::ToolNameConflict { name });
+    pub fn model(&mut self, model: Model) -> Result<&mut Self> {
+        let id = ToolId::new(MODEL_SOURCE, &model.source, MODEL_SERVER, &model.name);
+        if self.models.contains_key(&id) {
+            return Err(CoreError::ToolNameConflict { name: model.name });
+        }
+        if id.valid_name().is_none() {
+            return Ok(self);
         }
         let registered = RegisteredModel {
-            rules: rules_of(&model.model).map(Arc::new),
-            context: Arc::new(context_of(&model.model)),
-            tool: model,
+            rules: rules_of(&model).map(Arc::new),
+            context: Arc::new(context_of(&model)),
+            model,
         };
-        self.models.insert(name, Arc::new(registered));
+        self.models.insert(id, Arc::new(registered));
         Ok(self)
     }
 
@@ -79,20 +85,107 @@ impl Router {
     }
 
     pub fn tools(&self) -> Vec<Tools> {
-        let models: Vec<Tool> = self
-            .models
-            .values()
-            .map(|registered| registered.tool().as_tool())
-            .collect();
-        tools::declaration(MODEL_SOURCE, &models)
-            .into_iter()
-            .chain(self.tool_host.values().flat_map(|host| {
-                let tools = host.list_tools();
-                tools::declaration(host.source(), &tools)
-            }))
-            .collect()
+        self.prepare_tools().declarations
     }
 
+    pub(crate) fn prepare_tools(&self) -> RequestTools {
+        let mut request = RequestTools::default();
+        let mut names = ToolNames::default();
+        let mut declare = |id: ToolId, tool: Tool| {
+            let Some(name) = names.encode(&id) else {
+                return;
+            };
+            let declared = DeclaredTool {
+                id,
+                mode: tool.mode,
+                fork: tool.fork,
+                approval: tool.approval,
+            };
+            if request.entries.contains_key(&name) {
+                log::warn!("duplicate tool declaration {name}, skipped");
+                return;
+            }
+            request.entries.insert(name.clone(), declared);
+            request.declarations.push(tools::declaration(name, &tool));
+        };
+        for (id, model) in &self.models {
+            declare(id.clone(), tools::tool_of(model.model()));
+        }
+        for (host_source, host) in &self.tool_host {
+            for tool in host.list_tools() {
+                let id = ToolId::new(
+                    host_source,
+                    &tool.source,
+                    &tool.server_name,
+                    &tool.tool_name,
+                );
+                declare(id, tool);
+            }
+        }
+        request
+    }
+
+    pub(crate) fn pick_model_tool(&self) -> Option<String> {
+        self.models
+            .iter()
+            .find(|(_, model)| model.model().adapter.is_llm())
+            .or_else(|| self.models.first_key_value())
+            .map(|(id, _)| id.full_name())
+    }
+
+    pub(crate) fn host(&self, source: &str) -> Option<Arc<dyn ToolHost>> {
+        self.tool_host.get(source).cloned()
+    }
+
+    pub(crate) fn build(
+        self: &Arc<Self>,
+        spawn: &Spawn,
+        params: Option<&Value>,
+        contexts: Arc<Contexts>,
+        ctx: &TaskContext,
+    ) -> Result<Box<dyn Job>> {
+        if params.is_none() && !contexts.entries().iter().any(Context::is_message) {
+            return Err(CoreError::Denied("input content is empty".into()));
+        }
+        let tool_name = spawn.tool();
+        let id = ToolId::from_full_name(tool_name)
+            .ok_or_else(|| CoreError::Denied(format!("invalid tool address: {tool_name}")))?;
+        if let Spawn::ModelRun(_) = spawn {
+            let model = self
+                .models
+                .get(&id)
+                .ok_or_else(|| CoreError::Denied(format!("unknown model: {tool_name}")))?;
+            if params.is_some() {
+                return Err(CoreError::Denied(format!(
+                    "tool request cannot launch model {tool_name}"
+                )));
+            }
+            return Ok(Box::new(ModelJob::new(
+                contexts,
+                Arc::clone(model),
+                Arc::clone(self),
+            )));
+        }
+        let host = self
+            .host(&id.host_source)
+            .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool_name}")))?;
+        let call_id = spawn
+            .call_id()
+            .ok_or_else(|| CoreError::Denied(format!("missing call_id for {tool_name}")))?;
+        let Some(params) = params else {
+            return Err(CoreError::Denied(format!("missing params for {tool_name}")));
+        };
+        Ok(Box::new(ToolCallJob::new(
+            call_id.to_owned(),
+            id,
+            params.clone(),
+            host,
+            ctx,
+        )))
+    }
+}
+
+impl RequestTools {
     pub(crate) fn plan(&self, message: &Message) -> Plan {
         let mut plan = Plan::default();
         for content in &message.content {
@@ -119,11 +212,9 @@ impl Router {
         if call_id.trim().is_empty() {
             return Err(CoreError::Denied("missing tool call ID".into()));
         }
-        let id = ToolId::from_name(tool)
-            .filter(ToolId::is_valid)
-            .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool}")))?;
         let declared = self
-            .tool_of(&id)
+            .entries
+            .get(tool)
             .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool}")))?;
         let arguments =
             arguments.ok_or_else(|| CoreError::Denied("missing tool arguments".into()))?;
@@ -143,18 +234,17 @@ impl Router {
         }
         let fork = arg.fork.unwrap_or_default();
         let detached = arg.mode.unwrap_or_default().is_background();
-        let spawn = if id.source() == MODEL_SOURCE {
+        let spawn = if declared.id.host_source == MODEL_SOURCE {
             Spawn::ModelRun(ModelRun {
-                tool: tool.to_owned(),
+                tool: declared.id.full_name(),
                 call_id: Some(call_id.to_owned()),
                 input: content_input(arg.params)?,
                 fork,
                 detached,
             })
         } else {
-            self.validate_params(&id, &declared, &arg.params)?;
             Spawn::ToolCall(ToolCall {
-                tool: tool.to_owned(),
+                tool: declared.id.full_name(),
                 call_id: call_id.to_owned(),
                 call_params: Some(arg.params),
                 fork,
@@ -163,136 +253,6 @@ impl Router {
             })
         };
         Ok(Step::Spawn(spawn))
-    }
-
-    fn tool_of(&self, id: &ToolId) -> Option<Tool> {
-        if id.source() == MODEL_SOURCE {
-            self.models
-                .get(id.name())
-                .map(|registered| registered.tool().as_tool())
-        } else {
-            self.host(id.source())?
-                .list_tools()
-                .into_iter()
-                .find(|tool| tool.name == id.name())
-        }
-    }
-
-    /// Cached per declared schema, recompiled when the content changes
-    fn validator(&self, name: &str, schema: &Value) -> Result<Arc<Validator>> {
-        let cached = {
-            let validators = self
-                .validators
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            validators
-                .get(name)
-                .filter(|compiled| compiled.schema == *schema)
-                .map(|compiled| Arc::clone(&compiled.validator))
-        };
-        if let Some(validator) = cached {
-            return Ok(validator);
-        }
-        let validator = Arc::new(jsonschema::validator_for(schema).map_err(|error| {
-            CoreError::Denied(format!("invalid tool schema for {name}: {error}"))
-        })?);
-        self.validators
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(
-                name.to_owned(),
-                CompiledValidator {
-                    schema: schema.clone(),
-                    validator: Arc::clone(&validator),
-                },
-            );
-        Ok(validator)
-    }
-
-    fn validate_params(&self, id: &ToolId, tool: &Tool, params: &Value) -> Result<()> {
-        let Some(schema) = tool.input.as_ref() else {
-            return Ok(());
-        };
-        let name = id.unique_name()?;
-        self.validator(&name, schema.as_value())?
-            .validate(params)
-            .map_err(|error| CoreError::Denied(format!("invalid tool params: {error}")))
-    }
-
-    /// pick a default LLM model as tool,
-    /// otherwise another no-LLM model, or None if no model
-    pub(crate) fn pick_model_tool(&self) -> Option<String> {
-        let mut fallback = None;
-        for registered in self.models.values() {
-            let id = ToolId::new(&registered.tool().name, MODEL_SOURCE);
-            let name = match id.unique_name() {
-                Ok(name) => name,
-                Err(error) => {
-                    log::warn!("{error}, model skipped");
-                    continue;
-                }
-            };
-            if registered.model().adapter.is_llm() {
-                return Some(name);
-            }
-            fallback.get_or_insert(name);
-        }
-        fallback
-    }
-
-    pub(crate) fn host(&self, source: &str) -> Option<Arc<dyn ToolHost>> {
-        self.tool_host.get(source).cloned()
-    }
-
-    pub(crate) fn build(
-        self: &Arc<Self>,
-        tool_name: &str,
-        call_id: Option<&str>,
-        params: Option<&Value>,
-        contexts: Arc<Contexts>,
-    ) -> Result<Box<dyn Job>> {
-        if params.is_none() && !contexts.entries().iter().any(Context::is_message) {
-            return Err(CoreError::Denied("input content is empty".into()));
-        }
-        let id = ToolId::from_name(tool_name)
-            .filter(|id| id.is_valid())
-            .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool_name}")))?;
-        if id.source() == MODEL_SOURCE {
-            let model = self
-                .models
-                .get(id.name())
-                .ok_or_else(|| CoreError::Denied(format!("unknown model: {tool_name}")))?;
-            if params.is_some() {
-                return Err(CoreError::Denied(format!(
-                    "tool request cannot launch model {tool_name}"
-                )));
-            }
-            return Ok(Box::new(ModelJob::new(
-                contexts,
-                Arc::clone(model),
-                Arc::clone(self),
-            )));
-        }
-        let host = self
-            .host(id.source())
-            .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool_name}")))?;
-        let tool = host
-            .list_tools()
-            .into_iter()
-            .find(|tool| tool.name == id.name())
-            .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool_name}")))?;
-        let call_id =
-            call_id.ok_or_else(|| CoreError::Denied(format!("missing call_id for {tool_name}")))?;
-        let Some(params) = params else {
-            return Err(CoreError::Denied(format!("missing params for {tool_name}")));
-        };
-        self.validate_params(&id, &tool, params)?;
-        Ok(Box::new(ToolCallJob::new(
-            call_id.to_owned(),
-            id.name().to_owned(),
-            params.clone(),
-            host,
-        )))
     }
 }
 
@@ -325,43 +285,44 @@ fn content_input(params: Value) -> Result<Vec<Content>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Context, Contexts, CoreError, ModelTool, Result, Router, Spawn, Step, Tool, ToolHost,
+        Context, Contexts, CoreError, Result, Router, Spawn, Step, Tool, ToolHost, ToolId,
     };
     use crate::jobs::TaskContext;
+    use crate::tools::CallCtx;
     use crate::tree::event::Event;
-    use ai::{AdapterType, Content, Message, Model, Role};
+    use ai::{AdapterType, Content, Message, Model, Role, Tools};
     use async_trait::async_trait;
     use schemars::schema_for;
     use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tokio::sync::mpsc;
+    use tokio::time::Instant;
     use tokio_util::sync::CancellationToken;
 
-    fn model(name: &str, adapter: AdapterType) -> ModelTool {
-        ModelTool {
-            name: name.into(),
-            description: String::new(),
-            model: Model::new("provider-model", "", adapter, "", ""),
-        }
+    fn model(name: &str, adapter: AdapterType) -> Model {
+        Model::new("demo", name, "", adapter, "", "")
     }
 
     struct Host {
         source: &'static str,
-        tool: Mutex<Tool>,
+        tools: Mutex<Vec<Tool>>,
     }
 
     impl Host {
         fn new(source: &'static str) -> Self {
             Self {
                 source,
-                tool: Mutex::new(Tool {
-                    name: "echo".into(),
+                tools: Mutex::new(vec![Tool {
+                    source: "demo".into(),
+                    server_name: "echoes".into(),
+                    tool_name: "echo".into(),
                     description: String::new(),
                     input: Some(schema_for!(String)),
                     mode: false,
                     fork: false,
                     approval: false,
-                }),
+                }]),
             }
         }
     }
@@ -373,11 +334,28 @@ mod tests {
         }
 
         fn list_tools(&self) -> Vec<Tool> {
-            vec![self.tool.lock().unwrap().clone()]
+            self.tools.lock().unwrap().clone()
         }
 
-        async fn call(&self, tool: &str, arguments: Value) -> Result<Value> {
-            Ok(json!({ "source": self.source, "tool": tool, "params": arguments }))
+        async fn call(
+            &self,
+            source: &str,
+            server_name: &str,
+            tool: &str,
+            arguments: Value,
+            ctx: CallCtx,
+        ) -> Result<Value> {
+            assert_eq!((ctx.call_id.as_str(), ctx.node), ("c", 2));
+            let remaining = ctx.deadline.saturating_duration_since(Instant::now());
+            assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(10));
+            Ok(json!([
+                self.source,
+                source,
+                server_name,
+                tool,
+                arguments,
+                ctx.cancel.is_cancelled()
+            ]))
         }
     }
 
@@ -394,7 +372,7 @@ mod tests {
         }
         assert_eq!(
             router.pick_model_tool().as_deref(),
-            Some("agent_model_m_a-ocr")
+            Some("agent_m_demo_m_model_m_a-ocr")
         );
 
         for name in ["z-chat", "b-chat"] {
@@ -404,7 +382,7 @@ mod tests {
         }
         assert_eq!(
             router.pick_model_tool().as_deref(),
-            Some("agent_model_m_b-chat")
+            Some("agent_m_demo_m_model_m_b-chat")
         );
     }
 
@@ -420,11 +398,19 @@ mod tests {
         );
 
         router.tool_host(Arc::new(Host::new("files"))).unwrap();
-        for source in ["files", "agent_model"] {
+        for source in ["files", "agent"] {
             assert!(matches!(router.tool_host(Arc::new(Host::new(source))),
                 Err(CoreError::ToolNameConflict { name }) if name == source));
         }
-        assert!(router.host("agent_model").is_none());
+        assert!(router.host("agent").is_none());
+    }
+
+    fn task_context() -> TaskContext {
+        TaskContext {
+            node: 2,
+            job: 1,
+            cancel: CancellationToken::new(),
+        }
     }
 
     #[tokio::test]
@@ -435,29 +421,29 @@ mod tests {
         }
         let router = Arc::new(router);
         for source in ["notes", "files"] {
-            let name = format!("{source}_m_echo");
+            let name = format!("{source}_m_demo_m_echoes_m_echo");
+            let ctx = task_context();
+            let Step::Spawn(spawn) = router
+                .prepare_tools()
+                .decide("c", &name, Some(r#"{"params":"hello"}"#))
+                .unwrap()
+            else {
+                panic!("expected tool call");
+            };
             let job = router
                 .build(
-                    &name,
-                    Some("c"),
+                    &spawn,
                     Some(&json!("hello")),
                     Arc::new(Contexts::default()),
+                    &ctx,
                 )
                 .unwrap();
             let (tx, mut rx) = mpsc::channel(4);
-            job.run(
-                TaskContext {
-                    node: 2,
-                    job: 1,
-                    cancel: CancellationToken::new(),
-                },
-                tx,
-            )
-            .await;
+            job.run(ctx, tx).await;
             let Event::Completed { result, .. } = rx.try_recv().unwrap() else {
                 panic!("expected a result for {name}");
             };
-            let expected = json!({ "source": source, "tool": "echo", "params": "hello" });
+            let expected = json!([source, "demo", "echoes", "echo", "hello", false]);
             assert_eq!(
                 result,
                 Message::new(Role::Tool, vec![Content::new_tool_result("c", expected)])
@@ -465,35 +451,129 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn hashed_calls_dispatch_to_the_correct_mod_and_forward_the_task_context() {
+        let host = Host::new("mcp");
+        let descriptor = host.tools.lock().unwrap().pop().unwrap();
+        let mut tools = Vec::new();
+        let mut expected = Vec::new();
+        for suffix in ["a", "b"] {
+            let source = format!("{}{suffix}", "s".repeat(46));
+            let mut tool = descriptor.clone();
+            tool.source = source.clone();
+            tool.server_name = "fetch".into();
+            tool.tool_name = "read".into();
+            tools.push(tool);
+            expected.push(source);
+        }
+        let mut invalid = tools[0].clone();
+        invalid.tool_name = "ambiguous_m_name".into();
+        tools.push(invalid);
+        let mut router = Router::new();
+        *host.tools.lock().unwrap() = tools;
+        router.tool_host(Arc::new(host)).unwrap();
+        let router = Arc::new(router);
+        let calls: Vec<_> = {
+            let request = router.prepare_tools();
+            assert_eq!(request.declarations.len(), 2);
+            request
+                .declarations
+                .iter()
+                .map(|declaration| {
+                    let Tools::Function(function) = declaration;
+                    let Step::Spawn(spawn) = request
+                        .decide("c", &function.name, Some(r#"{"params":"hello"}"#))
+                        .unwrap()
+                    else {
+                        panic!("expected tool call");
+                    };
+                    spawn
+                })
+                .collect()
+        };
+        for (spawn, source) in calls.into_iter().zip(expected) {
+            let name = spawn.tool();
+            let task = task_context();
+            let job = router
+                .build(
+                    &spawn,
+                    Some(&json!("hello")),
+                    Arc::new(Contexts::default()),
+                    &task,
+                )
+                .unwrap();
+            task.cancel.cancel();
+            let (tx, mut rx) = mpsc::channel(1);
+            job.run(task, tx).await;
+            let Event::Completed { result, .. } = rx.recv().await.unwrap() else {
+                panic!("expected result for {name}");
+            };
+            assert_eq!(
+                result.content,
+                [Content::new_tool_result(
+                    "c",
+                    json!(["mcp", source, "fetch", "read", "hello", true])
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_model_requests_resolve_only_the_tools_each_request_offered() {
+        let host = Arc::new(Host::new("mcp"));
+        host.tools.lock().unwrap()[0].source = "s".repeat(55);
+        let mut router = Router::new();
+        router.tool_host(host.clone()).unwrap();
+        let first = router.prepare_tools();
+        host.tools.lock().unwrap()[0].tool_name = "next".into();
+        let second = router.prepare_tools();
+        let Tools::Function(old) = &first.declarations[0];
+        let Tools::Function(new) = &second.declarations[0];
+        let args = Some(r#"{"params":"hello"}"#);
+        assert!(second.decide("c", &old.name, args).is_err());
+        assert!(first.decide("c", &new.name, args).is_err());
+        assert!(second.decide("c", &new.name, args).is_ok());
+        let Step::Spawn(spawn) = first.decide("c", &old.name, args).unwrap() else {
+            panic!("expected the first request's tool");
+        };
+        assert_eq!(
+            spawn.tool(),
+            ToolId::new("mcp", &"s".repeat(55), "echoes", "echo").full_name()
+        );
+    }
+
     #[test]
     fn registered_rules_read_their_models_context_and_invalid_rules_are_skipped() {
         let mut router = Router::new();
-        for (name, provider_name) in [("chat", "llm-a"), ("summary", "llm-b")] {
-            let mut tool = model(name, AdapterType::OpenAICompletion);
-            tool.model.name = provider_name.into();
-            tool.model.rule_str =
+        for name in ["chat", "summary"] {
+            let mut model = model(name, AdapterType::OpenAICompletion);
+            model.rule_str =
                 Some(r#"[{"kind":"compute","path":"model","expr":"$ctx.name"}]"#.into());
-            router.model(tool).unwrap();
+            router.model(model).unwrap();
         }
         let mut invalid = model("baseline", AdapterType::OpenAICompletion);
-        invalid.model.rule_str = Some(r#"[{"kind":"unknown_operation"}]"#.into());
+        invalid.rule_str = Some(r#"[{"kind":"unknown_operation"}]"#.into());
         router.model(invalid).unwrap();
 
-        for (name, expected) in [("summary", "llm-b"), ("chat", "llm-a")] {
-            let registered = &router.models[name];
+        for name in ["summary", "chat"] {
+            let registered = &router.models[&ToolId::new("agent", "demo", "model", name)];
             let mut body = json!({"model": "initial"});
             registered
                 .rules()
                 .unwrap()
                 .apply(&mut body, registered.context())
                 .unwrap();
-            assert_eq!(body["model"], expected);
+            assert_eq!(body["model"], json!(name));
         }
         assert_eq!(
             router.pick_model_tool().as_deref(),
-            Some("agent_model_m_baseline")
+            Some("agent_m_demo_m_model_m_baseline")
         );
-        assert!(router.models["baseline"].rules().is_none());
+        assert!(
+            router.models[&ToolId::new("agent", "demo", "model", "baseline")]
+                .rules()
+                .is_none()
+        );
     }
 
     #[test]
@@ -502,7 +582,7 @@ mod tests {
         router
             .model(model("chat", AdapterType::OpenAICompletion))
             .unwrap();
-        let tool = "agent_model_m_chat";
+        let tool = "agent_m_demo_m_model_m_chat";
         let image = Content::new_image("aW1n");
         let audio = Content::new_audio("YXVk", "wav");
         let file = Content::new_file("ZG9j", None);
@@ -510,7 +590,7 @@ mod tests {
             "params": [image, Content::new_text("first"), audio, Content::new_text("second"), file],
             "mode": "background", "fork": true
         });
-        let plan = router.plan(&Message::new(
+        let plan = router.prepare_tools().plan(&Message::new(
             Role::Assistant,
             vec![
                 Content::new_tool_req("unknown", "missing_m_tool", Some(r#"{"params":{}}"#)),
@@ -546,30 +626,37 @@ mod tests {
         let host = Arc::new(Host::new("local"));
         let mut router = Router::new();
         router.tool_host(host.clone()).unwrap();
-        let tool = "local_m_echo";
+        let tool = "local_m_demo_m_echoes_m_echo";
         let args = r#"{"params":"hello"}"#;
+        let before = router.prepare_tools();
         for (id, invalid) in [
             (" ", Some(args)),
             ("c", None),
             ("c", Some("{")),
             ("c", Some("{}")),
-            ("c", Some(r#"{"params":3}"#)),
             ("c", Some(r#"{"params":"hello","extra":1}"#)),
             ("c", Some(r#"{"params":"hello","mode":"background"}"#)),
             ("c", Some(r#"{"params":"hello","fork":true}"#)),
             ("c", Some(r#"{"params":"hello","approval":true}"#)),
         ] {
             assert!(
-                matches!(router.decide(id, tool, invalid), Err(CoreError::Denied(_))),
+                matches!(before.decide(id, tool, invalid), Err(CoreError::Denied(_))),
                 "{id:?} {invalid:?}"
             );
         }
         {
-            let mut declaration = host.tool.lock().unwrap();
+            let mut tools = host.tools.lock().unwrap();
+            let declaration = &mut tools[0];
             declaration.fork = true;
             declaration.mode = true;
             declaration.approval = true;
         }
+        let after = router.prepare_tools();
+        assert!(
+            before
+                .decide("c", tool, Some(r#"{"params":"hello","approval":true}"#))
+                .is_err()
+        );
         for (arguments, flags) in [
             (args, (false, false, false)),
             (r#"{"params":"hello","fork":true}"#, (true, false, false)),
@@ -583,7 +670,7 @@ mod tests {
             ),
         ] {
             let Step::Spawn(Spawn::ToolCall(call)) =
-                router.decide("c", tool, Some(arguments)).unwrap()
+                after.decide("c", tool, Some(arguments)).unwrap()
             else {
                 panic!("expected an external tool call for {arguments}");
             };
@@ -607,41 +694,65 @@ mod tests {
             1,
             Message::new(Role::User, vec![Content::new_text("echo hello")]),
         );
-        let call = Content::new_tool_req("c", "local_m_echo", Some(r#"{"params":"hello"}"#));
-        let mut request = Context::message(1, Message::new(Role::Assistant, vec![call]));
+        let call = Content::new_tool_req(
+            "c",
+            "local_m_demo_m_echoes_m_echo",
+            Some(r#"{"params":"hello"}"#),
+        );
+        let message = Message::new(Role::Assistant, vec![call]);
+        let plan = router.prepare_tools().plan(&message);
+        let [Step::Spawn(spawn)] = plan.steps.as_slice() else {
+            panic!("expected tool call");
+        };
+        let mut request = Context::message(1, message);
         request.parent_id = Some(user.id.clone());
         let mut contexts = Contexts::default();
         assert!(contexts.push(user));
         assert!(contexts.push(request));
         assert!(matches!(
-            router.build("local_m_echo", Some("c"), None, Arc::new(contexts)),
+            router.build(spawn, None, Arc::new(contexts), &task_context()),
             Err(CoreError::Denied(reason)) if reason.contains("missing params")
         ));
     }
 
-    #[test]
-    fn building_a_planned_tool_call_revalidates_the_current_schema() {
+    #[tokio::test]
+    async fn execution_uses_the_schema_available_after_dispatch() {
         let host = Arc::new(Host::new("local"));
         let mut router = Router::new();
         router.tool_host(host.clone()).unwrap();
         let router = Arc::new(router);
-        let request = Content::new_tool_req("c", "local_m_echo", Some(r#"{"params":"hello"}"#));
-        let plan = router.plan(&Message::new(Role::Assistant, vec![request]));
-        let [Step::Spawn(Spawn::ToolCall(call))] = plan.steps.as_slice() else {
+        let request = Content::new_tool_req(
+            "c",
+            "local_m_demo_m_echoes_m_echo",
+            Some(r#"{"params":"hello"}"#),
+        );
+        let plan = router
+            .prepare_tools()
+            .plan(&Message::new(Role::Assistant, vec![request]));
+        let [Step::Spawn(spawn @ Spawn::ToolCall(call))] = plan.steps.as_slice() else {
             panic!("unexpected plan: {:?}", plan.steps);
         };
+        let task = task_context();
         let build = |params: &Value| {
-            router.build(
-                &call.tool,
-                Some(&call.call_id),
-                Some(params),
-                Arc::new(Contexts::default()),
-            )
+            router
+                .build(spawn, Some(params), Arc::new(Contexts::default()), &task)
+                .unwrap()
         };
-        let params = call.call_params.as_ref().unwrap();
-        assert!(build(params).is_ok());
-        host.tool.lock().unwrap().input = Some(schema_for!(u32));
-        assert!(matches!(build(params), Err(CoreError::Denied(_))));
-        assert!(build(&json!(42)).is_ok());
+        let rejected = build(call.call_params.as_ref().unwrap());
+        let accepted = build(&json!(42));
+        let removed = build(&json!(42));
+        host.tools.lock().unwrap()[0].input = Some(schema_for!(u32));
+        let (tx, mut rx) = mpsc::channel(3);
+        rejected.run(task_context(), tx.clone()).await;
+        accepted.run(task_context(), tx.clone()).await;
+        host.tools.lock().unwrap().clear();
+        removed.run(task_context(), tx).await;
+        assert!(
+            matches!(rx.recv().await, Some(Event::Failed { error, .. }) if error.contains("invalid tool params"))
+        );
+        assert!(matches!(rx.recv().await, Some(Event::Completed { .. })));
+        assert!(
+            matches!(rx.recv().await, Some(Event::Failed { error, .. }) if error.contains("unknown tool"))
+        );
     }
 }

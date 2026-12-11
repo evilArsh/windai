@@ -4,7 +4,7 @@ use crate::jobs::{JobDispatcher, TaskContext};
 use crate::log::{Log, fold};
 use crate::router::Router;
 use crate::tree::event::{Effect, Event};
-use crate::tree::{NodeId, Spawn, Tree};
+use crate::tree::{NodeId, Tree};
 use ai::{Content, Message, Role};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
@@ -232,7 +232,7 @@ impl Agent {
     fn launch(&mut self, node_id: NodeId, params: Option<Value>) -> Option<Event> {
         let node = self.tree.node(node_id)?;
         let job_id = node.job()?;
-        let tool = node.spawn()?.tool();
+        let spawn = node.spawn()?;
         let ctx = TaskContext {
             node: node_id,
             job: job_id,
@@ -240,10 +240,9 @@ impl Agent {
         };
         log::debug!("[Agent Launch] {node}");
 
-        let call_id = node.spawn().and_then(Spawn::call_id);
         match self
             .router
-            .build(tool, call_id, params.as_ref(), node.share_contexts())
+            .build(spawn, params.as_ref(), node.share_contexts(), &ctx)
         {
             Ok(task) => {
                 self.job.dispatch(ctx, task);
@@ -262,7 +261,7 @@ impl Agent {
 mod tests {
     use super::*;
     use crate::context::StopReason;
-    use crate::tree::{Phase, Plan, Step, ToolCall};
+    use crate::tree::{Phase, Plan, Spawn, Step, ToolCall};
     use std::fs::File;
     use std::io::{self, Write};
 
