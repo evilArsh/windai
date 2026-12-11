@@ -458,6 +458,7 @@ mod tests {
         Model {
             config: serde_json::json!({ "stream": true }).as_object().cloned(),
             ..Model::new(
+                "provider",
                 "deepseek-chat",
                 "deepseek-chat",
                 AdapterType::OpenAICompletion,

@@ -38,6 +38,7 @@ fn model(server: &Server, endpoint: Option<&str>, api_key: &str) -> Model {
     Model {
         endpoint: endpoint.map(str::to_string),
         ..Model::new(
+            "provider",
             "ocr",
             "ocr",
             AdapterType::DeepSeekOcr,

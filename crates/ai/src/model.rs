@@ -7,6 +7,8 @@ const MASK: &str = "******";
 
 #[derive(Clone, Serialize)]
 pub struct Model {
+    /// the source where this model from (.eg mod_a)
+    pub source: String,
     /// model's unique name
     pub name: String,
     pub description: String,
@@ -26,6 +28,7 @@ pub struct Model {
 
 impl Model {
     pub fn new(
+        source: impl Into<String>,
         name: impl Into<String>,
         description: impl Into<String>,
         adapter: AdapterType,
@@ -33,6 +36,7 @@ impl Model {
         api_key: impl Into<String>,
     ) -> Self {
         Self {
+            source: source.into(),
             name: name.into(),
             description: description.into(),
             adapter,
@@ -48,6 +52,7 @@ impl Model {
 impl fmt::Debug for Model {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Model")
+            .field("source", &self.source)
             .field("name", &self.name)
             .field("description", &self.description)
             .field("adapter", &self.adapter)

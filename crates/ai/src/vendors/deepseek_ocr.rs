@@ -211,7 +211,14 @@ mod tests {
 
     #[test]
     fn the_purpose_follows_the_config_and_defaults_to_text() {
-        let model = Model::new("ocr", "", AdapterType::DeepSeekOcr, "http://localhost", "");
+        let model = Model::new(
+            "provider",
+            "ocr",
+            "",
+            AdapterType::DeepSeekOcr,
+            "http://localhost",
+            "",
+        );
         assert_eq!(purpose_of(&model), DsOcrPurpose::TextRecognition);
 
         let configured = Model {

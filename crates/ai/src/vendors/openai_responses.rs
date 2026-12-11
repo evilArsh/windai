@@ -451,6 +451,7 @@ mod tests {
     /// 构造一个走 responses 接口的模型描述
     fn model() -> Model {
         Model::new(
+            "provider",
             "gpt-5.4",
             "gpt-5.4",
             AdapterType::OpenAIResponses,
