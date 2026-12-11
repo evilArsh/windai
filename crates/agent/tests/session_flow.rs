@@ -3,7 +3,7 @@ use agent::error::CoreError;
 use agent::handler::{Agent, AgentHandle, AgentOptions};
 use agent::log::{Log, fold};
 use agent::router::Router;
-use agent::tools::{ModelTool, Tool, ToolHost};
+use agent::tools::{CallCtx, SEPARATOR, Tool, ToolHost};
 use agent::tree::Phase;
 use ai::{AdapterType, Content, Message, Model, Role};
 use async_trait::async_trait;
@@ -70,7 +70,14 @@ fn text(role: Role, value: &str) -> Message {
 
 fn router(listener: &TcpListener, stream: bool) -> Router {
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let mut model = Model::new("chat", "", AdapterType::OpenAICompletion, url, "local-test");
+    let mut model = Model::new(
+        "demo",
+        "chat",
+        "",
+        AdapterType::OpenAICompletion,
+        url,
+        "local-test",
+    );
     model.config = Some(
         [(String::from("stream"), json!(stream))]
             .into_iter()
@@ -78,13 +85,7 @@ fn router(listener: &TcpListener, stream: bool) -> Router {
     );
     model.rule_str = Some(r#"[{"kind":"set","path":"temperature","value":0.25}]"#.into());
     let mut router = Router::new();
-    router
-        .model(ModelTool {
-            name: "chat".into(),
-            description: String::new(),
-            model,
-        })
-        .unwrap();
+    router.model(model).unwrap();
     router
 }
 
@@ -124,6 +125,8 @@ async fn complete(mut socket: TcpStream, message: Value, reason: &str) {
     socket.write_all(reply.as_bytes()).await.unwrap();
 }
 
+const CATALOG_SERVER: &str = "warehouse-inventory-and-product-availability-service";
+
 struct Lookup;
 
 #[async_trait]
@@ -133,7 +136,9 @@ impl ToolHost for Lookup {
     }
     fn list_tools(&self) -> Vec<Tool> {
         vec![Tool {
-            name: "lookup".into(),
+            source: "demo".into(),
+            server_name: CATALOG_SERVER.into(),
+            tool_name: "lookup".into(),
             description: String::new(),
             input: Some(schemars::schema_for!(u32)),
             mode: false,
@@ -141,7 +146,18 @@ impl ToolHost for Lookup {
             approval: true,
         }]
     }
-    async fn call(&self, tool: &str, arguments: Value) -> Result<Value, CoreError> {
+    async fn call(
+        &self,
+        source: &str,
+        server_name: &str,
+        tool: &str,
+        arguments: Value,
+        ctx: CallCtx,
+    ) -> Result<Value, CoreError> {
+        assert_eq!(
+            (source, server_name, ctx.call_id.as_str()),
+            ("demo", CATALOG_SERVER, "c7")
+        );
         Ok(json!({"operation":tool,"item":arguments}))
     }
 }
@@ -171,14 +187,16 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
         first["messages"],
         json!([{"role":"system","content":"Use the catalog"},{"role":"user","content":"Find 7"}])
     );
-    assert!(
-        first["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["function"]["name"] == "catalog_m_lookup")
-    );
-    let call = json!({"type":"function","id":"c7","function":{"name":"catalog_m_lookup","arguments":r#"{"params":7,"approval":true}"#}});
+    let suffix = format!("{SEPARATOR}lookup");
+    let name = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .find(|name| name.ends_with(&suffix))
+        .unwrap();
+    assert_eq!(name.len(), 10 + suffix.len());
+    let call = json!({"type":"function","id":"c7","function":{"name":name,"arguments":r#"{"params":7,"approval":true}"#}});
     complete(
         socket,
         json!({"role":"assistant","tool_calls":[call]}),
@@ -199,7 +217,7 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
     };
     assert_eq!(
         (call_id.as_str(), tool.as_str(), args),
-        ("c7", "catalog_m_lookup", json!(7))
+        ("c7", name, json!(7))
     );
     session
         .handle
@@ -255,6 +273,8 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
     reopened.close().await;
     let nodes = fold(Log::read(&path));
     assert_eq!(nodes.len(), 2);
+    let canonical = ["catalog", "demo", CATALOG_SERVER, "lookup"].join(SEPARATOR);
+    assert_eq!(nodes[1].spawn().unwrap().tool(), canonical);
     assert!(nodes.iter().all(|node| node.phase() == Phase::Done));
     assert_eq!(
         nodes[0].contexts().last().unwrap().content,

@@ -1,6 +1,5 @@
 use agent::handler::{Agent, AgentHandle, AgentOptions};
 use agent::router::Router;
-use agent::tools::ModelTool;
 use ai::{AdapterType, Content, Message, Model, Role};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -18,43 +17,37 @@ pub fn init() {
 pub fn ds_llm_flow_router() -> Router {
     let mut router = Router::new();
     router
-        .model(ModelTool {
-            name: "deepseek-chat".into(),
+        .model(Model {
+            source: "test".into(),
+            name: env("TEST_MODEL"),
             description: "DeepSeek LLM capability, support 1m contexts".into(),
-            model: Model {
-                name: env("TEST_MODEL"),
-                description: "the chat model under test".into(),
-                adapter: adapter("TEST_ADAPTER"),
-                base_url: env("TEST_BASE_URL"),
-                api_key: env("TEST_KEY"),
-                endpoint: Some(env("TEST_ENDPOINT")),
-                config: Some(config(json!({
-                    "stream": env("TEST_STREAM") == "true",
-                    "reasoning": {"effort": "high"},
-                    // "tools": [
-                    //     {"type": "deepseek_web_search", "name": "deepseek_web_search"},
-                    //     {"type": "deepseek_read_url", "name": "deepseek_read_url"}
-                    // ],
-                }))),
-                // {"reasoning": {"effort": "none/low/high/max"}}
-                rule_str: None,
-            },
+            adapter: adapter("TEST_ADAPTER"),
+            base_url: env("TEST_BASE_URL"),
+            api_key: env("TEST_KEY"),
+            endpoint: Some(env("TEST_ENDPOINT")),
+            config: Some(config(json!({
+                "stream": env("TEST_STREAM") == "true",
+                "reasoning": {"effort": "high"},
+                // "tools": [
+                //     {"type": "deepseek_web_search", "name": "deepseek_web_search"},
+                //     {"type": "deepseek_read_url", "name": "deepseek_read_url"}
+                // ],
+            }))),
+            // {"reasoning": {"effort": "none/low/high/max"}}
+            rule_str: None,
         })
         .expect("register the chat model")
-        .model(ModelTool {
+        .model(Model {
+            source: "test".into(),
             name: "deepseek-ocr".into(),
             description: "DeepSeek OCR capability, support image, pdf, microsoft word, excel"
                 .into(),
-            model: Model {
-                name: env("TEST_OCR_MODEL"),
-                description: "the ocr model under test".into(),
-                adapter: adapter("TEST_OCR_ADAPTER"),
-                base_url: env("TEST_OCR_BASE_URL"),
-                api_key: env("TEST_OCR_KEY"),
-                endpoint: Some(env("TEST_OCR_ENDPOINT")),
-                config: None,
-                rule_str: None,
-            },
+            adapter: adapter("TEST_OCR_ADAPTER"),
+            base_url: env("TEST_OCR_BASE_URL"),
+            api_key: env("TEST_OCR_KEY"),
+            endpoint: Some(env("TEST_OCR_ENDPOINT")),
+            config: None,
+            rule_str: None,
         })
         .expect("register the ocr model");
     router

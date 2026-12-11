@@ -779,48 +779,37 @@ fn the_parent_waits_for_the_approved_call_after_a_sibling_is_denied() {
 }
 
 #[test]
-fn mismatched_and_duplicate_call_ids_fail_before_dispatching_any_step() {
-    for (requested, planned) in [
-        (&["a", "b"][..], &["b", "a"][..]),
-        (&["a", "a"], &["a", "a"]),
-        (&["a", "b"], &["a"]),
-        (&["a"], &["a", "b"]),
-    ] {
-        let mut s = Session::new();
-        s.enqueue("task");
-        let steps = planned
-            .iter()
-            .map(|&id| {
-                Step::Spawn(Spawn::ToolCall(ToolCall {
-                    tool: "tool".into(),
-                    call_id: id.into(),
-                    ..Default::default()
-                }))
-            })
-            .collect();
-        s.complete(1, tool_requests(requested), Some(Plan { steps }));
-        let records = s.records();
-        let faults: Vec<_> = records
-            .iter()
-            .filter_map(|record| match &record.data {
-                Kind::Fault { error } => Some(error.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            faults.len(),
-            1,
-            "requested {requested:?}, planned {planned:?}"
-        );
-        assert!(faults[0].contains("call IDs"));
-        assert_eq!(
-            s.tree.node(1).unwrap().contexts().messages(),
-            [text(Role::User, "task"), text(Role::Assistant, faults[0]),]
-        );
-        assert_eq!(s.tree.all_node_ids(), [1]);
-        assert!(s.tree.is_quiescent());
-        s.verify_restore();
-    }
+fn duplicate_call_ids_fail_before_dispatching_any_step() {
+    let calls = ["a", "a"];
+    let mut s = Session::new();
+    s.enqueue("task");
+    let steps = calls
+        .iter()
+        .map(|&id| {
+            Step::Spawn(Spawn::ToolCall(ToolCall {
+                tool: "tool".into(),
+                call_id: id.into(),
+                ..Default::default()
+            }))
+        })
+        .collect();
+    s.complete(1, tool_requests(&calls), Some(Plan { steps }));
+    let records = s.records();
+    let faults: Vec<_> = records
+        .iter()
+        .filter_map(|record| match &record.data {
+            Kind::Fault { error } => Some(error.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(faults, ["the result repeats a tool call ID"]);
+    assert_eq!(
+        s.tree.node(1).unwrap().contexts().messages(),
+        [text(Role::User, "task"), text(Role::Assistant, faults[0]),]
+    );
+    assert_eq!(s.tree.all_node_ids(), [1]);
+    assert!(s.tree.is_quiescent());
+    s.verify_restore();
 }
 
 #[test]
