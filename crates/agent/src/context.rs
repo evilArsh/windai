@@ -1,7 +1,7 @@
 use crate::block::BlockDelta;
 use crate::tree::{NodeId, Phase, Spawn};
 use ai::{Content, Message, Role};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::mem;
@@ -18,7 +18,7 @@ pub struct Context {
     pub parent_id: Option<String>,
     /// Timestamp in milliseconds
     pub at: i64,
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "Kind::deserialize_record")]
     pub data: Kind,
 }
 
@@ -39,8 +39,10 @@ pub enum Kind {
         #[serde(default, skip_serializing_if = "StopReason::is_end")]
         stop_reason: StopReason,
     },
-    /// Appended prompt
+    /// System prompt retained in the request history
     Prompt { data: Message },
+    /// User prompt prepended to the next task
+    PromptUpdate { data: Message },
     /// Call waiting for approval
     Approve {
         call_id: String,
@@ -55,6 +57,28 @@ pub enum Kind {
     Delta { delta: Vec<BlockDelta> },
     /// Recorded fault
     Fault { error: String },
+}
+
+impl Kind {
+    fn from_prompt(data: Message) -> Option<Self> {
+        match data.role {
+            Role::System => Some(Self::Prompt { data }),
+            Role::User => Some(Self::PromptUpdate { data }),
+            _ => None,
+        }
+    }
+
+    fn deserialize_record<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Self::deserialize(deserializer)? {
+            // Older logs used `prompt` for both roles
+            Self::Prompt { data } => Self::from_prompt(data)
+                .ok_or_else(|| de::Error::custom("expected a system or user prompt")),
+            Self::PromptUpdate { data } if !data.role.is_user() => {
+                Err(de::Error::custom("expected a user prompt update"))
+            }
+            kind => Ok(kind),
+        }
+    }
 }
 
 /// Why a message stopped
@@ -129,8 +153,7 @@ impl Context {
     }
 
     pub fn prompt(node: NodeId, data: Message) -> Option<Self> {
-        matches!(data.role, Role::System | Role::User)
-            .then(|| Self::new(node, Kind::Prompt { data }))
+        Kind::from_prompt(data).map(|kind| Self::new(node, kind))
     }
 
     pub fn approve(
@@ -178,18 +201,20 @@ impl Context {
                 | Kind::Fork { .. }
                 | Kind::Message { .. }
                 | Kind::Prompt { .. }
+                | Kind::PromptUpdate { .. }
                 | Kind::Fault { .. }
         )
     }
 
     /// Whether it enters the request context of the node
     pub fn is_request_context(&self) -> bool {
-        self.is_message() || matches!(&self.data, Kind::Prompt { data } if data.role.is_system())
+        matches!(self.data, Kind::Message { .. } | Kind::Prompt { .. })
     }
 
     fn into_request(mut self) -> Option<Self> {
         match self.data {
-            Kind::Message { data, .. } | Kind::Prompt { data } if data.role.is_system() => {
+            Kind::Prompt { .. } => self.parent_id = None,
+            Kind::Message { data, .. } if data.role.is_system() => {
                 self.parent_id = None;
                 self.data = Kind::Prompt { data };
             }
@@ -205,7 +230,9 @@ impl Context {
 
     pub fn message_data(&self) -> Option<&Message> {
         match &self.data {
-            Kind::Message { data, .. } | Kind::Prompt { data } => Some(data),
+            Kind::Message { data, .. } | Kind::Prompt { data } | Kind::PromptUpdate { data } => {
+                Some(data)
+            }
             _ => None,
         }
     }

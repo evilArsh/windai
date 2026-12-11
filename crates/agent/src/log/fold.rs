@@ -50,7 +50,7 @@ pub fn fold(entries: Vec<Context>) -> Vec<Node> {
                     node.extend_contexts(prefix);
                 }
             }
-            Kind::Message { ref data, .. } | Kind::Prompt { ref data } if data.role.is_system() => {
+            Kind::Prompt { .. } => {
                 if let Some(node) = nodes.get_mut(&id) {
                     node.push_context(entry);
                 }
@@ -64,10 +64,11 @@ pub fn fold(entries: Vec<Context>) -> Vec<Node> {
                     anchors.insert(entry.id.clone());
                     // backfill the previous task first so later scans only cover the current one
                     node.contexts_mut().backfill();
-                } else if !entry
-                    .parent_id
-                    .as_ref()
-                    .is_some_and(|id| anchors.contains(id))
+                } else if !data.role.is_system()
+                    && !entry
+                        .parent_id
+                        .as_ref()
+                        .is_some_and(|id| anchors.contains(id))
                 {
                     continue;
                 }

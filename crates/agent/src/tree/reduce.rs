@@ -322,10 +322,10 @@ impl Tree {
                 match item {
                     Pending::Task(message) => tasks.extend(message.content),
                     Pending::Prompt(message) => {
-                        if message.role.is_user() {
-                            contents.extend_from_slice(&message.content);
-                        }
                         if let Some(prompt) = Context::prompt(node, message) {
+                            if let Kind::PromptUpdate { data } = &prompt.data {
+                                contents.extend_from_slice(&data.content);
+                            }
                             effects.extend(self.emit(prompt));
                         }
                     }

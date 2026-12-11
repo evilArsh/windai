@@ -194,14 +194,42 @@ fn prompts_wait_for_input_and_only_system_prompts_enter_the_projection() {
             text(Role::Assistant, "OCR")
         ]
     );
+    let recorded = std::fs::read_to_string(&s.path).unwrap();
+    let kinds: Vec<String> = recorded
+        .lines()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            row["kind"].as_str().unwrap().to_owned()
+        })
+        .collect();
     assert_eq!(
-        s.records()
-            .iter()
-            .filter(|entry| matches!(entry.data, Kind::Prompt { .. }))
-            .count(),
-        3
+        kinds,
+        [
+            "spawn",
+            "prompt_update",
+            "prompt",
+            "prompt",
+            "message",
+            "message"
+        ]
     );
     s.verify_restore();
+}
+
+#[test]
+fn legacy_user_prompt_decodes_as_a_record_only_update() {
+    let row = json!({"kind": "prompt", "node": 1, "id": "update", "at": 1,
+        "data": text(Role::User, "prefix")});
+    let update: Context = serde_json::from_value(row).unwrap();
+    assert_eq!(
+        serde_json::to_value(&update).unwrap()["kind"],
+        "prompt_update"
+    );
+    assert!(update.should_record());
+    assert!(!update.is_request_context());
+    let nodes = fold(vec![Context::spawn(1, None, None), update]);
+    assert!(nodes[0].contexts().is_empty());
+    assert!(nodes[0].anchor().is_none());
 }
 
 fn run_tool_chain(s: &mut Session) {
