@@ -32,10 +32,29 @@ pub enum McpConfig {
     StreamableHttp { url: String },
 }
 
+pub const BUILTIN_SOURCE: &str = "_builtin";
+
+/// 来源和服务名共同标识一个 MCP 注册项。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ServerId {
+    pub source: String,
+    pub name: String,
+}
+
+impl ServerId {
+    pub fn new(source: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            source: source.into(),
+            name: name.into(),
+        }
+    }
+}
+
 /// 一个具名的 MCP 服务声明
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct McpDefinition {
+    pub source: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,

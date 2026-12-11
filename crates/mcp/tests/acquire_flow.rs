@@ -15,7 +15,7 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
-/// 服务名, 同时是注册表里的槽位名
+const SOURCE: &str = "demo";
 const SERVER: &str = "fetch";
 const TOOL: &str = "fetch";
 
@@ -30,8 +30,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// 轮询快照的间隔
 const POLL: Duration = Duration::from_millis(20);
 
-fn definition() -> McpDefinition {
+fn definition(source: &str) -> McpDefinition {
     McpDefinition {
+        source: source.to_owned(),
         name: SERVER.to_owned(),
         description: None,
         config: McpConfig::Stdio {
@@ -44,19 +45,19 @@ fn definition() -> McpDefinition {
 }
 
 /// 快照里属于该服务的工具
-fn tools(registry: &RegistryHandle) -> Vec<ToolDescriptor> {
+fn tools(registry: &RegistryHandle, source: &str) -> Vec<ToolDescriptor> {
     registry
         .list_tools()
         .into_iter()
-        .filter(|bound| bound.server == SERVER)
+        .filter(|bound| bound.source == source && bound.server == SERVER)
         .map(|bound| bound.tool)
         .collect()
 }
 
-async fn wait_for_tools(registry: &RegistryHandle) -> Vec<ToolDescriptor> {
+async fn wait_for_tools(registry: &RegistryHandle, source: &str) -> Vec<ToolDescriptor> {
     timeout(STARTUP_TIMEOUT, async {
         loop {
-            let listed = tools(registry);
+            let listed = tools(registry, source);
             if !listed.is_empty() {
                 return listed;
             }
@@ -69,7 +70,7 @@ async fn wait_for_tools(registry: &RegistryHandle) -> Vec<ToolDescriptor> {
 
 async fn wait_for_no_tools(registry: &RegistryHandle) {
     timeout(CALL_TIMEOUT, async {
-        while !tools(registry).is_empty() {
+        while !tools(registry, SOURCE).is_empty() {
             sleep(POLL).await;
         }
     })
@@ -77,11 +78,18 @@ async fn wait_for_no_tools(registry: &RegistryHandle) {
     .expect("the released server leaves the snapshot before the timeout");
 }
 
-async fn call(registry: &RegistryHandle) -> CallOutcome {
+async fn call(registry: &RegistryHandle, source: &str) -> CallOutcome {
     let arguments = serde_json::json!({ "url": URL });
     let deadline = Instant::now() + CALL_TIMEOUT;
     registry
-        .call(SERVER, TOOL, arguments, CancellationToken::new(), deadline)
+        .call(
+            source,
+            SERVER,
+            TOOL,
+            arguments,
+            CancellationToken::new(),
+            deadline,
+        )
         .await
 }
 
@@ -98,8 +106,8 @@ async fn an_acquired_server_lists_and_calls_its_tools() {
     });
 
     // acquire 只把命令入队, 工具清单要等 serve 建连并读完清单后才出现
-    registry.acquire(definition());
-    let listed = wait_for_tools(&registry).await;
+    registry.acquire(definition(SOURCE));
+    let listed = wait_for_tools(&registry, SOURCE).await;
     log::info!("tools: {listed:?}");
 
     let tool = listed
@@ -112,7 +120,7 @@ async fn an_acquired_server_lists_and_calls_its_tools() {
         tool.input_schema
     );
 
-    let outcome = call(&registry).await;
+    let outcome = call(&registry, SOURCE).await;
     let CallOutcome::Ok(payload) = outcome else {
         panic!("the fetch call must succeed, got {outcome:?}")
     };
@@ -124,27 +132,31 @@ async fn an_acquired_server_lists_and_calls_its_tools() {
     );
 
     // 同定义再次 acquire 命中 matches 分支, 在位连接不被拆除
-    registry.acquire(definition());
+    registry.acquire(definition(SOURCE));
     for _ in 0..100 {
         assert!(
-            !tools(&registry).is_empty(),
+            !tools(&registry, SOURCE).is_empty(),
             "re-acquire must keep the running server"
         );
         sleep(Duration::from_millis(5)).await;
     }
-    let reused = call(&registry).await;
+    let reused = call(&registry, SOURCE).await;
     assert!(
         matches!(reused, CallOutcome::Ok(_)),
         "the reused server still answers: {reused:?}"
     );
 
-    registry.release(SERVER);
+    let other = "other_mod";
+    registry.acquire(definition(other));
+    wait_for_tools(&registry, other).await;
+    registry.release(SOURCE, SERVER);
     wait_for_no_tools(&registry).await;
-    let gone = call(&registry).await;
+    let gone = call(&registry, SOURCE).await;
     assert!(
         matches!(gone, CallOutcome::Failed(_)),
         "a released server cannot be called: {gone:?}"
     );
 
+    assert!(matches!(call(&registry, other).await, CallOutcome::Ok(_)));
     registry.shutdown().await;
 }

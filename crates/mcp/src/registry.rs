@@ -2,7 +2,7 @@ use super::builtin;
 use super::connector::{CallOutcome, Connection, ToolDescriptor};
 use super::error::{McpError, Result};
 use super::runner::{self, LaunchPlan};
-use crate::{McpConfig, McpDefinition, McpOptions};
+use crate::{BUILTIN_SOURCE, McpConfig, McpDefinition, McpOptions, ServerId};
 use rmcp::ServerHandler;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundTool {
+    pub source: String,
     pub server: String,
     pub tool: ToolDescriptor,
 }
@@ -37,17 +38,17 @@ impl RegistryHandle {
         }
     }
 
-    /// 启动服务；同名同定义已在运行时直接复用
     pub fn acquire(&self, definition: McpDefinition) {
-        let name = definition.name.clone();
-        let _ = self.send_or_create(&name, ServerCommand::Acquire(definition));
+        let id = ServerId::new(&definition.source, &definition.name);
+        let _ = self.send_or_create(id, ServerCommand::Acquire(definition));
     }
 
-    pub fn release(&self, name: &str) {
-        let _ = self.send_existing(name, ServerCommand::Release);
+    pub fn release(&self, source: &str, name: &str) {
+        if let Some(slot) = self.read().get(&ServerId::new(source, name)) {
+            let _ = slot.commands.send(ServerCommand::Release);
+        }
     }
 
-    /// 接入内建服务，实例名取自 `get_info` 的服务名
     pub async fn acquire_builtin<S>(&self, server: S) -> Result<()>
     where
         S: ServerHandler,
@@ -69,9 +70,10 @@ impl RegistryHandle {
             tools,
             server_task,
         };
-        if let Some(ServerCommand::AdoptBuiltin(adopted)) =
-            self.send_or_create(&name, ServerCommand::AdoptBuiltin(adopted))
-        {
+        if let Some(ServerCommand::AdoptBuiltin(adopted)) = self.send_or_create(
+            ServerId::new(BUILTIN_SOURCE, name),
+            ServerCommand::AdoptBuiltin(adopted),
+        ) {
             adopted.server_task.abort();
             let _ = adopted.server_task.await;
             adopted.connection.close().await;
@@ -83,14 +85,15 @@ impl RegistryHandle {
     pub fn list_tools(&self) -> Vec<BoundTool> {
         let servers = self.read();
         let mut tools = Vec::new();
-        for (name, slot) in servers.iter() {
+        for (id, slot) in servers.iter() {
             let snapshot = slot.snapshot.borrow();
             if snapshot.connection.is_none() {
                 continue;
             }
             for tool in snapshot.tools.iter() {
                 tools.push(BoundTool {
-                    server: name.clone(),
+                    source: id.source.clone(),
+                    server: id.name.clone(),
                     tool: tool.clone(),
                 });
             }
@@ -98,26 +101,23 @@ impl RegistryHandle {
         tools
     }
 
-    /// 通过服务名调用工具；只有已发布连接的条目会被使用
+    /// 通过来源和服务名定位已发布的连接并调用工具。
     pub async fn call(
         &self,
+        source: &str,
         server: &str,
         tool: &str,
         arguments: Value,
         cancel: CancellationToken,
         deadline: Instant,
     ) -> CallOutcome {
-        let connection = {
-            let servers = self.read();
-            let Some(slot) = servers.get(server) else {
-                return CallOutcome::Failed(format!("the mcp server {server} is not running"));
-            };
-            let snapshot = slot.snapshot.borrow();
-            snapshot.connection.as_ref().map(Arc::clone)
-        };
+        let connection = self
+            .read()
+            .get(&ServerId::new(source, server))
+            .and_then(|slot| slot.snapshot.borrow().connection.clone());
         match connection {
             Some(connection) => connection.call(tool, arguments, cancel, deadline).await,
-            None => CallOutcome::Failed(format!("the mcp server {server} is not running")),
+            None => CallOutcome::Failed(format!("the mcp server {source}/{server} is not running")),
         }
     }
 
@@ -135,7 +135,7 @@ impl RegistryHandle {
         }
     }
 
-    fn send_or_create(&self, name: &str, command: ServerCommand) -> Option<ServerCommand> {
+    fn send_or_create(&self, id: ServerId, command: ServerCommand) -> Option<ServerCommand> {
         let mut servers = self.write();
         if self.inner.closed.load(Ordering::SeqCst) {
             return Some(command);
@@ -143,7 +143,7 @@ impl RegistryHandle {
         let options = self.inner.options.clone();
         let locks = Arc::clone(&self.inner.locks);
         let slot = servers
-            .entry(name.to_owned())
+            .entry(id)
             .or_insert_with(|| spawn_slot(options, locks));
         match slot.commands.send(command) {
             Ok(()) => None,
@@ -151,23 +151,14 @@ impl RegistryHandle {
         }
     }
 
-    fn send_existing(&self, name: &str, command: ServerCommand) -> Option<ServerCommand> {
-        let servers = self.read();
-        let slot = servers.get(name)?;
-        match slot.commands.send(command) {
-            Ok(()) => None,
-            Err(error) => Some(error.0),
-        }
-    }
-
-    fn read(&self) -> RwLockReadGuard<'_, HashMap<String, Slot>> {
+    fn read(&self) -> RwLockReadGuard<'_, HashMap<ServerId, Slot>> {
         self.inner
             .servers
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn write(&self) -> RwLockWriteGuard<'_, HashMap<String, Slot>> {
+    fn write(&self) -> RwLockWriteGuard<'_, HashMap<ServerId, Slot>> {
         self.inner
             .servers
             .write()
@@ -176,7 +167,7 @@ impl RegistryHandle {
 }
 
 struct Registry {
-    servers: RwLock<HashMap<String, Slot>>,
+    servers: RwLock<HashMap<ServerId, Slot>>,
     locks: Arc<StartupLocks>,
     options: McpOptions,
     closed: AtomicBool,

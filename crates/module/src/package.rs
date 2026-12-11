@@ -74,7 +74,7 @@ impl Package {
     }
 
     pub fn models(&self) -> Vec<Model> {
-        models::scan(&self.models_dir())
+        models::scan(&self.models_dir(), &self.manifest.name)
     }
 
     pub fn mcp(&self) -> Result<Vec<McpDefinition>> {
@@ -93,6 +93,7 @@ impl Package {
                     }
                 };
                 Ok(McpDefinition {
+                    source: self.name().to_owned(),
                     name: name.clone(),
                     description: None,
                     config,

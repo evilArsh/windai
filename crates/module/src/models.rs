@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use utils::name::is_name;
+use utils::name::is_name_char;
 
 const NAME_MAX: usize = 32;
 const MODEL_EXT: &str = "json";
@@ -36,7 +36,7 @@ struct ProviderModel {
     rule: Option<Map<String, Value>>,
 }
 
-pub(crate) fn scan(root: &Path) -> Vec<Model> {
+pub(crate) fn scan(root: &Path, mod_name: &str) -> Vec<Model> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
@@ -65,7 +65,7 @@ pub(crate) fn scan(root: &Path) -> Vec<Model> {
     let mut specs = Vec::new();
     let mut seen = HashSet::new();
     for path in files {
-        match from_file(&path) {
+        match from_file(&path, mod_name) {
             Ok(models) => {
                 for spec in models {
                     if !seen.insert(spec.name.clone()) {
@@ -85,7 +85,7 @@ pub(crate) fn scan(root: &Path) -> Vec<Model> {
     specs
 }
 
-fn from_file(path: &Path) -> Result<Vec<Model>> {
+fn from_file(path: &Path, mod_name: &str) -> Result<Vec<Model>> {
     let raw = fs::read_to_string(path).map_err(|error| ModError::Resource {
         path: path.display().to_string(),
         reason: error.to_string(),
@@ -117,6 +117,7 @@ fn from_file(path: &Path) -> Result<Vec<Model>> {
             ok
         })
         .map(|model| Model {
+            source: mod_name.to_owned(),
             description: model
                 .description
                 .unwrap_or_else(|| format!("{provider}/{}", model.name)),
@@ -131,7 +132,8 @@ fn from_file(path: &Path) -> Result<Vec<Model>> {
         .collect())
 }
 
-/// 模型名同时是工具名的组成部分，越界会在注册时被丢弃，因此在装载处就拒绝
 fn name_ok(value: &str) -> bool {
-    value.len() <= NAME_MAX && is_name(value)
+    value.len() <= NAME_MAX
+        && !value.is_empty()
+        && value.chars().all(|c| c == '.' || is_name_char(c))
 }

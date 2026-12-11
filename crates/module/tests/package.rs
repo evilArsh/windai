@@ -128,6 +128,7 @@ fn mcp_servers_are_resolved_against_the_mod_directory() {
     let entry = canonical(&entry);
 
     let servers = package.mcp().expect("read the mcp servers");
+    assert!(servers.iter().all(|server| server.source == "demo"));
     let names: Vec<&str> = servers.iter().map(|server| server.name.as_str()).collect();
     assert_eq!(names, ["mcp_fetch", "mcp_sse", "mcp_time"]);
 
