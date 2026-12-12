@@ -1,12 +1,15 @@
 use agent::tools::Tool;
+use mcp::BUILTIN_SOURCE;
 use schemars::Schema;
 
 mod fs;
 mod skills;
 
-fn descriptor(name: &str, description: &str, input: Schema) -> Tool {
+fn descriptor(server_name: &str, tool_name: &str, description: &str, input: Schema) -> Tool {
     Tool {
-        name: name.into(),
+        source: BUILTIN_SOURCE.into(),
+        server_name: server_name.into(),
+        tool_name: tool_name.into(),
         description: description.into(),
         input: Some(input),
         mode: true,

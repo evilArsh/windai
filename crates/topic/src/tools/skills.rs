@@ -1,14 +1,13 @@
+use super::descriptor;
 use crate::topic::TopicState;
 use agent::error::{CoreError, Result};
-use agent::tools::{Tool, ToolHost};
+use agent::tools::{CallCtx, Tool, ToolHost};
 use async_trait::async_trait;
 use module::ModuleStore;
 use schemars::schema_for;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
-
-use super::descriptor;
 
 /// 列出启用 mod 提供的技能
 #[derive(Clone)]
@@ -22,6 +21,7 @@ impl Skills {
     pub fn new(store: Arc<ModuleStore>, state: Arc<TopicState>) -> Self {
         Self {
             tool: descriptor(
+                "skills",
                 "list",
                 "List the skills provided by the enabled modules.",
                 schema_for!(ListArgs),
@@ -42,8 +42,15 @@ impl ToolHost for Skills {
         vec![self.tool.clone()]
     }
 
-    async fn call(&self, name: &str, _arguments: Value) -> Result<Value> {
-        if name != self.tool.name {
+    async fn call(
+        &self,
+        source: &str,
+        server_name: &str,
+        name: &str,
+        _arguments: Value,
+        _ctx: CallCtx,
+    ) -> Result<Value> {
+        if !self.tool.matches(source, server_name, name) {
             return Err(CoreError::Denied(format!("unknown tool: {name}")));
         }
         let skills: Vec<Value> = self

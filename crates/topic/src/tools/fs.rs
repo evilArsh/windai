@@ -1,5 +1,6 @@
+use super::descriptor;
 use agent::error::{CoreError, Result};
-use agent::tools::{Tool, ToolHost};
+use agent::tools::{CallCtx, Tool, ToolHost};
 use async_trait::async_trait;
 use schemars::schema_for;
 use serde::Deserialize;
@@ -13,8 +14,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::task::{JoinHandle, spawn_blocking};
-
-use super::descriptor;
 
 /// 读取字节上限
 const READ_LIMIT_MAX: u64 = 1024 * 1024;
@@ -63,21 +62,25 @@ impl Fs {
             workspace: workspace.into(),
             tools: vec![
                 descriptor(
+                    "fs",
                     READ,
                     "Read a file. Returns the file size and the requested text slice; binary content is not returned.",
                     schema_for!(ReadArgs),
                 ),
                 descriptor(
+                    "fs",
                     WRITE,
                     "Write text to a file, creating parent directories as needed.",
                     schema_for!(WriteArgs),
                 ),
                 descriptor(
+                    "fs",
                     SCAN,
                     "List a directory tree, skipping hidden and dependency directories.",
                     schema_for!(ScanArgs),
                 ),
                 descriptor(
+                    "fs",
                     EXEC,
                     "Run a program directly, without a shell, and capture its output.",
                     schema_for!(ExecArgs),
@@ -94,10 +97,6 @@ impl Fs {
         } else {
             self.workspace.join(path)
         }
-    }
-
-    fn tool(&self, name: &str) -> Option<&Tool> {
-        self.tools.iter().find(|tool| tool.name == name)
     }
 }
 
@@ -116,8 +115,19 @@ impl ToolHost for Fs {
         self.tools.clone()
     }
 
-    async fn call(&self, name: &str, arguments: Value) -> Result<Value> {
-        if self.tool(name).is_none() {
+    async fn call(
+        &self,
+        source: &str,
+        server_name: &str,
+        name: &str,
+        arguments: Value,
+        _ctx: CallCtx,
+    ) -> Result<Value> {
+        if !self
+            .tools
+            .iter()
+            .any(|tool| tool.matches(source, server_name, name))
+        {
             return Err(CoreError::Denied(format!("unknown tool: {name}")));
         }
         match name {
