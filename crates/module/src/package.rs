@@ -1,6 +1,6 @@
+use super::{models, scan};
 use crate::error::{ModError, Result};
 use crate::manifest::{MOD_MANIFEST, Manifest, SubRoot};
-use crate::models;
 use crate::prompt::{self, PromptMeta};
 use crate::skills::{self, SkillsMeta};
 use ai::Model;
@@ -65,16 +65,20 @@ impl Package {
         self.relative(&self.manifest.models)
     }
 
-    pub fn skills(&self) -> Vec<SkillsMeta> {
-        skills::scan(&self.skills_dir())
+    pub fn skills(&self) -> Result<Vec<SkillsMeta>> {
+        skills::scan(&self.skills_dir(), &mut Default::default())
     }
 
-    pub fn prompts(&self) -> Vec<PromptMeta> {
-        prompt::scan(&self.prompts_dir())
+    pub fn prompts(&self) -> Result<Vec<PromptMeta>> {
+        prompt::scan(&self.prompts_dir(), &mut Default::default())
     }
 
-    pub fn models(&self) -> Vec<Model> {
-        models::scan(&self.models_dir(), &self.manifest.name)
+    pub fn models(&self) -> Result<Vec<Model>> {
+        models::scan(
+            &self.models_dir(),
+            &self.manifest.name,
+            &mut Default::default(),
+        )
     }
 
     pub fn mcp(&self) -> Result<Vec<McpDefinition>> {
@@ -95,7 +99,7 @@ impl Package {
                 Ok(McpDefinition {
                     source: self.name().to_owned(),
                     name: name.clone(),
-                    description: None,
+                    description: server.description.clone(),
                     config,
                 })
             })
@@ -104,7 +108,7 @@ impl Package {
 
     fn stdio(&self, name: &str, command: &str, extra: &[String]) -> Result<McpConfig> {
         let dir = self.mcp_dir().join(name);
-        let cwd = if dir.is_dir() {
+        let cwd = if scan::metadata(&dir)?.is_some_and(|meta| meta.is_dir()) {
             self.within(&dir)?
         } else {
             self.root.clone()

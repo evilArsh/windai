@@ -1,10 +1,11 @@
-use super::tree::event::Event;
+use super::handler::Command;
 use super::tree::{JobId, NodeId};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 pub mod model;
 pub mod toolcall;
@@ -25,7 +26,7 @@ impl<T: fmt::Display> fmt::Display for Lines<'_, T> {
 
 #[async_trait::async_trait]
 pub trait Job: Send + Sync + 'static {
-    async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>);
+    async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Command>);
 }
 
 pub struct TaskContext {
@@ -35,13 +36,15 @@ pub struct TaskContext {
 }
 
 pub struct JobDispatcher {
-    event_tx: mpsc::Sender<Event>,
+    tasks: TaskTracker,
+    event_tx: mpsc::Sender<Command>,
     running: Arc<Mutex<HashMap<(NodeId, JobId), CancellationToken>>>,
 }
 
 impl JobDispatcher {
-    pub fn new(event_tx: mpsc::Sender<Event>) -> Self {
+    pub fn new(event_tx: mpsc::Sender<Command>) -> Self {
         Self {
+            tasks: TaskTracker::new(),
             event_tx,
             running: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -59,7 +62,7 @@ impl JobDispatcher {
             .unwrap_or_else(|e| e.into_inner())
             .insert((node, job), ctx.cancel.clone());
 
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let cancel = ctx.cancel.clone();
             tokio::select! {
                 biased;
@@ -85,14 +88,8 @@ impl JobDispatcher {
         }
     }
 
-    pub fn shutdown(&self) {
-        let mut running = self
-            .running
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for token in running.values() {
-            token.cancel();
-        }
-        running.clear();
+    pub async fn shutdown(&self) {
+        self.tasks.close();
+        self.tasks.wait().await;
     }
 }

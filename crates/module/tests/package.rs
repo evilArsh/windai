@@ -52,8 +52,8 @@ fn declared_sub_roots_replace_the_defaults() {
 #[test]
 fn missing_resource_directories_yield_empty_lists() {
     let (_tmp, package) = package(r#"{"name":"demo","version":1}"#);
-    assert!(package.skills().is_empty());
-    assert!(package.prompts().is_empty());
+    assert!(package.skills().expect("read skills").is_empty());
+    assert!(package.prompts().expect("read prompts").is_empty());
     assert!(package.mcp().expect("read the mcp servers").is_empty());
 }
 
@@ -71,7 +71,7 @@ fn skills_carry_their_metadata_and_absolute_file_path() {
         "---\nname: beta\ndescription: second skill\n---\n\nbody\n",
     );
 
-    let skills = package.skills();
+    let skills = package.skills().expect("read skills");
     assert_eq!(skills.len(), 2);
     assert_eq!(skills[0].name, "alpha");
     assert_eq!(skills[0].description, "first skill");
@@ -97,7 +97,7 @@ fn prompts_are_read_in_file_name_order_and_filtered_by_extension() {
     write(&dir.join("d.json"), "ignored");
     write(&dir.join("sub").join("e.md"), "ignored");
 
-    let prompts = package.prompts();
+    let prompts = package.prompts().expect("read prompts");
     let contents: Vec<&str> = prompts
         .iter()
         .map(|prompt| prompt.content.as_str())

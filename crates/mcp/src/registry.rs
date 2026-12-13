@@ -4,15 +4,38 @@ use super::error::{McpError, Result};
 use super::runner::{self, LaunchPlan};
 use crate::{BUILTIN_SOURCE, McpConfig, McpDefinition, McpOptions, ServerId};
 use rmcp::ServerHandler;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::mem;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use tokio::sync::{mpsc, watch};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct McpEvent {
+    pub source: String,
+    pub server: String,
+    #[serde(flatten)]
+    pub state: ServiceState,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ServiceState {
+    Starting,
+    Ready { tools: Vec<String> },
+    ToolsChanged { tools: Vec<String> },
+    Failed { stage: &'static str },
+    Stopping,
+    Stopped,
+    Removed,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundTool {
@@ -21,87 +44,195 @@ pub struct BoundTool {
     pub tool: ToolDescriptor,
 }
 
+type Observer = dyn Fn(McpEvent) + Send + Sync;
+type ConfigFilter = dyn Fn(&ServerId, &McpConfig) -> bool + Send + Sync;
+
 #[derive(Clone)]
 pub struct RegistryHandle {
     inner: Arc<Registry>,
+    filter: Option<Arc<ConfigFilter>>,
+}
+
+struct Registry {
+    servers: RwLock<HashMap<ServerId, Slot>>,
+    locks: Arc<StartupLocks>,
+    options: McpOptions,
+    closed: AtomicBool,
+    observe: Arc<Observer>,
+}
+
+struct Slot {
+    target: Option<Target>,
+    current: Option<Published>,
+    failed: bool,
+    commands: mpsc::UnboundedSender<Command>,
+    task: JoinHandle<()>,
+}
+
+#[derive(Clone, PartialEq)]
+enum Target {
+    Builtin,
+    Mod(Arc<McpConfig>),
+}
+
+#[derive(Clone)]
+struct Published {
+    connection: Arc<Connection>,
+    tools: Arc<[ToolDescriptor]>,
+}
+
+struct Running {
+    published: Published,
+    server_task: Option<JoinHandle<()>>,
+}
+
+impl Running {
+    async fn close(self) {
+        self.published.connection.close().await;
+        if let Some(task) = self.server_task {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+type BuiltinStart = Pin<Box<dyn Future<Output = Result<(Arc<Connection>, JoinHandle<()>)>> + Send>>;
+enum Command {
+    Acquire(McpDefinition),
+    Builtin(BuiltinStart, oneshot::Sender<Result<()>>),
+    Release,
+    Shutdown,
 }
 
 impl RegistryHandle {
-    pub(crate) fn spawn(options: McpOptions) -> Self {
+    pub(crate) fn spawn(options: McpOptions, observe: Arc<Observer>) -> Self {
         Self {
+            filter: None,
             inner: Arc::new(Registry {
-                servers: RwLock::new(HashMap::new()),
-                locks: Arc::new(StartupLocks::default()),
+                servers: RwLock::default(),
+                locks: Arc::default(),
                 options,
+                observe,
                 closed: AtomicBool::new(false),
             }),
         }
     }
 
-    pub fn acquire(&self, definition: McpDefinition) {
-        let id = ServerId::new(&definition.source, &definition.name);
-        let _ = self.send_or_create(id, ServerCommand::Acquire(definition));
-    }
-
-    pub fn release(&self, source: &str, name: &str) {
-        if let Some(slot) = self.read().get(&ServerId::new(source, name)) {
-            let _ = slot.commands.send(ServerCommand::Release);
+    pub fn filtered(
+        &self,
+        filter: impl Fn(&ServerId, &McpConfig) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        let previous = self.filter.clone();
+        Self {
+            inner: self.inner.clone(),
+            filter: Some(Arc::new(move |id, config| {
+                previous.as_ref().is_none_or(|check| check(id, config)) && filter(id, config)
+            })),
         }
     }
 
-    pub async fn acquire_builtin<S>(&self, server: S) -> Result<()>
-    where
-        S: ServerHandler,
-    {
-        let name = server.get_info().server_info.name;
-        let (connection, server_task) = builtin::connect(server, &self.inner.options).await?;
-        let cancel = CancellationToken::new();
-        let deadline = Instant::now() + self.inner.options.connect_timeout;
-        let tools = match connection.list_tools(cancel, deadline).await {
-            Ok(tools) => tools,
-            Err(error) => {
-                server_task.abort();
-                connection.close().await;
-                return Err(error);
-            }
-        };
-        let adopted = Adopted {
-            connection,
-            tools,
-            server_task,
-        };
-        if let Some(ServerCommand::AdoptBuiltin(adopted)) = self.send_or_create(
-            ServerId::new(BUILTIN_SOURCE, name),
-            ServerCommand::AdoptBuiltin(adopted),
-        ) {
-            adopted.server_task.abort();
-            let _ = adopted.server_task.await;
-            adopted.connection.close().await;
-            return Err(McpError::ShuttingDown);
+    /// 仅检查配置，避免无关主题的操作触发失败服务重试
+    pub fn matches(&self, id: &ServerId, config: &McpConfig) -> bool {
+        matches!(self.read().get(id).and_then(|slot| slot.target.as_ref()),
+            Some(Target::Mod(current)) if current.as_ref() == config)
+    }
+
+    /// 返回是否已提交新的启动命令
+    pub fn acquire(&self, definition: McpDefinition) -> bool {
+        if definition.source == BUILTIN_SOURCE {
+            return false;
+        }
+        let id = ServerId::new(&definition.source, &definition.name);
+        let target = Target::Mod(Arc::new(definition.config.clone()));
+        self.schedule(id, target, Command::Acquire(definition))
+            .unwrap_or(false)
+    }
+
+    pub async fn acquire_builtin<S: ServerHandler>(&self, server: S) -> Result<()> {
+        let id = ServerId::new(BUILTIN_SOURCE, server.get_info().server_info.name);
+        let options = self.inner.options.clone();
+        let (tx, rx) = oneshot::channel();
+        let start = Box::pin(async move { builtin::connect(server, &options).await });
+        if self.schedule(id, Target::Builtin, Command::Builtin(start, tx))? {
+            rx.await.map_err(|_| McpError::ShuttingDown)??;
         }
         Ok(())
     }
 
-    pub fn list_tools(&self) -> Vec<BoundTool> {
-        let servers = self.read();
-        let mut tools = Vec::new();
-        for (id, slot) in servers.iter() {
-            let snapshot = slot.snapshot.borrow();
-            if snapshot.connection.is_none() {
-                continue;
+    fn schedule(&self, id: ServerId, target: Target, command: Command) -> Result<bool> {
+        let mut slots = self.write();
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(McpError::ShuttingDown);
+        }
+        let slot = slots.entry(id.clone()).or_insert_with(|| {
+            let (commands, rx) = mpsc::unbounded_channel();
+            let worker = Worker {
+                id,
+                registry: Arc::downgrade(&self.inner),
+                observe: self.inner.observe.clone(),
+                options: self.inner.options.clone(),
+                locks: self.inner.locks.clone(),
+                commands: rx,
+                running: None,
+            };
+            Slot {
+                target: None,
+                current: None,
+                failed: false,
+                commands,
+                task: tokio::spawn(worker.run()),
             }
-            for tool in snapshot.tools.iter() {
-                tools.push(BoundTool {
+        });
+        if slot.target.as_ref() == Some(&target) && !slot.failed {
+            return Ok(false);
+        }
+        slot.current = None;
+        slot.target = Some(target);
+        slot.failed = false;
+        slot.commands
+            .send(command)
+            .map_err(|_| McpError::ShuttingDown)?;
+        Ok(true)
+    }
+
+    pub fn release(&self, source: &str, name: &str) {
+        if source != BUILTIN_SOURCE
+            && let Some(slot) = self.write().get_mut(&ServerId::new(source, name))
+            && slot.target.take().is_some()
+        {
+            slot.current = None;
+            let _ = slot.commands.send(Command::Release);
+        }
+    }
+
+    fn visible(&self, id: &ServerId, target: &Target) -> bool {
+        match target {
+            Target::Builtin => true,
+            Target::Mod(config) => self.filter.as_ref().is_none_or(|accept| accept(id, config)),
+        }
+    }
+
+    pub fn list_tools(&self) -> Vec<BoundTool> {
+        let entries: Vec<_> = self
+            .read()
+            .iter()
+            .filter_map(|(id, slot)| {
+                Some((id.clone(), slot.target.clone()?, slot.current.clone()?))
+            })
+            .collect();
+        let mut tools = Vec::new();
+        for (id, target, current) in entries {
+            if current.connection.ready() && self.visible(&id, &target) {
+                tools.extend(current.tools.iter().cloned().map(|tool| BoundTool {
                     source: id.source.clone(),
                     server: id.name.clone(),
-                    tool: tool.clone(),
-                });
+                    tool,
+                }));
             }
         }
         tools
     }
 
-    /// 通过来源和服务名定位已发布的连接并调用工具。
     pub async fn call(
         &self,
         source: &str,
@@ -111,233 +242,253 @@ impl RegistryHandle {
         cancel: CancellationToken,
         deadline: Instant,
     ) -> CallOutcome {
-        let connection = self
-            .read()
-            .get(&ServerId::new(source, server))
-            .and_then(|slot| slot.snapshot.borrow().connection.clone());
-        match connection {
-            Some(connection) => connection.call(tool, arguments, cancel, deadline).await,
-            None => CallOutcome::Failed(format!("the mcp server {source}/{server} is not running")),
+        let id = ServerId::new(source, server);
+        let selected = {
+            let slots = self.read();
+            slots.get(&id).and_then(|slot| {
+                let target = slot.target.as_ref()?;
+                let current = slot.current.as_ref()?;
+                if !current.connection.ready()
+                    || !current.tools.iter().any(|entry| entry.name == tool)
+                {
+                    return None;
+                }
+                Some((target.clone(), current.connection.enter()))
+            })
+        };
+        let Some((target, permit)) = selected else {
+            return CallOutcome::Failed("MCP tool unavailable".into());
+        };
+        if !self.visible(&id, &target) {
+            return CallOutcome::Failed("MCP service disabled".into());
         }
+        permit.call(tool, arguments, cancel, deadline).await
     }
 
     pub async fn shutdown(&self) {
         self.inner.closed.store(true, Ordering::SeqCst);
-        let slots: Vec<Slot> = {
-            let mut servers = self.write();
-            std::mem::take(&mut *servers).into_values().collect()
-        };
-        for slot in &slots {
-            let _ = slot.commands.send(ServerCommand::Shutdown);
+        let slots = mem::take(&mut *self.write());
+        for slot in slots.values() {
+            let _ = slot.commands.send(Command::Shutdown);
         }
-        for slot in slots {
+        for slot in slots.into_values() {
             let _ = slot.task.await;
         }
     }
 
-    fn send_or_create(&self, id: ServerId, command: ServerCommand) -> Option<ServerCommand> {
-        let mut servers = self.write();
-        if self.inner.closed.load(Ordering::SeqCst) {
-            return Some(command);
-        }
-        let options = self.inner.options.clone();
-        let locks = Arc::clone(&self.inner.locks);
-        let slot = servers
-            .entry(id)
-            .or_insert_with(|| spawn_slot(options, locks));
-        match slot.commands.send(command) {
-            Ok(()) => None,
-            Err(error) => Some(error.0),
-        }
-    }
-
     fn read(&self) -> RwLockReadGuard<'_, HashMap<ServerId, Slot>> {
-        self.inner
-            .servers
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.inner.servers.read().unwrap_or_else(|e| e.into_inner())
     }
 
     fn write(&self) -> RwLockWriteGuard<'_, HashMap<ServerId, Slot>> {
         self.inner
             .servers
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|e| e.into_inner())
     }
 }
 
-struct Registry {
-    servers: RwLock<HashMap<ServerId, Slot>>,
-    locks: Arc<StartupLocks>,
+struct Worker {
+    id: ServerId,
+    registry: Weak<Registry>,
+    observe: Arc<Observer>,
     options: McpOptions,
-    closed: AtomicBool,
+    locks: Arc<StartupLocks>,
+    commands: mpsc::UnboundedReceiver<Command>,
+    running: Option<Running>,
 }
 
-impl Drop for Registry {
-    fn drop(&mut self) {
-        let servers = self
-            .servers
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for slot in servers.values() {
-            slot.task.abort();
+impl Worker {
+    fn emit(&self, state: ServiceState) {
+        (self.observe)(McpEvent {
+            source: self.id.source.clone(),
+            server: self.id.name.clone(),
+            state,
+        });
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Slot)) -> bool {
+        let Some(registry) = self.registry.upgrade() else {
+            return false;
+        };
+        let mut slots = registry.servers.write().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = slots.get_mut(&self.id) else {
+            return false;
+        };
+        // 写入目标和入队共用注册表锁，等待中的替换或释放使本次结果失效
+        if slot.target.is_none() || !self.commands.is_empty() {
+            return false;
+        }
+        change(slot);
+        true
+    }
+
+    fn publish(&self, changed: bool) {
+        let Some(running) = &self.running else { return };
+        if self.update(|slot| slot.current = Some(running.published.clone())) {
+            let tools = running
+                .published
+                .tools
+                .iter()
+                .map(|t| t.name.clone())
+                .collect();
+            self.emit(if changed {
+                ServiceState::ToolsChanged { tools }
+            } else {
+                ServiceState::Ready { tools }
+            });
         }
     }
-}
 
-struct Slot {
-    commands: mpsc::UnboundedSender<ServerCommand>,
-    snapshot: watch::Receiver<Arc<Snapshot>>,
-    task: JoinHandle<()>,
-}
-
-#[derive(Default)]
-struct Snapshot {
-    connection: Option<Arc<Connection>>,
-    tools: Arc<[ToolDescriptor]>,
-}
-
-struct Running {
-    /// `None` 表示内建服务
-    definition: Option<McpDefinition>,
-    connection: Arc<Connection>,
-    tools: Arc<[ToolDescriptor]>,
-    server_task: Option<JoinHandle<()>>,
-}
-
-impl Running {
-    fn matches(&self, definition: &McpDefinition) -> bool {
-        self.definition.as_ref() == Some(definition)
+    async fn stop(&mut self) {
+        if let Some(running) = self.running.take() {
+            self.emit(ServiceState::Stopping);
+            running.close().await;
+            self.emit(ServiceState::Stopped);
+        }
     }
-}
 
-enum ServerCommand {
-    Acquire(McpDefinition),
-    Release,
-    AdoptBuiltin(Adopted),
-    Shutdown,
-}
-
-struct Adopted {
-    connection: Arc<Connection>,
-    tools: Vec<ToolDescriptor>,
-    server_task: JoinHandle<()>,
-}
-
-struct Started {
-    connection: Arc<Connection>,
-    tools: Vec<ToolDescriptor>,
-}
-
-fn spawn_slot(options: McpOptions, locks: Arc<StartupLocks>) -> Slot {
-    let (commands, command_rx) = mpsc::unbounded_channel();
-    let (state, snapshot) = watch::channel(Arc::new(Snapshot::default()));
-    let task = tokio::spawn(serve(command_rx, options, locks, state));
-    Slot {
-        commands,
-        snapshot,
-        task,
+    async fn fail(&mut self, stage: &'static str) {
+        if self.update(|slot| {
+            slot.current = None;
+            slot.failed = true;
+        }) {
+            self.emit(ServiceState::Failed { stage });
+        }
+        if let Some(running) = self.running.take() {
+            running.close().await;
+        }
     }
-}
 
-async fn serve(
-    mut commands: mpsc::UnboundedReceiver<ServerCommand>,
-    options: McpOptions,
-    locks: Arc<StartupLocks>,
-    state: watch::Sender<Arc<Snapshot>>,
-) {
-    let mut running: Option<Running> = None;
-    while let Some(command) = commands.recv().await {
-        match command {
-            ServerCommand::Acquire(definition) => {
-                if running
-                    .as_ref()
-                    .is_some_and(|current| current.matches(&definition))
-                {
-                    continue;
-                }
-                publish(&state, None);
-                close(running.take()).await;
-                let name = definition.name.clone();
-                match start(&options, &locks, &definition).await {
-                    Ok(started) => {
-                        running = Some(Running {
-                            definition: Some(definition),
-                            connection: started.connection,
-                            tools: Arc::from(started.tools),
-                            server_task: None,
-                        });
-                        publish(&state, running.as_ref());
+    async fn install(&mut self, started: Result<Running>) -> Result<()> {
+        match started {
+            Ok(running) => {
+                self.running = Some(running);
+                self.publish(false);
+                Ok(())
+            }
+            Err(error) => {
+                self.fail("start").await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn refresh_tools(&mut self) {
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        match list(&running.published.connection, &self.options).await {
+            Ok(tools) if running.published.tools.as_ref() != tools => {
+                running.published.tools = tools.into();
+                self.publish(true);
+            }
+            Ok(_) => (),
+            Err(_) => self.fail("tools").await,
+        }
+    }
+
+    async fn run(mut self) {
+        loop {
+            let command = if let Some(running) = &self.running {
+                let connection = &running.published.connection;
+                tokio::select! {
+                    biased;
+                    command = self.commands.recv() => command,
+                    () = connection.disconnected.cancelled() => {
+                        self.fail("disconnected").await;
+                        continue;
                     }
-                    Err(error) => log::warn!("cannot start the mcp server {name}: {error}"),
+                    () = connection.changed.notified() => {
+                        self.refresh_tools().await;
+                        continue;
+                    }
                 }
-            }
-            ServerCommand::Release => {
-                if running.is_some() {
-                    publish(&state, None);
-                    close(running.take()).await;
+            } else {
+                self.commands.recv().await
+            };
+            self.stop().await;
+            match command {
+                Some(Command::Acquire(definition)) => {
+                    if !self.update(|_| {}) {
+                        continue;
+                    }
+                    self.emit(ServiceState::Starting);
+                    let started = start(&self.options, &self.locks, &definition).await;
+                    let _ = self.install(started).await;
                 }
-            }
-            ServerCommand::AdoptBuiltin(adopted) => {
-                if running
-                    .as_ref()
-                    .is_some_and(|current| current.definition.is_none())
-                {
-                    close_adopted(adopted).await;
-                    continue;
+                Some(Command::Builtin(start, reply)) => {
+                    self.emit(ServiceState::Starting);
+                    let started = match start.await {
+                        Ok((connection, task)) => {
+                            prepare(connection, Some(task), &self.options).await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let _ = reply.send(self.install(started).await);
                 }
-                publish(&state, None);
-                close(running.take()).await;
-                running = Some(Running {
-                    definition: None,
-                    connection: adopted.connection,
-                    tools: Arc::from(adopted.tools),
-                    server_task: Some(adopted.server_task),
-                });
-                publish(&state, running.as_ref());
-            }
-            ServerCommand::Shutdown => {
-                publish(&state, None);
-                close(running.take()).await;
-                break;
+                Some(Command::Release) => {
+                    // 先通知再移除槽位，立即重开的同名服务仍由当前任务串行处理
+                    self.emit(ServiceState::Removed);
+                    let Some(registry) = self.registry.upgrade() else {
+                        return;
+                    };
+                    let mut slots = registry.servers.write().unwrap_or_else(|e| e.into_inner());
+                    if self.commands.is_empty()
+                        && slots
+                            .get(&self.id)
+                            .is_some_and(|slot| slot.target.is_none())
+                    {
+                        slots.remove(&self.id);
+                        return;
+                    }
+                }
+                Some(Command::Shutdown) | None => {
+                    self.emit(ServiceState::Removed);
+                    return;
+                }
             }
         }
     }
 }
 
-fn publish(state: &watch::Sender<Arc<Snapshot>>, running: Option<&Running>) {
-    let snapshot = match running {
-        Some(running) => Snapshot {
-            connection: Some(Arc::clone(&running.connection)),
-            tools: Arc::clone(&running.tools),
-        },
-        None => Snapshot::default(),
-    };
-    state.send_replace(Arc::new(snapshot));
+async fn list(connection: &Connection, options: &McpOptions) -> Result<Vec<ToolDescriptor>> {
+    connection
+        .list_tools(
+            CancellationToken::new(),
+            Instant::now() + options.connect_timeout,
+        )
+        .await
 }
 
-async fn close(running: Option<Running>) {
-    let Some(running) = running else {
-        return;
-    };
-    if let Some(server_task) = running.server_task {
-        server_task.abort();
-        let _ = server_task.await;
+async fn prepare(
+    connection: Arc<Connection>,
+    server_task: Option<JoinHandle<()>>,
+    options: &McpOptions,
+) -> Result<Running> {
+    match list(&connection, options).await {
+        Ok(tools) => Ok(Running {
+            published: Published {
+                connection,
+                tools: tools.into(),
+            },
+            server_task,
+        }),
+        Err(error) => {
+            if let Some(task) = server_task {
+                task.abort();
+            }
+            connection.close().await;
+            Err(error)
+        }
     }
-    running.connection.close().await;
-}
-
-async fn close_adopted(adopted: Adopted) {
-    adopted.server_task.abort();
-    let _ = adopted.server_task.await;
-    adopted.connection.close().await;
 }
 
 async fn start(
     options: &McpOptions,
     locks: &StartupLocks,
     definition: &McpDefinition,
-) -> Result<Started> {
+) -> Result<Running> {
     let connection = match &definition.config {
         McpConfig::Stdio {
             command, args, cwd, ..
@@ -356,15 +507,7 @@ async fn start(
             Connection::open(definition, &plan, options).await?
         }
     };
-    let cancel = CancellationToken::new();
-    let deadline = Instant::now() + options.connect_timeout;
-    match connection.list_tools(cancel, deadline).await {
-        Ok(tools) => Ok(Started { connection, tools }),
-        Err(error) => {
-            connection.close().await;
-            Err(error)
-        }
-    }
+    prepare(connection, None, options).await
 }
 
 #[derive(Default)]

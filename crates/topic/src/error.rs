@@ -27,11 +27,23 @@ pub enum TopicError {
     #[error("the topic file at {path} is invalid: {reason}")]
     TopicFile { path: PathBuf, reason: String },
 
+    #[error("unknown mod {0}")]
+    UnknownMod(String),
+
     #[error("the session {0} is not open")]
     MissingSession(String),
 
-    #[error("the mod {0} is not installed")]
-    MissingMod(String),
+    #[error("invalid topic or session id: {0:?}")]
+    InvalidId(String),
+
+    #[error("the topic {0} is already open")]
+    AlreadyOpen(String),
+
+    #[error("the topic or allocator is closed")]
+    Closed,
+
+    #[error("task failed: {0}")]
+    Join(#[from] tokio::task::JoinError),
 }
 
 pub type Result<T> = std::result::Result<T, TopicError>;

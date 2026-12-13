@@ -2,6 +2,7 @@ use super::{Job, TaskContext};
 use crate::block::{BlockAbsorb, BlockDelta};
 use crate::context::Contexts;
 use crate::error::Result;
+use crate::handler::Command;
 use crate::jobs::Lines;
 use crate::router::{RegisteredModel, Router};
 use crate::rule::apply_rules_to_body;
@@ -148,7 +149,7 @@ impl ModelJob {
 
 #[async_trait::async_trait]
 impl Job for ModelJob {
-    async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Event>) {
+    async fn run(self: Box<Self>, ctx: TaskContext, event_tx: mpsc::Sender<Command>) {
         let node = ctx.node;
         let job = ctx.job;
         let tools = self.router.prepare_tools();
@@ -159,26 +160,28 @@ impl Job for ModelJob {
                 Ok(ModelEvent::Finish(result)) => {
                     let plan = Some(tools.plan(&result));
                     let _ = event_tx
-                        .send(Event::Completed {
+                        .send(Command::Event(Event::Completed {
                             node,
                             job,
                             result,
                             plan,
-                        })
+                        }))
                         .await;
                     return;
                 }
                 Ok(ModelEvent::Block(delta)) => {
-                    let _ = event_tx.send(Event::Delta { node, job, delta }).await;
+                    let _ = event_tx
+                        .send(Command::Event(Event::Delta { node, job, delta }))
+                        .await;
                 }
                 Err(err) => {
                     log::error!("[job] model run failed on node {node} job {job}: {err}");
                     let _ = event_tx
-                        .send(Event::Failed {
+                        .send(Command::Event(Event::Failed {
                             node,
                             job: Some(job),
                             error: err.to_string(),
-                        })
+                        }))
                         .await;
                     return;
                 }

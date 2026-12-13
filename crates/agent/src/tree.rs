@@ -4,15 +4,21 @@ pub mod phase;
 mod reduce;
 
 use crate::context::Context;
+use crate::handler::TaskSource;
 pub use node::{ModelRun, Node, Pending, Plan, Spawn, Step, ToolCall};
 pub use phase::Phase;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use tokio::sync::broadcast;
 
 pub type NodeId = i64;
 pub type JobId = i64;
 
+pub type Observer = dyn Fn(&Node, &Context) + Send + Sync;
+
 pub struct Tree {
+    pub(crate) observer: Option<Arc<Observer>>,
+    pub(crate) source: Option<Arc<dyn TaskSource>>,
     nodes: BTreeMap<NodeId, Node>,
     root: Option<NodeId>,
     node_seq: NodeId,
@@ -26,6 +32,8 @@ pub struct Tree {
 impl Tree {
     pub fn new(events: broadcast::Sender<Context>) -> Self {
         Self {
+            observer: None,
+            source: None,
             nodes: BTreeMap::new(),
             root: None,
             node_seq: 0,

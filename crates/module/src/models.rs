@@ -1,3 +1,4 @@
+use super::scan;
 use crate::error::{ModError, Result};
 use ai::{AdapterType, Model};
 use serde::Deserialize;
@@ -5,7 +6,6 @@ use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 use utils::name::is_name_char;
 
@@ -33,56 +33,26 @@ struct ProviderModel {
     #[serde(default)]
     config: Option<Map<String, Value>>,
     #[serde(default)]
-    rule: Option<Map<String, Value>>,
+    rule: Option<Value>,
 }
 
-pub(crate) fn scan(root: &Path, mod_name: &str) -> Vec<Model> {
-    let entries = match fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
-        Err(error) => {
-            log::warn!(
-                "cannot read the model directory {}: {error}",
-                root.display()
-            );
-            return Vec::new();
-        }
-    };
-
-    let mut files: Vec<_> = entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .and_then(OsStr::to_str)
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case(MODEL_EXT))
-        })
-        .collect();
-    files.sort();
-
+pub(crate) fn scan(root: &Path, mod_name: &str, inputs: &mut scan::Inputs) -> Result<Vec<Model>> {
+    let files = scan::files(root, inputs, |path| {
+        path.extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(MODEL_EXT))
+    })?;
     let mut specs = Vec::new();
     let mut seen = HashSet::new();
     for path in files {
-        match from_file(&path, mod_name) {
-            Ok(models) => {
-                for spec in models {
-                    if !seen.insert(spec.name.clone()) {
-                        log::warn!(
-                            "duplicate model {} in {}, skipped",
-                            spec.name,
-                            path.display()
-                        );
-                        continue;
-                    }
-                    specs.push(spec);
-                }
+        for spec in from_file(&path, mod_name)? {
+            if !seen.insert(spec.name.clone()) {
+                return Err(scan::error(&path, format!("duplicate model {}", spec.name)));
             }
-            Err(error) => log::warn!("cannot read the model file {}: {error}", path.display()),
+            specs.push(spec);
         }
     }
-    specs
+    Ok(specs)
 }
 
 fn from_file(path: &Path, mod_name: &str) -> Result<Vec<Model>> {
@@ -106,16 +76,27 @@ fn from_file(path: &Path, mod_name: &str) -> Result<Vec<Model>> {
         .unwrap_or("provider")
         .to_owned();
 
+    for model in &file.models {
+        if !name_ok(&model.name) {
+            return Err(scan::error(
+                path,
+                format!("invalid model name {:?}", model.name),
+            ));
+        }
+        if model
+            .rule
+            .as_ref()
+            .is_some_and(|value| !value.is_object() && !value.is_array())
+        {
+            return Err(scan::error(
+                path,
+                "expected a rule object or an array of rules",
+            ));
+        }
+    }
     Ok(file
         .models
         .into_iter()
-        .filter(|model| {
-            let ok = name_ok(&model.name);
-            if !ok {
-                log::warn!("invalid model name {:?} in {}", model.name, path.display());
-            }
-            ok
-        })
         .map(|model| Model {
             source: mod_name.to_owned(),
             description: model
@@ -127,7 +108,10 @@ fn from_file(path: &Path, mod_name: &str) -> Result<Vec<Model>> {
             api_key: file.api_key.clone(),
             endpoint: file.endpoint.clone(),
             config: model.config,
-            rule_str: model.rule.map(|map| Value::Object(map).to_string()),
+            rule_str: model.rule.map(|value| match value {
+                Value::Array(_) => value.to_string(),
+                single => Value::Array(vec![single]).to_string(),
+            }),
         })
         .collect())
 }

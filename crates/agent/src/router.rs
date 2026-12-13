@@ -6,8 +6,9 @@ use super::jobs::{Job, TaskContext, model::ModelJob, toolcall::ToolCallJob};
 use super::tree::{ModelRun, Plan, Spawn, Step, ToolCall};
 use crate::context::{Context, Contexts};
 use crate::rule::{context_of, rules_of};
-use crate::tools::{self, MODEL_SERVER, MODEL_SOURCE, Tool, ToolArg, ToolHost, ToolId};
+use crate::tools::{self, MODEL_SOURCE, Tool, ToolArg, ToolHost, ToolId};
 use ai::{Content, Message, Model, Tools};
+use rand::seq::IteratorRandom;
 use rule::{EvalContext, RuleSet};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -59,12 +60,12 @@ impl Router {
     }
 
     pub fn model(&mut self, model: Model) -> Result<&mut Self> {
-        let id = ToolId::new(MODEL_SOURCE, &model.source, MODEL_SERVER, &model.name);
+        let id = ToolId::model(&model.source, &model.name);
         if self.models.contains_key(&id) {
             return Err(CoreError::ToolNameConflict { name: model.name });
         }
         if id.declared_name().is_none() {
-            return Ok(self);
+            return Err(CoreError::Denied(format!("invalid model address: {id:?}")));
         }
         let registered = RegisteredModel {
             rules: rules_of(&model).map(Arc::new),
@@ -109,6 +110,9 @@ impl Router {
             request.declarations.push(tools::declaration(name, &tool));
         };
         for (id, model) in &self.models {
+            if model.model().api_key.is_empty() {
+                continue;
+            }
             declare(id.clone(), tools::tool_of(model.model()));
         }
         for (host_source, host) in &self.tool_host {
@@ -125,11 +129,23 @@ impl Router {
         request
     }
 
+    pub fn available(&self, tool: &str) -> bool {
+        ToolId::from_full_name(tool)
+            .and_then(|id| self.models.get(&id))
+            .is_some_and(|model| !model.model().api_key.is_empty())
+    }
+
     pub(crate) fn pick_model_tool(&self) -> Option<String> {
-        self.models
+        let mut rng = rand::rng();
+        let candidates = self
+            .models
             .iter()
-            .find(|(_, model)| model.model().adapter.is_llm())
-            .or_else(|| self.models.first_key_value())
+            .filter(|(_, model)| !model.model().api_key.is_empty());
+        candidates
+            .clone()
+            .filter(|(_, model)| model.model().adapter.is_llm())
+            .choose(&mut rng)
+            .or_else(|| candidates.choose(&mut rng))
             .and_then(|(id, _)| id.declared_name())
     }
 
@@ -139,49 +155,44 @@ impl Router {
 
     pub(crate) fn build(
         self: &Arc<Self>,
-        spawn: &Spawn,
-        params: Option<&Value>,
+        spawn: &mut Spawn,
         contexts: Arc<Contexts>,
         ctx: &TaskContext,
     ) -> Result<Box<dyn Job>> {
-        if params.is_none() && !contexts.entries().iter().any(Context::is_message) {
+        if !spawn.is_call() && !contexts.entries().iter().any(Context::is_message) {
             return Err(CoreError::Denied("input content is empty".into()));
         }
         let tool_name = spawn.tool();
         let id = ToolId::from_full_name(tool_name)
             .ok_or_else(|| CoreError::Denied(format!("invalid tool address: {tool_name}")))?;
-        if let Spawn::ModelRun(_) = spawn {
-            let model = self
-                .models
-                .get(&id)
-                .ok_or_else(|| CoreError::Denied(format!("unknown model: {tool_name}")))?;
-            if params.is_some() {
-                return Err(CoreError::Denied(format!(
-                    "tool request cannot launch model {tool_name}"
-                )));
+        match spawn {
+            Spawn::ModelRun(run) => {
+                let model = self
+                    .models
+                    .get(&id)
+                    .ok_or_else(|| CoreError::Denied(format!("unknown model: {}", run.tool)))?;
+                Ok(Box::new(ModelJob::new(
+                    contexts,
+                    Arc::clone(model),
+                    Arc::clone(self),
+                )))
             }
-            return Ok(Box::new(ModelJob::new(
-                contexts,
-                Arc::clone(model),
-                Arc::clone(self),
-            )));
+            Spawn::ToolCall(call) => {
+                let host = self
+                    .host(&id.host_source)
+                    .ok_or_else(|| CoreError::Denied(format!("unknown tool: {}", call.tool)))?;
+                let params = call.call_params.take().ok_or_else(|| {
+                    CoreError::Denied(format!("missing params for {}", call.tool))
+                })?;
+                Ok(Box::new(ToolCallJob::new(
+                    call.call_id.clone(),
+                    id,
+                    params,
+                    host,
+                    ctx,
+                )))
+            }
         }
-        let host = self
-            .host(&id.host_source)
-            .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool_name}")))?;
-        let call_id = spawn
-            .call_id()
-            .ok_or_else(|| CoreError::Denied(format!("missing call_id for {tool_name}")))?;
-        let Some(params) = params else {
-            return Err(CoreError::Denied(format!("missing params for {tool_name}")));
-        };
-        Ok(Box::new(ToolCallJob::new(
-            call_id.to_owned(),
-            id,
-            params.clone(),
-            host,
-            ctx,
-        )))
     }
 }
 
@@ -291,6 +302,7 @@ mod tests {
     use super::{
         Context, Contexts, CoreError, Result, Router, Spawn, Step, Tool, ToolHost, ToolId,
     };
+    use crate::handler::Command;
     use crate::jobs::TaskContext;
     use crate::tools::CallCtx;
     use crate::tree::event::Event;
@@ -305,7 +317,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     fn model(name: &str, adapter: AdapterType) -> Model {
-        Model::new("demo", name, "", adapter, "", "")
+        Model::new("demo", name, "", adapter, "", "test")
     }
 
     struct Host {
@@ -364,30 +376,35 @@ mod tests {
     }
 
     #[test]
-    fn selection_prefers_the_first_valid_llm_then_the_first_valid_fallback() {
+    fn selection_uses_available_models_and_prefers_llms() {
         let mut router = Router::new();
-        router
-            .model(model("!invalid", AdapterType::OpenAICompletion))
-            .unwrap();
-        assert_eq!(router.pick_model_tool(), None);
-
-        for name in ["z-ocr", "a-ocr"] {
-            router.model(model(name, AdapterType::DeepSeekOcr)).unwrap();
+        for name in ["!invalid", "a_d_b", "a_m_b"] {
+            assert!(
+                router
+                    .model(model(name, AdapterType::OpenAICompletion))
+                    .is_err()
+            );
         }
+        let mut empty = model("empty", AdapterType::OpenAICompletion);
+        empty.api_key.clear();
+        router.model(empty).expect("register disabled model");
+        assert_eq!(router.pick_model_tool(), None);
+        router
+            .model(model("ocr", AdapterType::DeepSeekOcr))
+            .expect("register fallback");
         assert_eq!(
             router.pick_model_tool().as_deref(),
-            Some("agent_m_demo_m_model_m_a-ocr")
+            Some("agent_m_demo_m_model_m_ocr")
         );
-
         for name in ["z-chat", "b-chat"] {
             router
                 .model(model(name, AdapterType::OpenAIResponses))
-                .unwrap();
+                .expect("register chat");
         }
-        assert_eq!(
+        assert!(matches!(
             router.pick_model_tool().as_deref(),
-            Some("agent_m_demo_m_model_m_b-chat")
-        );
+            Some("agent_m_demo_m_model_m_z-chat" | "agent_m_demo_m_model_m_b-chat")
+        ));
     }
 
     #[test]
@@ -447,7 +464,7 @@ mod tests {
         for source in ["notes", "files"] {
             let name = format!("{source}_m_demo_m_echoes_m_echo");
             let ctx = task_context();
-            let Step::Spawn(spawn) = router
+            let Step::Spawn(mut spawn) = router
                 .prepare_tools()
                 .decide("c", &name, Some(r#"{"params":"hello"}"#))
                 .unwrap()
@@ -455,16 +472,11 @@ mod tests {
                 panic!("expected tool call");
             };
             let job = router
-                .build(
-                    &spawn,
-                    Some(&json!("hello")),
-                    Arc::new(Contexts::default()),
-                    &ctx,
-                )
+                .build(&mut spawn, Arc::new(Contexts::default()), &ctx)
                 .unwrap();
             let (tx, mut rx) = mpsc::channel(4);
             job.run(ctx, tx).await;
-            let Event::Completed { result, .. } = rx.try_recv().unwrap() else {
+            let Command::Event(Event::Completed { result, .. }) = rx.try_recv().unwrap() else {
                 panic!("expected a result for {name}");
             };
             let expected = json!([source, "demo", "echoes", "echo", "hello", false]);
@@ -515,21 +527,16 @@ mod tests {
                 })
                 .collect()
         };
-        for (spawn, source) in calls.into_iter().zip(expected) {
-            let name = spawn.tool();
+        for (mut spawn, source) in calls.into_iter().zip(expected) {
+            let name = spawn.tool().to_owned();
             let task = task_context();
             let job = router
-                .build(
-                    &spawn,
-                    Some(&json!("hello")),
-                    Arc::new(Contexts::default()),
-                    &task,
-                )
+                .build(&mut spawn, Arc::new(Contexts::default()), &task)
                 .unwrap();
             task.cancel.cancel();
             let (tx, mut rx) = mpsc::channel(1);
             job.run(task, tx).await;
-            let Event::Completed { result, .. } = rx.recv().await.unwrap() else {
+            let Command::Event(Event::Completed { result, .. }) = rx.recv().await.unwrap() else {
                 panic!("expected result for {name}");
             };
             assert_eq!(
@@ -589,10 +596,7 @@ mod tests {
                 .unwrap();
             assert_eq!(body["model"], json!(name));
         }
-        assert_eq!(
-            router.pick_model_tool().as_deref(),
-            Some("agent_m_demo_m_model_m_baseline")
-        );
+        assert!(router.available("agent_m_demo_m_model_m_baseline"));
         assert!(
             router.models[&ToolId::new("agent", "demo", "model", "baseline")]
                 .rules()
@@ -733,8 +737,12 @@ mod tests {
         let mut contexts = Contexts::default();
         assert!(contexts.push(user));
         assert!(contexts.push(request));
+        let mut spawn = spawn.clone();
+        router
+            .build(&mut spawn, Arc::new(Contexts::default()), &task_context())
+            .expect("consume params");
         assert!(matches!(
-            router.build(spawn, None, Arc::new(contexts), &task_context()),
+            router.build(&mut spawn, Arc::new(contexts), &task_context()),
             Err(CoreError::Denied(reason)) if reason.contains("missing params")
         ));
     }
@@ -753,30 +761,47 @@ mod tests {
         let plan = router
             .prepare_tools()
             .plan(&Message::new(Role::Assistant, vec![request]));
-        let [Step::Spawn(spawn @ Spawn::ToolCall(call))] = plan.steps.as_slice() else {
+        let [Step::Spawn(Spawn::ToolCall(call))] = plan.steps.as_slice() else {
             panic!("unexpected plan: {:?}", plan.steps);
         };
         let task = task_context();
         let build = |params: &Value| {
+            let mut input = call.clone();
+            input.call_params = Some(params.clone());
             router
-                .build(spawn, Some(params), Arc::new(Contexts::default()), &task)
+                .build(
+                    &mut Spawn::ToolCall(input),
+                    Arc::new(Contexts::default()),
+                    &task,
+                )
                 .unwrap()
         };
-        let rejected = build(call.call_params.as_ref().unwrap());
+        let rejected = build(call.call_params.as_ref().expect("params"));
+        let malformed = build(&json!(42));
         let accepted = build(&json!(42));
         let removed = build(&json!(42));
         host.tools.lock().unwrap()[0].input = Some(schema_for!(u32));
-        let (tx, mut rx) = mpsc::channel(3);
+        let (tx, mut rx) = mpsc::channel(4);
         rejected.run(task_context(), tx.clone()).await;
+        host.tools.lock().unwrap()[0].input =
+            Some(json!({"type":"invalid"}).try_into().expect("schema object"));
+        malformed.run(task_context(), tx.clone()).await;
+        host.tools.lock().unwrap()[0].input = Some(schema_for!(u32));
         accepted.run(task_context(), tx.clone()).await;
         host.tools.lock().unwrap().clear();
         removed.run(task_context(), tx).await;
         assert!(
-            matches!(rx.recv().await, Some(Event::Failed { error, .. }) if error.contains("invalid tool params"))
+            matches!(rx.recv().await, Some(Command::Event(Event::Failed { error, .. })) if error.contains("invalid tool params"))
         );
-        assert!(matches!(rx.recv().await, Some(Event::Completed { .. })));
         assert!(
-            matches!(rx.recv().await, Some(Event::Failed { error, .. }) if error.contains("unknown tool"))
+            matches!(rx.recv().await, Some(Command::Event(Event::Failed { error, .. })) if error.contains("invalid tool schema"))
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(Command::Event(Event::Completed { .. }))
+        ));
+        assert!(
+            matches!(rx.recv().await, Some(Command::Event(Event::Failed { error, .. })) if error.contains("unknown tool"))
         );
     }
 }

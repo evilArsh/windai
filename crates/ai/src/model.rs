@@ -5,7 +5,7 @@ use std::fmt;
 
 const MASK: &str = "******";
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, PartialEq)]
 pub struct Model {
     /// the source where this model from (.eg mod_a)
     pub source: String,

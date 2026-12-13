@@ -1,12 +1,22 @@
 use crate::block::BlockDelta;
 use crate::tree::{NodeId, Phase, Spawn};
 use ai::{Content, Message, Role};
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::mem;
+use std::sync::OnceLock;
 
-/// One log entry
+pub type PromptSources = BTreeMap<String, [u8; 32]>;
+pub type PromptChanges = BTreeMap<String, Option<[u8; 32]>>;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ModelId {
+    pub source: String,
+    pub name: String,
+}
+
+/// A node event, optionally retained in the session log
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Context {
     /// Owning node
@@ -18,7 +28,7 @@ pub struct Context {
     pub parent_id: Option<String>,
     /// Timestamp in milliseconds
     pub at: i64,
-    #[serde(flatten, deserialize_with = "Kind::deserialize_record")]
+    #[serde(flatten)]
     pub data: Kind,
 }
 
@@ -38,9 +48,15 @@ pub enum Kind {
         data: Message,
         #[serde(default, skip_serializing_if = "StopReason::is_end")]
         stop_reason: StopReason,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        updates: Option<PromptChanges>,
     },
     /// System prompt retained in the request history
-    Prompt { data: Message },
+    Prompt {
+        data: Message,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sources: Option<PromptSources>,
+    },
     /// User prompt prepended to the next task
     PromptUpdate { data: Message },
     /// Call waiting for approval
@@ -50,7 +66,7 @@ pub enum Kind {
         args: Value,
     },
     /// Selected model
-    Select { tool: String },
+    Select { model: ModelId },
     /// Phase transition
     Phase { to: Phase },
     /// Streaming delta
@@ -62,21 +78,12 @@ pub enum Kind {
 impl Kind {
     fn from_prompt(data: Message) -> Option<Self> {
         match data.role {
-            Role::System => Some(Self::Prompt { data }),
+            Role::System => Some(Self::Prompt {
+                data,
+                sources: None,
+            }),
             Role::User => Some(Self::PromptUpdate { data }),
             _ => None,
-        }
-    }
-
-    fn deserialize_record<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match Self::deserialize(deserializer)? {
-            // Older logs used `prompt` for both roles
-            Self::Prompt { data } => Self::from_prompt(data)
-                .ok_or_else(|| de::Error::custom("expected a system or user prompt")),
-            Self::PromptUpdate { data } if !data.role.is_user() => {
-                Err(de::Error::custom("expected a user prompt update"))
-            }
-            kind => Ok(kind),
         }
     }
 }
@@ -97,7 +104,7 @@ impl StopReason {
 }
 
 impl Context {
-    fn new(node: NodeId, data: Kind) -> Self {
+    pub(crate) fn new(node: NodeId, data: Kind) -> Self {
         Self {
             node,
             id: nanoid::nanoid!(),
@@ -133,9 +140,22 @@ impl Context {
 
     pub fn message_with(node: NodeId, data: Message, stop_reason: StopReason) -> Self {
         if data.role.is_system() {
-            Self::new(node, Kind::Prompt { data })
+            Self::new(
+                node,
+                Kind::Prompt {
+                    data,
+                    sources: None,
+                },
+            )
         } else {
-            Self::new(node, Kind::Message { data, stop_reason })
+            Self::new(
+                node,
+                Kind::Message {
+                    data,
+                    stop_reason,
+                    updates: None,
+                },
+            )
         }
     }
 
@@ -172,8 +192,21 @@ impl Context {
         )
     }
 
-    pub fn select(node: NodeId, tool: impl Into<String>) -> Self {
-        Self::new(node, Kind::Select { tool: tool.into() })
+    pub fn has_prompt_sync(&self) -> bool {
+        matches!(
+            self.data,
+            Kind::Prompt {
+                sources: Some(_),
+                ..
+            } | Kind::Message {
+                updates: Some(_),
+                ..
+            }
+        )
+    }
+
+    pub fn select(node: NodeId, model: ModelId) -> Self {
+        Self::new(node, Kind::Select { model })
     }
 
     pub fn phase(node: NodeId, to: Phase) -> Self {
@@ -197,7 +230,8 @@ impl Context {
     pub fn should_record(&self) -> bool {
         matches!(
             self.data,
-            Kind::Spawn { .. }
+            Kind::Select { .. }
+                | Kind::Spawn { .. }
                 | Kind::Fork { .. }
                 | Kind::Message { .. }
                 | Kind::Prompt { .. }
@@ -213,12 +247,14 @@ impl Context {
 
     fn into_request(mut self) -> Option<Self> {
         match self.data {
-            Kind::Prompt { .. } => self.parent_id = None,
-            Kind::Message { data, .. } if data.role.is_system() => {
-                self.parent_id = None;
-                self.data = Kind::Prompt { data };
-            }
-            Kind::Message { ref data, .. } if data.role.is_user() == self.parent_id.is_none() => (),
+            Kind::Prompt { ref data, .. } if data.role.is_system() => self.parent_id = None,
+            Kind::Message {
+                ref data,
+                ref updates,
+                ..
+            } if !data.role.is_system()
+                && data.role.is_user() == self.parent_id.is_none()
+                && (data.role.is_user() || updates.is_none()) => {}
             _ => return None,
         }
         Some(self)
@@ -230,9 +266,9 @@ impl Context {
 
     pub fn message_data(&self) -> Option<&Message> {
         match &self.data {
-            Kind::Message { data, .. } | Kind::Prompt { data } | Kind::PromptUpdate { data } => {
-                Some(data)
-            }
+            Kind::Message { data, .. }
+            | Kind::Prompt { data, .. }
+            | Kind::PromptUpdate { data } => Some(data),
             _ => None,
         }
     }
@@ -246,9 +282,10 @@ impl Context {
 }
 
 /// Request context of a node
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Default)]
 pub struct Contexts {
     entries: Vec<Context>,
+    marked: OnceLock<Vec<usize>>,
 }
 
 impl Contexts {
@@ -264,10 +301,29 @@ impl Contexts {
         &self.entries
     }
 
+    /// Markers are indexed only within the effective history, including inherited prefixes
+    pub fn marked_entries(&self) -> impl DoubleEndedIterator<Item = &Context> {
+        self.marked
+            .get_or_init(|| {
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, entry)| entry.has_prompt_sync().then_some(index))
+                    .collect()
+            })
+            .iter()
+            .map(|&index| &self.entries[index])
+    }
+
     pub fn push(&mut self, context: Context) -> bool {
         let Some(context) = context.into_request() else {
             return false;
         };
+        if context.has_prompt_sync()
+            && let Some(marked) = self.marked.get_mut()
+        {
+            marked.push(self.entries.len());
+        }
         self.entries.push(context);
         true
     }
@@ -282,7 +338,9 @@ impl Contexts {
             .iter()
             .rev()
             .find_map(|context| match &context.data {
-                Kind::Message { data, stop_reason } => Some((data, *stop_reason)),
+                Kind::Message {
+                    data, stop_reason, ..
+                } => Some((data, *stop_reason)),
                 _ => None,
             })
     }
@@ -297,8 +355,9 @@ impl Contexts {
     }
 
     pub fn extend(&mut self, contexts: impl IntoIterator<Item = Context>) {
-        self.entries
-            .extend(contexts.into_iter().filter_map(Context::into_request));
+        for context in contexts {
+            self.push(context);
+        }
     }
 
     pub(crate) fn unanswered(&self) -> Vec<(&Context, usize, &str)> {
@@ -352,6 +411,7 @@ impl Contexts {
         if missing.is_empty() {
             return;
         }
+        self.marked.take();
         // appended at the end of the owning task, keeping later rounds in order
         for entry in mem::take(&mut self.entries).into_iter().rev() {
             if let Some(results) = entry.parent_id.as_ref().and_then(|id| missing.remove(id)) {
@@ -365,7 +425,7 @@ impl Contexts {
 
 #[cfg(test)]
 mod tests {
-    use super::{Context, Contexts, Kind, StopReason};
+    use super::{Context, Contexts, Kind, ModelId, StopReason};
     use crate::tree::Phase;
     use ai::{Content, Message, Role};
     use serde_json::json;
@@ -398,14 +458,7 @@ mod tests {
     #[test]
     fn single_and_bulk_insertion_apply_the_same_request_projection() {
         let system = Message::new(Role::System, vec![Content::new_text("system")]);
-        let legacy = Context {
-            parent_id: Some("stale".into()),
-            data: Kind::Message {
-                data: system.clone(),
-                stop_reason: StopReason::Aborted,
-            },
-            ..Context::message(1, system.clone())
-        };
+        let prompt = Context::message(1, system.clone());
         let user = Context::message(1, Message::new(Role::User, vec![Content::new_text("task")]));
         let orphan = Context::message_with(
             1,
@@ -417,7 +470,7 @@ mod tests {
             ..orphan.clone()
         };
         let inputs = [
-            legacy.clone(),
+            prompt.clone(),
             user.clone(),
             Context::prompt(1, user.message_data().unwrap().clone()).unwrap(),
             orphan,
@@ -432,8 +485,8 @@ mod tests {
         for history in [single, bulk] {
             let entries = history.entries();
             assert_eq!(entries.len(), 3);
-            assert_eq!(entries[0].id, legacy.id);
-            assert!(matches!(&entries[0].data, Kind::Prompt { data } if data == &system));
+            assert_eq!(entries[0].id, prompt.id);
+            assert!(matches!(&entries[0].data, Kind::Prompt { data, .. } if data == &system));
             assert!(entries[0].parent_id.is_none());
             assert_eq!(entries[1].id, user.id);
             assert_eq!(entries[2].id, reply.id);
@@ -451,12 +504,18 @@ mod tests {
             Context::message(2, user.clone()),
             Context::prompt(2, user).unwrap(),
             Context::fault(2, "failed"),
+            Context::select(
+                2,
+                ModelId {
+                    source: "demo".into(),
+                    name: "chat".into(),
+                },
+            ),
         ] {
             assert!(entry.should_record(), "{:?}", entry.data);
         }
         for entry in [
             Context::approve(2, "id", "tool", json!({})),
-            Context::select(2, "model"),
             Context::phase(2, Phase::Done),
             Context::delta(2, vec![]),
         ] {
@@ -514,8 +573,8 @@ mod tests {
                 ))
             );
         }
-        let once = serde_json::to_value(&history).unwrap();
+        let once = serde_json::to_value(history.entries()).unwrap();
         history.backfill();
-        assert_eq!(serde_json::to_value(history).unwrap(), once);
+        assert_eq!(serde_json::to_value(history.entries()).unwrap(), once);
     }
 }

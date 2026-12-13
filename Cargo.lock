@@ -17,6 +17,7 @@ dependencies = [
  "jsonschema",
  "log",
  "nanoid",
+ "rand 0.10.2",
  "rule",
  "schemars",
  "serde",
@@ -1700,6 +1701,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
+ "serde",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2158,6 +2169,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sanitize-filename"
+version = "0.8.0-beta"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "937371a64f83e8adaf269ae1f9b5e6a48891fd1e1ba09f3a5bf0533e4937be42"
+
+[[package]]
 name = "schannel"
 version = "0.1.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2589,6 +2606,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]
@@ -2600,12 +2618,17 @@ dependencies = [
  "agent",
  "ai",
  "async-trait",
+ "chrono",
  "log",
  "mcp",
  "module",
+ "nanoid",
+ "quick-xml",
+ "rmcp",
  "schemars",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2765,6 +2788,7 @@ dependencies = [
  "base64 0.22.1",
  "mime_guess",
  "reqwest",
+ "sanitize-filename",
  "tempfile",
  "thiserror",
  "tokio",

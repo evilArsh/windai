@@ -1,5 +1,5 @@
 use super::{JobId, NodeId, Phase};
-use crate::context::{Context, Contexts};
+use crate::context::{Context, Contexts, ModelId};
 use ai::{Content, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -100,13 +100,6 @@ impl Spawn {
             Self::ToolCall(_) => None,
         }
     }
-
-    pub fn take_call_args(&mut self) -> Option<Value> {
-        match self {
-            Self::ToolCall(call) => call.call_params.take(),
-            Self::ModelRun(_) => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -115,7 +108,7 @@ pub enum Pending {
     Prompt(Message),
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct Node {
     id: NodeId,
     parent: Option<NodeId>,
@@ -123,6 +116,7 @@ pub struct Node {
     phase: Phase,
     job: Option<JobId>,
     spawn: Option<Spawn>,
+    model: Option<ModelId>,
     /// Id of the last user message of the parent node
     fork_upto: Option<String>,
     pending: Vec<Pending>,
@@ -187,6 +181,14 @@ impl Node {
         self.job
     }
 
+    pub fn model(&self) -> Option<&ModelId> {
+        self.model.as_ref()
+    }
+
+    pub(crate) fn set_model(&mut self, model: ModelId) {
+        self.model = Some(model);
+    }
+
     pub fn spawn(&self) -> Option<&Spawn> {
         self.spawn.as_ref()
     }
@@ -227,7 +229,7 @@ impl Node {
         self.delivered
     }
 
-    pub(crate) fn share_contexts(&self) -> Arc<Contexts> {
+    pub fn share_contexts(&self) -> Arc<Contexts> {
         Arc::clone(&self.contexts)
     }
 

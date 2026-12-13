@@ -320,11 +320,14 @@ mod tests {
     #[test]
     fn interpreter_entries_become_the_startup_key() {
         let tmp = TempDir::new().expect("create a temp dir");
-        let mods = tmp.path();
+        let mods = tmp
+            .path()
+            .canonicalize()
+            .expect("resolve the mod directory");
         let entry = mods.join("demo").join("1").join("index.js");
 
         let p =
-            plan_at("node", &[entry.to_str().expect("utf-8 path")], mods).expect("node must plan");
+            plan_at("node", &[entry.to_str().expect("utf-8 path")], &mods).expect("node must plan");
         assert_eq!(p.program, PathBuf::from("node"));
         assert_eq!(p.startup_key, entry.to_string_lossy());
     }

@@ -1,33 +1,29 @@
 use super::descriptor;
-use crate::topic::TopicState;
+use crate::source::Reader;
 use agent::error::{CoreError, Result};
 use agent::tools::{CallCtx, Tool, ToolHost};
 use async_trait::async_trait;
-use module::ModuleStore;
 use schemars::schema_for;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
 
-/// 列出启用 mod 提供的技能
+/// 列出当前主题已启用 mod 提供的技能
 #[derive(Clone)]
 pub struct Skills {
     tool: Tool,
-    store: Arc<ModuleStore>,
-    state: Arc<TopicState>,
+    store: Reader,
 }
 
 impl Skills {
-    pub fn new(store: Arc<ModuleStore>, state: Arc<TopicState>) -> Self {
+    pub fn new(store: Reader) -> Self {
         Self {
             tool: descriptor(
                 "skills",
                 "list",
-                "List the skills provided by the enabled modules.",
+                "List skills available in this topic.",
                 schema_for!(ListArgs),
             ),
             store,
-            state,
         }
     }
 }
@@ -55,14 +51,16 @@ impl ToolHost for Skills {
         }
         let skills: Vec<Value> = self
             .store
-            .skills(&self.state.mods())
-            .into_iter()
-            .map(|(source, skill)| {
-                json!({
-                    "source": source,
-                    "name": skill.name,
-                    "description": skill.description,
-                    "path": skill.path,
+            .snapshot()
+            .modules()
+            .flat_map(|(source, module)| {
+                module.skills.iter().map(move |skill| {
+                    json!({
+                        "source": source,
+                        "name": skill.name,
+                        "description": skill.description,
+                        "path": skill.path,
+                    })
                 })
             })
             .collect();

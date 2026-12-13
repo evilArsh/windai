@@ -5,11 +5,18 @@ use crate::{McpConfig, McpDefinition};
 use process_wrap::tokio::CommandWrap;
 #[cfg(unix)]
 use process_wrap::tokio::ProcessGroup;
-use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ProtocolVersion, Tool};
-use rmcp::service::{ClientLifecycleMode, ClientServiceExt, DynService, Peer, RunningService};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ProtocolVersion, SubscriptionFilter,
+    Tool,
+};
+use rmcp::service::{
+    ClientLifecycleMode, ClientServiceExt, DynService, NotificationContext, Peer, RunningService,
+    RunningServiceCancellationToken,
+};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransport;
 use rmcp::transport::{IntoTransport, TokioChildProcess};
-use rmcp::{RoleClient, ServiceExt};
+use rmcp::{ClientHandler, RoleClient, ServiceExt};
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::process::Stdio;
@@ -20,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::process::{ChildStderr, Command};
 use tokio::sync::{Mutex, Notify};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -35,7 +43,7 @@ fn payload_of(result: CallToolResult) -> std::result::Result<Value, serde_json::
 /// stderr 单行保留的字节数
 const STDERR_LINE_LIMIT: usize = 64 * 1024;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ToolDescriptor {
     pub name: String,
     pub description: Option<String>,
@@ -60,7 +68,9 @@ pub enum CallOutcome {
 
 pub struct Connection {
     peer: Peer<RoleClient>,
-    service: Mutex<Option<Client>>,
+    service: Mutex<Option<(RunningServiceCancellationToken, JoinHandle<()>)>>,
+    pub(crate) disconnected: CancellationToken,
+    pub(crate) changed: Arc<Notify>,
     closed: AtomicBool,
     inflight: AtomicUsize,
     idle: Notify,
@@ -71,9 +81,43 @@ pub struct Connection {
     group_killed: AtomicBool,
 }
 
-struct Inflight<'a>(&'a Connection);
+pub(crate) struct Inflight(Arc<Connection>);
 
-impl Drop for Inflight<'_> {
+impl Inflight {
+    pub(crate) async fn call(
+        self,
+        tool: &str,
+        arguments: Value,
+        cancel: CancellationToken,
+        deadline: Instant,
+    ) -> CallOutcome {
+        let Value::Object(arguments) = arguments else {
+            return CallOutcome::Failed("the tool arguments must be a json object".to_owned());
+        };
+        let params = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return CallOutcome::Failed("the call was cancelled".to_owned()),
+            result = tokio::time::timeout_at(deadline, self.0.peer.call_tool_once(params)) => result,
+        };
+        let response = match response {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => return CallOutcome::Failed(error.to_string()),
+            Err(_) => return CallOutcome::Failed("the operation timed out".to_owned()),
+        };
+        match response {
+            CallToolResponse::Complete(result) => match payload_of(result) {
+                Ok(value) => CallOutcome::Ok(value),
+                Err(error) => {
+                    CallOutcome::Failed(format!("cannot serialize the tool result: {error}"))
+                }
+            },
+            _ => CallOutcome::Failed("the server returned an unsupported tool response".to_owned()),
+        }
+    }
+}
+
+impl Drop for Inflight {
     fn drop(&mut self) {
         if self.0.inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.0.idle.notify_waiters();
@@ -82,6 +126,10 @@ impl Drop for Inflight<'_> {
 }
 
 impl Connection {
+    pub fn ready(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst) && !self.peer.is_transport_closed()
+    }
+
     pub async fn open(
         definition: &McpDefinition,
         plan: &LaunchPlan,
@@ -142,28 +190,22 @@ impl Connection {
         }
     }
 
-    pub async fn call(
-        &self,
-        tool: &str,
-        arguments: Value,
-        cancel: CancellationToken,
-        deadline: Instant,
-    ) -> CallOutcome {
+    pub(crate) fn enter(self: &Arc<Self>) -> Inflight {
         self.inflight.fetch_add(1, Ordering::SeqCst);
-        let _inflight = Inflight(self);
-        self.call_inner(tool, arguments, cancel, deadline).await
+        Inflight(self.clone())
     }
 
     pub async fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.wait_idle().await;
         let mut service = self.service.lock().await;
-        let Some(mut client) = service.take() else {
+        let Some((cancel, task)) = service.take() else {
             #[cfg(unix)]
             self.kill_group();
             return;
         };
-        if let Err(error) = client.close().await {
+        cancel.cancel();
+        if let Err(error) = task.await {
             log::warn!("cannot close the mcp connection: {error}");
         }
         #[cfg(unix)]
@@ -182,41 +224,6 @@ impl Connection {
         }
     }
 
-    async fn call_inner(
-        &self,
-        tool: &str,
-        arguments: Value,
-        cancel: CancellationToken,
-        deadline: Instant,
-    ) -> CallOutcome {
-        if self.closed.load(Ordering::SeqCst) {
-            return CallOutcome::Failed("the connection is closed".to_owned());
-        }
-        let Value::Object(arguments) = arguments else {
-            return CallOutcome::Failed("the tool arguments must be a json object".to_owned());
-        };
-        let params = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
-        let response = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return CallOutcome::Failed("the call was cancelled".to_owned()),
-            result = tokio::time::timeout_at(deadline, self.peer.call_tool_once(params)) => result,
-        };
-        let response = match response {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => return CallOutcome::Failed(error.to_string()),
-            Err(_) => return CallOutcome::Failed("the operation timed out".to_owned()),
-        };
-        match response {
-            CallToolResponse::Complete(result) => match payload_of(result) {
-                Ok(value) => CallOutcome::Ok(value),
-                Err(error) => {
-                    CallOutcome::Failed(format!("cannot serialize the tool result: {error}"))
-                }
-            },
-            _ => CallOutcome::Failed("the server returned an unsupported tool response".to_owned()),
-        }
-    }
-
     async fn wait_idle(&self) {
         loop {
             let notified = self.idle.notified();
@@ -229,10 +236,35 @@ impl Connection {
         }
     }
 
-    fn new(client: Client) -> Self {
+    fn new(client: Client, changed: Arc<Notify>) -> Self {
+        let peer = client.peer().clone();
+        let cancel = client.cancellation_token();
+        let disconnected = CancellationToken::new();
+        let ended = disconnected.clone().drop_guard();
+        let listener = peer.clone();
+        let signal = changed.clone();
+        let task = tokio::spawn(async move {
+            let _ended = ended;
+            let listen = async move {
+                let filter = SubscriptionFilter::builder().tools_list_changed().build();
+                if let Ok(mut subscription) = listener.listen(filter).await {
+                    while let Ok(Some(_)) = subscription.next().await {
+                        signal.notify_one();
+                    }
+                }
+            };
+            let waiting = client.waiting();
+            tokio::pin!(waiting);
+            tokio::select! {
+                _ = &mut waiting => (),
+                () = listen => { let _ = waiting.await; }
+            }
+        });
         Self {
-            peer: client.peer().clone(),
-            service: Mutex::new(Some(client)),
+            peer,
+            service: Mutex::new(Some((cancel, task))),
+            disconnected,
+            changed,
             closed: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
             idle: Notify::new(),
@@ -244,10 +276,21 @@ impl Connection {
     }
 }
 
-#[cfg(unix)]
 impl Drop for Connection {
     fn drop(&mut self) {
+        if let Some((cancel, _)) = self.service.get_mut().take() {
+            cancel.cancel();
+        }
+        #[cfg(unix)]
         self.kill_group();
+    }
+}
+
+struct Notifications(Arc<Notify>);
+
+impl ClientHandler for Notifications {
+    async fn on_tool_list_changed(&self, _: NotificationContext<RoleClient>) {
+        self.0.notify_one();
     }
 }
 
@@ -256,12 +299,15 @@ where
     T: IntoTransport<RoleClient, E, A>,
     E: std::error::Error + Send + Sync + 'static,
 {
+    let changed = Arc::new(Notify::new());
     let started = tokio::time::timeout(
         options.connect_timeout,
-        ().into_dyn().serve_with_lifecycle(transport, lifecycle()),
+        Notifications(changed.clone())
+            .into_dyn()
+            .serve_with_lifecycle(transport, lifecycle()),
     );
     match started.await {
-        Ok(Ok(client)) => Ok(Arc::new(Connection::new(client))),
+        Ok(Ok(client)) => Ok(Arc::new(Connection::new(client, changed))),
         Ok(Err(error)) => Err(McpError::Connect(error.to_string())),
         Err(_) => Err(McpError::Timeout),
     }
@@ -353,13 +399,59 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use rmcp::model::{CallToolResult, ContentBlock, Tool};
+    use super::{CallOutcome, STDERR_LINE_LIMIT, ToolDescriptor, drain_reader, payload_of};
+    use crate::builtin;
+    use rmcp::model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Tool,
+    };
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::{ErrorData, ServerHandler};
     use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tokio::io::AsyncWriteExt;
+    use tokio::time::{Instant, timeout};
 
-    use super::{STDERR_LINE_LIMIT, ToolDescriptor, drain_reader, payload_of};
+    struct Echo;
+
+    impl ServerHandler for Echo {
+        async fn call_tool(
+            &self,
+            _: CallToolRequestParams,
+            _: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            Ok(CallToolResult::structured(json!({"ok":true})).into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_admitted_before_close_can_finish_on_the_original_connection() {
+        let (connection, task) = builtin::connect(Echo, &Default::default())
+            .await
+            .expect("builtin");
+        let permit = connection.enter();
+        let closing = connection.close();
+        tokio::pin!(closing);
+        tokio::select! {
+            biased;
+            () = &mut closing => panic!("connection closed with an admitted call"),
+            () = tokio::task::yield_now() => (),
+        }
+        assert!(!connection.ready());
+        let reply = permit
+            .call(
+                "echo",
+                json!({}),
+                Default::default(),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(reply, CallOutcome::Ok(json!({"ok":true})));
+        timeout(Duration::from_secs(5), closing)
+            .await
+            .expect("drained");
+        task.abort();
+    }
 
     #[test]
     fn tool_descriptor_keeps_the_schema() {

@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+quick-xml = { workspace = true }
+nanoid = { workspace = true }
+chrono = { workspace = true }
 agent = { workspace = true }
 ai = { workspace = true }
 async-trait = { workspace = true }
@@ -15,6 +18,7 @@ module = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -22,3 +26,8 @@ utils = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+rmcp = { workspace = true }
+
+[[test]]
+name = "services"
+harness = false

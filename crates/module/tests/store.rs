@@ -2,6 +2,8 @@ use module::{ModuleStore, ResourceKind};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::ptr;
+use std::time::{Duration, UNIX_EPOCH};
 use tempfile::TempDir;
 use utils::dirs::AppDirs;
 
@@ -134,4 +136,153 @@ fn a_version_bump_alone_keeps_every_stamp() {
         assert_eq!(before.stamp, after.stamp);
         assert_eq!(after.version, 2);
     }
+}
+
+#[test]
+fn scan_retains_only_failed_installations_and_rejects_duplicate_declarations() {
+    let tmp = TempDir::new().expect("temp dir");
+    let dirs = AppDirs::under(tmp.path());
+    install(tmp.path(), "good", 1, "old");
+    install(tmp.path(), "bad", 1, "valid");
+    let store = store(&tmp);
+    let original = store.snapshot();
+    install(tmp.path(), "good", 2, "new");
+    install(tmp.path(), "bad", 2, "illegal\0");
+    assert!(store.load(dirs.mod_root("bad")).is_err());
+    assert_eq!(store.revision(), original.revision);
+    store.rescan().expect("partial update");
+    let current = store.snapshot();
+    let contents = |view: &module::View| {
+        view.modules()
+            .map(|(_, loaded)| loaded.prompts[0].content.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(contents(&original), ["valid", "old"]);
+    assert_eq!(contents(&current), ["valid", "new"]);
+    let duplicate = dirs.mod_root("duplicate");
+    fs::create_dir(&duplicate).expect("second path");
+    fs::write(duplicate.join("mod.json"), r#"{"name":"good","version":2}"#).expect("duplicate");
+    let error = store.rescan().expect_err("conflict").to_string();
+    assert!(
+        error.contains("duplicate") && error.contains(&dirs.mod_root("good").display().to_string())
+    );
+    assert_eq!(store.revision(), current.revision);
+    fs::rename(dirs.mods_root(), tmp.path().join("offline")).expect("simulate unavailable root");
+    assert!(store.rescan().is_err());
+    assert_eq!(store.revision(), current.revision);
+}
+
+#[test]
+fn duplicate_resources_and_malformed_files_reject_the_whole_package() {
+    let tmp = TempDir::new().expect("temp dir");
+    let dirs = AppDirs::under(tmp.path());
+    install(tmp.path(), "demo", 1, "old");
+    let store = store(&tmp);
+    let root = dirs.mod_root("demo");
+    let second = root.join("skills").join("other");
+    fs::create_dir(&second).expect("new skill");
+    let skill = second.join("SKILL.md");
+    for content in ["bad", "---\nname: alpha\ndescription: same\n---"] {
+        fs::write(&skill, content).expect("write skill");
+        assert!(
+            store
+                .load(&root)
+                .expect_err("bad skill")
+                .to_string()
+                .contains("SKILL.md")
+        );
+    }
+    fs::remove_file(skill).expect("delete skill");
+    let models = root.join("models");
+    fs::create_dir(&models).expect("models");
+    let provider = models.join("provider.json");
+    for content in [
+        "{",
+        r#"{"adapter":"openai_completion","api_key":"key","base_url":"url","models":[{"name":"chat"},{"name":"chat"}]}"#,
+    ] {
+        fs::write(&provider, content).expect("write model");
+        assert!(
+            store
+                .load(&root)
+                .expect_err("bad model")
+                .to_string()
+                .contains("provider.json")
+        );
+    }
+    fs::remove_file(provider).expect("remove model");
+    fs::write(root.join("mod.json"),r#"{"name":"demo","version":1,"mcp_servers":{"x":{"command":"one"},"x":{"command":"two"}}}"#).expect("duplicate server");
+    assert!(store.load(&root).is_err());
+}
+
+#[test]
+fn rescan_reuses_unchanged_mods_and_detects_nested_edits_and_new_files() {
+    let tmp = TempDir::new().expect("temp");
+    install(tmp.path(), "alpha", 1, "same");
+    install(tmp.path(), "beta", 1, "same");
+    let root = tmp.path().join("mods/alpha");
+    let store = store(&tmp);
+    let old = store.snapshot();
+    store.rescan().expect("unchanged");
+    let unchanged = store.snapshot();
+    assert!(ptr::eq(
+        old.get("alpha").expect("alpha"),
+        unchanged.get("alpha").expect("alpha")
+    ));
+    let skill = root.join("skills/alpha/SKILL.md");
+    fs::write(&skill, "---\nname: alpha\ndescription: new contents\n---\n").expect("edit skill");
+    store.rescan().expect("nested edit");
+    let changed = store.snapshot();
+    assert_eq!(
+        changed.get("alpha").expect("alpha").skills[0].description,
+        "new contents"
+    );
+    assert!(ptr::eq(
+        old.get("beta").expect("beta"),
+        changed.get("beta").expect("beta")
+    ));
+    fs::write(root.join("prompts/new.md"), "new").expect("add prompt");
+    store.rescan().expect("new file");
+    assert_eq!(
+        store.snapshot().get("alpha").expect("alpha").prompts.len(),
+        2
+    );
+    fs::remove_file(skill).expect("remove skill");
+    store.rescan().expect("removed file");
+    assert!(
+        store
+            .snapshot()
+            .get("alpha")
+            .expect("alpha")
+            .skills
+            .is_empty()
+    );
+    let models = root.join("models");
+    fs::create_dir(&models).expect("models");
+    fs::write(models.join("local.json"),r#"{"adapter":"openai_completion","api_key":"key","base_url":"http://localhost","models":[{"name":"chat"}]}"#).expect("provider");
+    store.rescan().expect("new directory");
+    assert_eq!(
+        store.snapshot().get("alpha").expect("alpha").models.len(),
+        1
+    );
+}
+
+#[test]
+fn touching_a_prompt_does_not_change_the_visible_resources() {
+    let tmp = TempDir::new().expect("temp");
+    install(tmp.path(), "alpha", 1, "same");
+    let store = store(&tmp);
+    let old = store.snapshot();
+    let path = tmp.path().join("mods/alpha/prompts/guide.md");
+    let file = fs::OpenOptions::new().write(true).open(path).expect("open");
+    file.set_modified(UNIX_EPOCH + Duration::from_secs(10))
+        .expect("touch");
+    store.rescan().expect("rescan");
+    let new = store.snapshot();
+    let a = old.get("alpha").expect("alpha");
+    let b = new.get("alpha").expect("alpha");
+    assert_ne!(
+        a.prompts[0].stamp.modified_ns,
+        b.prompts[0].stamp.modified_ns
+    );
+    assert!(a.same_resources(b));
 }

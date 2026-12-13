@@ -1,6 +1,7 @@
 use super::event::{Effect, Event};
 use super::{ModelRun, Node, NodeId, Pending, Phase, Plan, Spawn, Step, Tree};
 use crate::context::{Context, Kind, StopReason};
+use crate::handler::PreparedPrompt;
 use ai::{Content, Message, Role};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -15,32 +16,15 @@ impl Tree {
                 }
                 effects
             }
-            Event::RecordFailed { context, error } => {
-                if matches!(context.data, Kind::Fault { .. }) {
-                    return vec![];
+            Event::RecordFailed {
+                node,
+                structural,
+                error,
+            } => {
+                if structural && let Some(current) = self.node_mut(node) {
+                    current.mark_unrestorable();
                 }
-                if matches!(context.data, Kind::Spawn { .. } | Kind::Fork { .. })
-                    && let Some(node) = self.node_mut(context.node)
-                {
-                    node.mark_unrestorable();
-                }
-                self.emit(Context::fault(context.node, error))
-            }
-            Event::Select { node, tool } => {
-                let Some(current) = self.node_mut(node) else {
-                    return vec![];
-                };
-                if !current.phase().is_running()
-                    || current.job().is_some()
-                    || current
-                        .spawn()
-                        .is_some_and(|spawn| !spawn.tool().is_empty())
-                {
-                    return vec![];
-                }
-                current.set_tool(tool.clone());
-                self.publish(&Context::select(node, tool));
-                self.start_round(node)
+                self.emit(Context::fault(node, error))
             }
             Event::Enqueue { node, input } => {
                 if !input.role.is_user() || input.content.is_empty() {
@@ -79,7 +63,6 @@ impl Tree {
                 if !self.accepts_approval(node, &call_id) {
                     return vec![];
                 }
-                self.set_phase(node, Phase::Running);
                 self.start_round(node)
             }
 
@@ -108,6 +91,19 @@ impl Tree {
                 effects.extend(self.deliver(node));
                 effects.extend(self.reenter_parent_if_ready(node));
                 effects
+            }
+
+            Event::Select { node, model } => {
+                let Some(current) = self.node_mut(node) else {
+                    return vec![];
+                };
+                if current.model() == Some(&model) || current.spawn().is_some_and(Spawn::is_call) {
+                    return vec![];
+                }
+                current.set_model(model.clone());
+                let mut context = Context::select(node, model);
+                context.parent_id = current.anchor().map(str::to_owned);
+                self.emit(context)
             }
 
             Event::Completed {
@@ -286,23 +282,16 @@ impl Tree {
         let Some(current) = self.node(node) else {
             return vec![];
         };
-        if current.job().is_some() || current.phase().is_suspended() {
+        if current.job().is_some() {
             return vec![];
         }
         let continuation = current.phase().is_awaiting();
         let call = current.spawn().is_some_and(|c| c.is_call());
         let first = !current.started();
-        if !first && !call && current.phase().is_running() {
-            return self.launch(node, None);
-        }
         let mut effects = self.ensure_spawn(node);
         if call {
             if first {
-                let params = self
-                    .node_mut(node)
-                    .and_then(Node::spawn_mut)
-                    .and_then(Spawn::take_call_args);
-                effects.extend(self.launch(node, params));
+                effects.extend(self.launch(node));
             }
         } else {
             effects.extend(self.start_model_round(node, continuation));
@@ -320,24 +309,51 @@ impl Tree {
                 .spawn_mut()
                 .and_then(Spawn::take_model_content)
                 .unwrap_or_default();
-            let mut contents = Vec::new();
+            let mut prompts = Vec::new();
             for item in current.take_pending() {
                 match item {
                     Pending::Task(message) => tasks.extend(message.content),
-                    Pending::Prompt(message) => {
-                        if let Some(prompt) = Context::prompt(node, message) {
-                            if let Kind::PromptUpdate { data } = &prompt.data {
-                                contents.extend_from_slice(&data.content);
-                            }
-                            effects.extend(self.emit(prompt));
+                    Pending::Prompt(message) => prompts.push(message),
+                }
+            }
+            let mut contents = Vec::new();
+            let mut updates = None;
+            if !tasks.is_empty()
+                && let Some(prepared) = self
+                    .source
+                    .as_ref()
+                    .and_then(|source| source.prepare(self.node(node)?.contexts()))
+            {
+                let message = prepared.message();
+                match prepared {
+                    PreparedPrompt::Full { sources, .. } => {
+                        let mut prompt = Context::message(node, message);
+                        if let Kind::Prompt { sources: saved, .. } = &mut prompt.data {
+                            *saved = Some(sources);
                         }
+                        effects.extend(self.emit(prompt));
                     }
+                    PreparedPrompt::Delta { changes, .. } => {
+                        updates = Some(changes);
+                        prompts.insert(0, message);
+                    }
+                }
+            }
+            for message in prompts {
+                if let Some(prompt) = Context::prompt(node, message) {
+                    if let Kind::PromptUpdate { data } = &prompt.data {
+                        contents.extend_from_slice(&data.content);
+                    }
+                    effects.extend(self.emit(prompt));
                 }
             }
             if !tasks.is_empty() {
                 contents.extend(tasks);
-                effects
-                    .extend(self.emit(Context::message(node, Message::new(Role::User, contents))));
+                let mut anchor = Context::message(node, Message::new(Role::User, contents));
+                if let Kind::Message { updates: saved, .. } = &mut anchor.data {
+                    *saved = updates;
+                }
+                effects.extend(self.emit(anchor));
             }
         }
         let Some(current) = self.node(node) else {
@@ -346,27 +362,17 @@ impl Tree {
         if !current.contexts().entries().iter().any(Context::is_message) {
             return effects;
         }
-        if current.spawn().is_none_or(|spawn| spawn.tool().is_empty()) {
-            self.set_phase(node, Phase::Running);
-            effects.push(Effect::Select { node });
-        } else {
-            effects.extend(self.launch(node, None));
-        }
+        effects.extend(self.launch(node));
         effects
     }
 
-    fn launch(&mut self, node: NodeId, params: Option<Value>) -> Vec<Effect> {
+    fn launch(&mut self, node: NodeId) -> Vec<Effect> {
         let job = self.next_job_id();
         if let Some(current) = self.node_mut(node) {
             current.set_job(Some(job));
         }
-        if self
-            .node(node)
-            .is_some_and(|current| !current.phase().is_running())
-        {
-            self.set_phase(node, Phase::Running);
-        }
-        vec![Effect::Launch { node, params }]
+        self.set_phase(node, Phase::Running);
+        vec![Effect::Launch { node }]
     }
 
     fn clear_job(&mut self, node: NodeId) {
@@ -439,6 +445,11 @@ impl Tree {
     }
 
     pub(crate) fn publish(&self, context: &Context) {
+        if let Some(observer) = &self.observer
+            && let Some(node) = self.node(context.node)
+        {
+            observer(node, context);
+        }
         if self.events.receiver_count() > 0 {
             let _ = self.events.send(context.clone());
         }

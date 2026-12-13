@@ -160,3 +160,46 @@ async fn an_acquired_server_lists_and_calls_its_tools() {
     assert!(matches!(call(&registry, other).await, CallOutcome::Ok(_)));
     registry.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_released_service_can_start_again_without_residual_tools() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let registry = mcp::init_observed(McpOptions::default(), move |event| {
+        tx.send(event).expect("observer");
+    });
+    let mut spec = definition(SOURCE);
+    spec.config = McpConfig::Stdio {
+        command: "/no-such-windai-test-program".into(),
+        args: vec![],
+        env: BTreeMap::new(),
+        cwd: std::env::temp_dir(),
+    };
+    registry.acquire(spec.clone());
+    for kind in ["starting", "failed"] {
+        let event = timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("event")
+            .expect("connected");
+        let public = serde_json::to_value(event).expect("serialize");
+        assert_eq!(public["kind"], kind);
+        assert!(!public.to_string().contains("no-such"));
+    }
+    registry.release(SOURCE, SERVER);
+    assert_eq!(
+        timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("removed")
+            .expect("event")
+            .state,
+        mcp::ServiceState::Removed
+    );
+    registry.acquire(spec);
+    let started = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("start")
+        .expect("event");
+    assert_eq!(started.state, mcp::ServiceState::Starting);
+    registry.release(SOURCE, SERVER);
+    assert!(registry.list_tools().is_empty());
+    registry.shutdown().await;
+}

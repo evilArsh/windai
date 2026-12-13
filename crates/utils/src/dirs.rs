@@ -1,5 +1,8 @@
 use std::env;
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
 
 const MODS_DIR: &str = "mods";
 const SESSIONS_DIR: &str = "sessions";
@@ -55,4 +58,20 @@ impl AppDirs {
     pub fn session_file(&self, topic: &str, session: &str) -> PathBuf {
         self.topic_dir(topic).join(format!("{session}.jsonl"))
     }
+}
+
+pub fn canonical_directory(path: &Path) -> io::Result<PathBuf> {
+    let absolute = fs::canonicalize(path)?;
+    if !fs::metadata(&absolute)?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok(absolute)
+}
+
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = NamedTempFile::new_in(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }

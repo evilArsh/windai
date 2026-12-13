@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 mod builtin;
@@ -11,7 +12,7 @@ mod runner;
 
 pub use connector::{CallOutcome, ToolDescriptor};
 pub use error::{McpError, Result};
-pub use registry::{BoundTool, RegistryHandle};
+pub use registry::{BoundTool, McpEvent, RegistryHandle, ServiceState};
 
 /// 一个 MCP 服务的连接参数
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -35,7 +36,7 @@ pub enum McpConfig {
 pub const BUILTIN_SOURCE: &str = "_builtin";
 
 /// 来源和服务名共同标识一个 MCP 注册项。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct ServerId {
     pub source: String,
     pub name: String,
@@ -76,5 +77,12 @@ impl Default for McpOptions {
 }
 
 pub fn init(options: McpOptions) -> RegistryHandle {
-    RegistryHandle::spawn(options)
+    init_observed(options, |_| {})
+}
+
+pub fn init_observed(
+    options: McpOptions,
+    observe: impl Fn(McpEvent) + Send + Sync + 'static,
+) -> RegistryHandle {
+    RegistryHandle::spawn(options, Arc::new(observe))
 }

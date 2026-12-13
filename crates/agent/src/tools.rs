@@ -52,7 +52,7 @@ pub trait ToolHost: Send + Sync {
     ) -> Result<Value>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ToolId {
     pub host_source: String,
     pub source: String,
@@ -61,6 +61,10 @@ pub struct ToolId {
 }
 
 impl ToolId {
+    pub fn model(source: &str, name: &str) -> Self {
+        Self::new(MODEL_SOURCE, source, MODEL_SERVER, name)
+    }
+
     pub fn new(host_source: &str, source: &str, server_name: &str, tool_name: &str) -> Self {
         Self {
             host_source: host_source.into(),
@@ -103,11 +107,15 @@ impl ToolId {
         self.parts().join(SEPARATOR)
     }
 
+    pub fn valid(&self) -> bool {
+        self.declared_name().is_some()
+    }
+
     pub(crate) fn declared_name(&self) -> Option<String> {
         let parts: Vec<String> = self.parts().iter().map(|part| escape(part)).collect();
         let name = parts.join(SEPARATOR);
         if parts.iter().all(|part| is_name(part))
-            && name.split(SEPARATOR).eq(parts.iter().map(String::as_str))
+            && Self::from_full_name(&name).as_ref() == Some(self)
         {
             Some(name)
         } else {
@@ -230,20 +238,20 @@ impl Mode {
 }
 
 /// Arguments of one tool call
-#[derive(Debug, Default, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ToolArg {
     /// Wait for the result (sync) or keep going and read the result in the future (background).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     #[schemars(with = "Mode")]
     pub mode: Option<Mode>,
     pub params: Value,
     /// Run the task on its own copy of the current conversation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     #[schemars(with = "bool")]
     pub fork: Option<bool>,
     /// Set to true when this call needs human approval before execution; omit otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     #[schemars(with = "bool")]
     pub approval: Option<bool>,
 }

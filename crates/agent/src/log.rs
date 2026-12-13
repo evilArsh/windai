@@ -4,7 +4,7 @@ use crate::context::Context;
 use crate::error::{CoreError, Result};
 pub use fold::fold;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Session log, appended synchronously
@@ -72,16 +72,17 @@ impl Log {
     }
 
     pub fn read(path: &Path) -> Vec<Context> {
+        let mut records = Vec::new();
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) => {
-                if error.kind() != std::io::ErrorKind::NotFound {
+                if error.kind() != ErrorKind::NotFound {
                     log::warn!("[log] cannot read {}: {error}", path.display());
                 }
-                return Vec::new();
+                return records;
             }
         };
-        let mut entries = Vec::new();
+
         for (index, line) in BufReader::new(file).split(b'\n').enumerate() {
             let line = match line {
                 Ok(line) => line,
@@ -94,13 +95,13 @@ impl Log {
                 continue;
             }
             match serde_json::from_slice(&line) {
-                Ok(context) => entries.push(context),
+                Ok(context) => records.push(context),
                 Err(error) => {
                     log::warn!("[log] broken line {}: {error}", index + 1);
                 }
             }
         }
-        entries
+        records
     }
 
     fn ends_with_newline(path: &Path) -> std::io::Result<bool> {

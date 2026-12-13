@@ -1,4 +1,5 @@
 use crate::context::{Context, Kind};
+use crate::tools::ToolId;
 use crate::tree::{Node, NodeId, Phase, Spawn};
 use std::collections::{BTreeMap, HashSet};
 
@@ -28,9 +29,9 @@ pub fn fold(entries: Vec<Context>) -> Vec<Node> {
                 nodes.insert(id, node);
             }
             Kind::Fork { from, upto } => {
-                if !nodes
+                if nodes
                     .get(&id)
-                    .is_some_and(|node| node.parent() == Some(from))
+                    .is_none_or(|node| node.parent() != Some(from))
                 {
                     continue;
                 }
@@ -48,6 +49,14 @@ pub fn fold(entries: Vec<Context>) -> Vec<Node> {
                 let prefix = entries[..end].to_vec();
                 if let Some(node) = nodes.get_mut(&id) {
                     node.extend_contexts(prefix);
+                }
+            }
+            Kind::Select { model } => {
+                if let Some(node) = nodes.get_mut(&id)
+                    && let Some(tool) = ToolId::model(&model.source, &model.name).declared_name()
+                {
+                    node.set_tool(tool);
+                    node.set_model(model);
                 }
             }
             Kind::Prompt { .. } => {

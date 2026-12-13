@@ -1,9 +1,10 @@
+use ::mcp::BUILTIN_SOURCE;
 use agent::tools::Tool;
-use mcp::BUILTIN_SOURCE;
 use schemars::Schema;
 
-mod fs;
-mod skills;
+pub mod fs;
+pub mod mcp;
+pub mod skills;
 
 fn descriptor(server_name: &str, tool_name: &str, description: &str, input: Schema) -> Tool {
     Tool {

@@ -7,11 +7,12 @@ use agent::tools::{CallCtx, SEPARATOR, Tool, ToolHost};
 use agent::tree::Phase;
 use ai::{AdapterType, Content, Message, Model, Role};
 use async_trait::async_trait;
+use schemars::{Schema, schema_for};
 use serde_json::{Value, json};
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -29,6 +30,7 @@ struct Session {
 
 impl Session {
     fn open(path: &Path, router: Router) -> Self {
+        utils::client::get().expect("initialize the HTTP client before timing requests");
         let (agent, handle) = Agent::new(AgentOptions {
             router,
             session: path.into(),
@@ -46,11 +48,11 @@ impl Session {
         timeout(WAIT, async {
             loop {
                 let event = self.events.recv().await.unwrap();
-                if let Kind::Fault { error } = &event.data {
-                    panic!("unexpected fault on node {}: {error}", event.node);
-                }
                 if matches(&event) {
                     return event;
+                }
+                if let Kind::Fault { error, .. } = &event.data {
+                    panic!("unexpected fault on node {}: {error}", event.node);
                 }
             }
         })
@@ -127,7 +129,7 @@ async fn complete(mut socket: TcpStream, message: Value, reason: &str) {
 
 const CATALOG_SERVER: &str = "warehouse-inventory-and-product-availability-service";
 
-struct Lookup;
+struct Lookup(Mutex<Schema>);
 
 #[async_trait]
 impl ToolHost for Lookup {
@@ -140,7 +142,7 @@ impl ToolHost for Lookup {
             server_name: CATALOG_SERVER.into(),
             tool_name: "lookup".into(),
             description: String::new(),
-            input: Some(schemars::schema_for!(u32)),
+            input: Some(self.0.lock().unwrap().clone()),
             mode: false,
             fork: false,
             approval: true,
@@ -162,13 +164,87 @@ impl ToolHost for Lookup {
     }
 }
 
+fn lookup_name(request: &Value) -> &str {
+    let suffix = format!("{SEPARATOR}lookup");
+    let name = request["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .find(|name| name.ends_with(&suffix))
+        .expect("lookup declaration");
+    assert_eq!(name.len(), 10 + suffix.len());
+    name
+}
+
+#[tokio::test]
+async fn schema_changes_during_approval_are_reported_as_tool_results() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("listen");
+    let dir = tempfile::tempdir().expect("temp");
+    let mut router = router(&listener, false);
+    let lookup = Arc::new(Lookup(Mutex::new(schema_for!(u32))));
+    router.tool_host(lookup.clone()).expect("register lookup");
+    let mut session = Session::open(&dir.path().join("session.jsonl"), router);
+    session
+        .handle
+        .enqueue(None, text(Role::User, "Find 7"))
+        .await
+        .expect("input");
+    let (socket, first) = next_request(&listener).await;
+    let call = json!({"type":"function","id":"c7","function":{"name":lookup_name(&first),"arguments":r#"{"params":7,"approval":true}"#}});
+    complete(
+        socket,
+        json!({"role":"assistant","tool_calls":[call]}),
+        "tool_calls",
+    )
+    .await;
+    let approval = session
+        .until(|e| matches!(e.data, Kind::Approve { .. }))
+        .await;
+    *lookup.0.lock().unwrap() = schema_for!(String);
+    session
+        .handle
+        .approve(approval.node, "c7")
+        .await
+        .expect("approve");
+    session
+        .until(|e| {
+            e.node == approval.node
+                && matches!(&e.data,Kind::Fault{error} if error.contains("invalid tool params"))
+        })
+        .await;
+    let (socket, next) = next_request(&listener).await;
+    let result = &next["messages"][2];
+    assert_eq!(result["role"], "tool");
+    assert_eq!(result["tool_call_id"], "c7");
+    assert!(
+        result["content"]
+            .as_str()
+            .expect("error result")
+            .contains("invalid tool params")
+    );
+    complete(
+        socket,
+        json!({"role":"assistant","content":"Please use a text identifier"}),
+        "stop",
+    )
+    .await;
+    session
+        .until(|e| e.node != approval.node && matches!(e.data, Kind::Phase { to: Phase::Done }))
+        .await;
+    session.close().await;
+}
+
 #[tokio::test]
 async fn approved_tool_result_reaches_the_next_model_request_and_survives_restart() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");
     let mut router = router(&listener, false);
-    router.tool_host(Arc::new(Lookup)).unwrap();
+    let lookup = Arc::new(Lookup(Mutex::new(schema_for!(u32))));
+    router.tool_host(lookup.clone()).expect("register lookup");
     let mut session = Session::open(&path, router.clone());
     session
         .handle
@@ -187,15 +263,7 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
         first["messages"],
         json!([{"role":"system","content":"Use the catalog"},{"role":"user","content":"Find 7"}])
     );
-    let suffix = format!("{SEPARATOR}lookup");
-    let name = first["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|tool| tool["function"]["name"].as_str())
-        .find(|name| name.ends_with(&suffix))
-        .unwrap();
-    assert_eq!(name.len(), 10 + suffix.len());
+    let name = lookup_name(&first);
     let call = json!({"type":"function","id":"c7","function":{"name":name,"arguments":r#"{"params":7,"approval":true}"#}});
     complete(
         socket,
@@ -219,6 +287,7 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
         (call_id.as_str(), tool.as_str(), args),
         ("c7", name, json!(7))
     );
+    *lookup.0.lock().unwrap() = schema_for!(u64);
     session
         .handle
         .approve(approval.node, call_id)
@@ -271,7 +340,15 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
         .until(|e| matches!(e.data, Kind::Phase { to: Phase::Done }))
         .await;
     reopened.close().await;
-    let nodes = fold(Log::read(&path));
+    let records = Log::read(&path);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|entry| matches!(entry.data, Kind::Select { .. }))
+            .count(),
+        1
+    );
+    let nodes = fold(records);
     assert_eq!(nodes.len(), 2);
     let canonical = ["catalog", "demo", CATALOG_SERVER, "lookup"].join(SEPARATOR);
     assert_eq!(nodes[1].spawn().unwrap().tool(), canonical);
@@ -378,10 +455,11 @@ async fn cancelling_an_open_stream_preserves_the_aborted_turn_on_the_next_reques
     );
     session.close().await;
     let records = Log::read(&path);
-    assert!(!records.iter().any(|r| matches!(
-        r.data,
-        Kind::Delta { .. } | Kind::Phase { .. } | Kind::Select { .. }
-    )));
+    assert!(
+        !records
+            .iter()
+            .any(|r| matches!(r.data, Kind::Delta { .. } | Kind::Phase { .. }))
+    );
     let nodes = fold(records);
     let entries = nodes[0].contexts().entries();
     assert_eq!(entries.len(), 4);

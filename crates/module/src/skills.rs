@@ -1,8 +1,8 @@
-use crate::stamp::FileStamp;
+use super::{FileStamp, Result, scan};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use yaml_rust2::Yaml;
 use yaml_rust2::YamlLoader;
 use yaml_rust2::yaml::Hash;
@@ -54,38 +54,43 @@ enum SkillsError {
 }
 
 /// 递归扫描技能，遇到含 `SKILL.md` 的目录即取该目录并停止下探
-pub(crate) fn scan(root: &Path) -> Vec<SkillsMeta> {
+pub(crate) fn scan(root: &Path, inputs: &mut scan::Inputs) -> Result<Vec<SkillsMeta>> {
     let mut skills = Vec::new();
-    if root.is_dir() {
-        walk(root, &mut skills);
+    walk(root, &mut skills, inputs)?;
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    for pair in skills.windows(2) {
+        if pair[0].name == pair[1].name {
+            return Err(scan::error(
+                Path::new(&pair[1].path),
+                format!("duplicate skill {} in {}", pair[1].name, pair[0].path),
+            ));
+        }
     }
-    skills
+    Ok(skills)
 }
 
-fn walk(dir: &Path, skills: &mut Vec<SkillsMeta>) {
-    if dir.join(SKILL_FILE).is_file() {
-        match from_dir(dir) {
-            Ok(meta) => skills.push(meta),
-            Err(error) => log::warn!("cannot read the skill at {}: {error}", dir.display()),
-        }
-        return;
+fn walk(dir: &Path, skills: &mut Vec<SkillsMeta>, inputs: &mut scan::Inputs) -> Result<()> {
+    if inputs.track(dir)?.is_none() {
+        return Ok(());
     }
-
-    let mut entries: Vec<PathBuf> = match fs::read_dir(dir) {
-        Ok(entries) => entries
-            .filter_map(|entry| entry.ok())
-            .filter_map(|entry| entry.file_type().ok()?.is_dir().then(|| entry.path()))
-            .collect(),
-        Err(error) => {
-            log::warn!("cannot read the skill directory {}: {error}", dir.display());
-            return;
+    let file = dir.join(SKILL_FILE);
+    if inputs.track(&file)?.is_some() {
+        let meta = from_dir(dir).map_err(|e| scan::error(&file, e))?;
+        for text in [&meta.path, &meta.name, &meta.description] {
+            scan::xml(&file, text)?;
         }
-    };
-    entries.sort();
-
-    for path in entries {
-        walk(&path, skills);
+        skills.push(meta);
+        return Ok(());
     }
+    for path in scan::entries(dir)? {
+        if fs::symlink_metadata(&path)
+            .map_err(|e| scan::error(&path, e))?
+            .is_dir()
+        {
+            walk(&path, skills, inputs)?;
+        }
+    }
+    Ok(())
 }
 
 fn from_dir(dir: &Path) -> std::result::Result<SkillsMeta, SkillsError> {
@@ -102,8 +107,9 @@ fn from_dir(dir: &Path) -> std::result::Result<SkillsMeta, SkillsError> {
     meta.stamp = stamp;
     meta.path = fs::canonicalize(&skill_file)
         .map_err(|error| SkillsError::Io(error.to_string()))?
-        .to_string_lossy()
-        .into_owned();
+        .into_os_string()
+        .into_string()
+        .map_err(|_| SkillsError::Io("invalid UTF-8 path".into()))?;
     Ok(meta)
 }
 
@@ -276,18 +282,25 @@ mod tests {
         )
         .expect("write the nested skill file");
 
-        let names: Vec<String> = scan(tmp.path()).into_iter().map(|meta| meta.name).collect();
+        let names: Vec<String> = scan(tmp.path(), &mut Default::default())
+            .expect("scan skills")
+            .into_iter()
+            .map(|meta| meta.name)
+            .collect();
         assert_eq!(names, ["alpha", "beta"]);
 
         fs::write(inner.join("SKILL.md"), frontmatter("name: beta\n"))
             .expect("drop the description");
-        let names: Vec<String> = scan(tmp.path()).into_iter().map(|meta| meta.name).collect();
-        assert_eq!(names, ["alpha"]);
+        assert!(scan(tmp.path(), &mut Default::default()).is_err());
     }
 
     #[test]
     fn a_missing_root_scans_to_nothing() {
         let missing = Path::new("no-such-skill-root");
-        assert!(scan(missing).is_empty());
+        assert!(
+            scan(missing, &mut Default::default())
+                .expect("missing directory")
+                .is_empty()
+        );
     }
 }

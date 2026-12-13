@@ -1,5 +1,6 @@
 use super::{Job, TaskContext};
 use crate::error::{CoreError, Result};
+use crate::handler::Command;
 use crate::tools::{CallCtx, ToolHost, ToolId};
 use crate::tree::event::Event;
 use ai::{Content, Message, Role};
@@ -71,7 +72,7 @@ impl ToolCallJob {
 
 #[async_trait::async_trait]
 impl Job for ToolCallJob {
-    async fn run(self: Box<Self>, task: TaskContext, event_tx: mpsc::Sender<Event>) {
+    async fn run(self: Box<Self>, task: TaskContext, event_tx: mpsc::Sender<Command>) {
         let node = task.node;
         let job = task.job;
         let call_id = self.ctx.call_id.clone();
@@ -95,6 +96,6 @@ impl Job for ToolCallJob {
                 }
             }
         };
-        let _ = event_tx.send(event).await;
+        let _ = event_tx.send(Command::Event(event)).await;
     }
 }

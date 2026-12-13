@@ -1,3 +1,4 @@
+use sanitize_filename::{OptionsForCheck, is_sanitized_with_options};
 /// 名称字符集：ASCII 字母、数字、下划线、连字符
 pub fn is_name_char(value: char) -> bool {
     value.is_ascii_alphanumeric() || matches!(value, '_' | '-')
@@ -21,6 +22,22 @@ pub fn is_symbol(value: &str) -> bool {
 fn first_and_rest(value: &str, first: impl FnOnce(char) -> bool) -> bool {
     let mut chars = value.chars();
     chars.next().is_some_and(first) && chars.all(is_name_char)
+}
+
+/// 单个跨平台路径组件，拒绝保留名称和控制字符
+pub fn is_file_component(value: &str) -> bool {
+    !value.is_empty()
+        && !value.chars().any(char::is_control)
+        && !value
+            .split_once('.')
+            .is_some_and(|(stem, _)| stem.ends_with(' '))
+        && is_sanitized_with_options(
+            value,
+            OptionsForCheck {
+                windows: true,
+                truncate: true,
+            },
+        )
 }
 
 #[cfg(test)]

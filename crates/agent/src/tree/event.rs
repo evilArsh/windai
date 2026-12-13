@@ -1,19 +1,15 @@
 use super::{JobId, NodeId, Plan};
 use crate::block::BlockDelta;
-use crate::context::Context;
+use crate::context::{Context, ModelId};
 use ai::Message;
-use serde_json::Value;
 
 #[derive(Debug)]
 pub enum Event {
     Shutdown,
     RecordFailed {
-        context: Context,
-        error: String,
-    },
-    Select {
         node: NodeId,
-        tool: String,
+        structural: bool,
+        error: String,
     },
     Enqueue {
         node: Option<NodeId>,
@@ -35,6 +31,10 @@ pub enum Event {
     Abort {
         node: NodeId,
     },
+    Select {
+        node: NodeId,
+        model: ModelId,
+    },
     Completed {
         node: NodeId,
         job: JobId,
@@ -54,9 +54,12 @@ pub enum Event {
 }
 
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "short-lived queue of mostly records"
+)]
 pub enum Effect {
     Record(Context),
-    Select { node: NodeId },
-    Launch { node: NodeId, params: Option<Value> },
+    Launch { node: NodeId },
     Stop { node: NodeId, job: JobId },
 }

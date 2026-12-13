@@ -1,6 +1,10 @@
 use crate::error::{ModError, Result};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, MapAccess, Visitor},
+};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Component, Path};
 use url::Url;
 use utils::name::{is_lower_name, is_symbol};
@@ -41,6 +45,9 @@ pub struct Manifest {
     /// Monotonically increasing version, at least 1.
     #[schemars(range(min = 1))]
     pub version: u32,
+    /// 新建主题时是否默认启用此 mod
+    #[serde(default)]
+    pub default_enabled: bool,
     /// Human readable description, at most 500 characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -57,7 +64,11 @@ pub struct Manifest {
     #[serde(default = "default_models")]
     pub models: SubRoot,
     /// MCP servers started for this mod.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "servers",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub mcp_servers: BTreeMap<String, McpServer>,
 }
 
@@ -94,6 +105,8 @@ impl TryFrom<String> for SubRoot {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct McpServer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// Command line whose first word is the program; a word starting with `./` is a file under
     /// `<mcp>/<server name>/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,7 +119,37 @@ pub struct McpServer {
     pub url: Option<String>,
 }
 
+fn servers<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, McpServer>, D::Error> {
+    struct Unique;
+    impl<'de> Visitor<'de> for Unique {
+        type Value = BTreeMap<String, McpServer>;
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a map of unique MCP server names")
+        }
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut servers = BTreeMap::new();
+            while let Some((name, server)) = map.next_entry::<String, McpServer>()? {
+                if servers.contains_key(&name) {
+                    return Err(de::Error::custom(format!("duplicate MCP server {name}")));
+                }
+                servers.insert(name, server);
+            }
+            Ok(servers)
+        }
+    }
+    deserializer.deserialize_map(Unique)
+}
+
 impl Manifest {
+    pub fn valid_name(name: &str) -> bool {
+        (NAME_MIN..=NAME_MAX).contains(&name.len()) && is_lower_name(name)
+    }
+
     pub fn parse(raw: &str) -> Result<Self> {
         let manifest: Manifest = serde_json::from_str(raw)
             .map_err(|error| ModError::ManifestShape(error.to_string()))?;
@@ -115,11 +158,7 @@ impl Manifest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        check(
-            (NAME_MIN..=NAME_MAX).contains(&self.name.len()) && is_lower_name(&self.name),
-            "name",
-            NAME_HINT,
-        )?;
+        check(Self::valid_name(&self.name), "name", NAME_HINT)?;
         check(
             self.version >= 1,
             "version",
@@ -220,6 +259,7 @@ mod tests {
 
     fn server(command: Option<&str>, args: &[&str], url: Option<&str>) -> McpServer {
         McpServer {
+            description: None,
             command: command.map(str::to_owned),
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
             url: url.map(str::to_owned),

@@ -1,16 +1,16 @@
-use crate::context::{Context, Kind};
+use crate::context::{Context, Contexts, Kind, ModelId, PromptChanges, PromptSources};
 use crate::error::{CoreError, Result};
 use crate::jobs::{JobDispatcher, TaskContext};
 use crate::log::{Log, fold};
 use crate::router::Router;
+use crate::tools::ToolId;
 use crate::tree::event::{Effect, Event};
-use crate::tree::{NodeId, Tree};
+use crate::tree::{Node, NodeId, Observer, Spawn, Tree};
 use ai::{Content, Message, Role};
-use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 /// Maximum number of events the event loop can backlog
@@ -19,14 +19,66 @@ const EVENT_CAPACITY: usize = 1024;
 /// Maximum number of log entries a subscriber can lag behind
 const SUBSCRIBER_CAPACITY: usize = 256;
 
+pub(crate) enum Command {
+    Event(Event),
+    Snapshot(oneshot::Sender<Vec<Node>>),
+}
+
 #[derive(Clone)]
 pub struct AgentHandle {
-    event_tx: mpsc::Sender<Event>,
+    event_tx: mpsc::Sender<Command>,
     events: broadcast::Sender<Context>,
     cancel: CancellationToken,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum PreparedPrompt {
+    Full {
+        text: String,
+        sources: PromptSources,
+    },
+    Delta {
+        text: String,
+        changes: PromptChanges,
+    },
+}
+
+impl PreparedPrompt {
+    pub fn message(&self) -> Message {
+        let (role, text) = match self {
+            Self::Full { text, .. } => (Role::System, text),
+            Self::Delta { text, .. } => (Role::User, text),
+        };
+        Message::new(role, vec![Content::new_text(text.clone())])
+    }
+}
+
+pub trait TaskSource: Send + Sync {
+    fn prepare(&self, history: &Contexts) -> Option<PreparedPrompt>;
+    fn router(&self) -> Arc<Router>;
+}
+
 impl AgentHandle {
+    async fn command(&self, command: Command) -> Result<()> {
+        if self.is_stopped() {
+            return Err(CoreError::Closed);
+        }
+        self.event_tx
+            .send(command)
+            .await
+            .map_err(|_| CoreError::Closed)
+    }
+
+    async fn send(&self, event: Event) -> Result<()> {
+        self.command(Command::Event(event)).await
+    }
+
+    pub async fn snapshot(&self) -> Result<Vec<Node>> {
+        let (tx, rx) = oneshot::channel();
+        self.command(Command::Snapshot(tx)).await?;
+        rx.await.map_err(|_| CoreError::Closed)
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Context> {
         self.events.subscribe()
     }
@@ -44,37 +96,26 @@ impl AgentHandle {
                 "tool calls cannot be enqueued as input".into(),
             ));
         }
-        self.event_tx
-            .send(Event::Enqueue { node, input })
-            .await
-            .map_err(|_| CoreError::Closed)
+        self.send(Event::Enqueue { node, input }).await
     }
 
     pub async fn append_prompt(&self, node: Option<NodeId>, prompt: Message) -> Result<()> {
         if !matches!(prompt.role, Role::User | Role::System) {
             return Err(CoreError::Denied("expected a user or system prompt".into()));
         }
-        self.event_tx
-            .send(Event::AppendPrompt { node, prompt })
-            .await
-            .map_err(|_| CoreError::Closed)
+        self.send(Event::AppendPrompt { node, prompt }).await
     }
 
     pub async fn cancel(&self, node: NodeId) -> Result<()> {
-        self.event_tx
-            .send(Event::Abort { node })
-            .await
-            .map_err(|_| CoreError::Closed)
+        self.send(Event::Abort { node }).await
     }
 
     pub async fn approve(&self, node: NodeId, call_id: impl Into<String>) -> Result<()> {
-        self.event_tx
-            .send(Event::Approve {
-                node,
-                call_id: call_id.into(),
-            })
-            .await
-            .map_err(|_| CoreError::Closed)
+        self.send(Event::Approve {
+            node,
+            call_id: call_id.into(),
+        })
+        .await
     }
 
     pub async fn deny(
@@ -83,14 +124,12 @@ impl AgentHandle {
         call_id: impl Into<String>,
         reason: impl Into<String>,
     ) -> Result<()> {
-        self.event_tx
-            .send(Event::Deny {
-                node,
-                call_id: call_id.into(),
-                reason: reason.into(),
-            })
-            .await
-            .map_err(|_| CoreError::Closed)
+        self.send(Event::Deny {
+            node,
+            call_id: call_id.into(),
+            reason: reason.into(),
+        })
+        .await
     }
 
     pub fn shutdown(&self) {
@@ -98,7 +137,7 @@ impl AgentHandle {
     }
 
     pub fn is_stopped(&self) -> bool {
-        self.cancel.is_cancelled()
+        self.cancel.is_cancelled() || self.event_tx.is_closed()
     }
 }
 
@@ -112,9 +151,7 @@ pub struct AgentOptions {
 pub struct Agent {
     tree: Tree,
     log: Log,
-    event_tx: mpsc::Sender<Event>,
-    pending_failures: HashSet<NodeId>,
-    event_rx: mpsc::Receiver<Event>,
+    event_rx: mpsc::Receiver<Command>,
     cancel: CancellationToken,
     job: JobDispatcher,
     router: Arc<Router>,
@@ -122,6 +159,11 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(options: AgentOptions) -> (Self, AgentHandle) {
+        let nodes = Self::read_snapshot(&options.session);
+        Self::from_nodes(options, nodes)
+    }
+
+    pub fn from_nodes(options: AgentOptions, nodes: Vec<Node>) -> (Self, AgentHandle) {
         let (event_tx, event_rx) = mpsc::channel(EVENT_CAPACITY);
         let (events, _) = broadcast::channel(SUBSCRIBER_CAPACITY);
         let handle = AgentHandle {
@@ -130,16 +172,28 @@ impl Agent {
             cancel: options.cancel.clone(),
         };
         let agent = Self {
-            tree: Tree::restore(fold(Log::read(&options.session)), events),
+            tree: Tree::restore(nodes, events),
             log: Log::open(options.session),
-            pending_failures: HashSet::new(),
-            event_tx: event_tx.clone(),
             event_rx,
             cancel: options.cancel,
             job: JobDispatcher::new(event_tx),
             router: Arc::new(options.router),
         };
         (agent, handle)
+    }
+
+    pub fn with_source(mut self, source: Arc<dyn TaskSource>) -> Self {
+        self.tree.source = Some(source);
+        self
+    }
+
+    pub fn with_observer(mut self, observer: Arc<Observer>) -> Self {
+        self.tree.observer = Some(observer);
+        self
+    }
+
+    pub fn read_snapshot(path: &Path) -> Vec<Node> {
+        fold(Log::read(path))
     }
 
     pub fn start(options: AgentOptions) -> AgentHandle {
@@ -149,52 +203,42 @@ impl Agent {
     }
 
     pub async fn run(mut self) {
+        let _guard = self.cancel.clone().drop_guard();
         loop {
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => break,
                 event = self.event_rx.recv() => match event {
-                    Some(event) => self.apply(event),
+                    Some(Command::Event(event)) => self.apply(event),
+                    Some(Command::Snapshot(reply)) => {
+                        let _ = reply.send(self.tree.nodes().cloned().collect());
+                    },
                     None => break,
                 },
             }
         }
         self.apply(Event::Shutdown);
-        self.job.shutdown();
+        self.job.shutdown().await;
     }
 
     fn apply(&mut self, event: Event) {
-        if let Event::RecordFailed { context, .. } = &event
-            && matches!(context.data, Kind::Spawn { .. } | Kind::Fork { .. })
-        {
-            self.pending_failures.remove(&context.node);
-        }
         let mut effects = VecDeque::from(self.tree.reduce(event));
         while let Some(effect) = effects.pop_front() {
-            match effect {
+            let next = match effect {
                 Effect::Record(context) => self.record(context),
-                Effect::Select { node } => {
-                    let event = match self.router.pick_model_tool() {
-                        Some(tool) => Event::Select { node, tool },
-                        None => Event::Failed {
-                            node,
-                            job: None,
-                            error: "no model can serve the node".into(),
-                        },
-                    };
-                    effects.extend(self.tree.reduce(event));
+                Effect::Launch { node } => self.launch(node),
+                Effect::Stop { node, job } => {
+                    self.job.stop(node, job);
+                    None
                 }
-                Effect::Launch { node, params } => {
-                    if let Some(event) = self.launch(node, params) {
-                        effects.extend(self.tree.reduce(event));
-                    }
-                }
-                Effect::Stop { node, job } => self.job.stop(node, job),
+            };
+            if let Some(event) = next {
+                effects.extend(self.tree.reduce(event));
             }
         }
     }
 
-    fn record(&mut self, context: Context) {
+    fn record(&mut self, context: Context) -> Option<Event> {
         debug_assert!(
             !context.is_request_context()
                 || self.tree.node(context.node).is_some_and(|node| node
@@ -204,35 +248,47 @@ impl Agent {
                     .any(|entry| entry.id == context.id)),
             "record a request after adding it to the node"
         );
-        if !matches!(context.data, Kind::Fault { .. })
-            && self
-                .tree
-                .ancestors(context.node)
-                .any(|node| self.pending_failures.contains(&node.id()))
-        {
-            return;
+        if !matches!(context.data, Kind::Fault { .. }) && !self.tree.restorable(context.node) {
+            return None;
         }
-        if let Err(error) = self.log.append(&context) {
-            if matches!(context.data, Kind::Spawn { .. } | Kind::Fork { .. }) {
-                self.pending_failures.insert(context.node);
-            }
-            let event = Event::RecordFailed {
-                context,
-                error: error.to_string(),
-            };
-            if let Err(mpsc::error::TrySendError::Full(event)) = self.event_tx.try_send(event) {
-                let tx = self.event_tx.clone();
-                tokio::spawn(async move {
-                    let _ = tx.send(event).await;
-                });
-            }
+        let error = self.log.append(&context).err()?;
+        log::warn!("cannot append session record {}: {error}", context.id);
+        if matches!(context.data, Kind::Fault { .. }) {
+            return None;
         }
+        Some(Event::RecordFailed {
+            node: context.node,
+            structural: matches!(context.data, Kind::Spawn { .. } | Kind::Fork { .. }),
+            error: error.to_string(),
+        })
     }
 
-    fn launch(&mut self, node_id: NodeId, params: Option<Value>) -> Option<Event> {
+    fn launch(&mut self, node_id: NodeId) -> Option<Event> {
         let node = self.tree.node(node_id)?;
         let job_id = node.job()?;
-        let spawn = node.spawn()?;
+        let router = self
+            .tree
+            .source
+            .as_ref()
+            .map_or_else(|| self.router.clone(), |source| source.router());
+        let is_model = !node.spawn().is_some_and(Spawn::is_call);
+        let fallback = is_model
+            && !node
+                .spawn()
+                .is_some_and(|spawn| router.available(spawn.tool()));
+        let select = is_model && (fallback || node.model().is_none());
+        if fallback {
+            let Some(tool) = router.pick_model_tool() else {
+                return Some(Event::Failed {
+                    node: node_id,
+                    job: Some(job_id),
+                    error: "no model can serve the node".into(),
+                });
+            };
+            self.tree.node_mut(node_id)?.set_tool(tool);
+        }
+        let node = self.tree.node_mut(node_id)?;
+        let contexts = node.share_contexts();
         let ctx = TaskContext {
             node: node_id,
             job: job_id,
@@ -240,13 +296,20 @@ impl Agent {
         };
         log::debug!("[Agent Launch] {node}");
 
-        match self
-            .router
-            .build(spawn, params.as_ref(), node.share_contexts(), &ctx)
-        {
+        match router.build(node.spawn_mut()?, contexts, &ctx) {
             Ok(task) => {
                 self.job.dispatch(ctx, task);
-                None
+                if !select {
+                    return None;
+                }
+                let id = ToolId::from_full_name(node.spawn()?.tool())?;
+                Some(Event::Select {
+                    node: node_id,
+                    model: ModelId {
+                        source: id.source,
+                        name: id.tool_name,
+                    },
+                })
             }
             Err(error) => Some(Event::Failed {
                 node: node_id,
@@ -262,6 +325,7 @@ mod tests {
     use super::*;
     use crate::context::StopReason;
     use crate::tree::{Phase, Plan, Spawn, Step, ToolCall};
+    use serde_json::Value;
     use std::fs::File;
     use std::io::{self, Write};
 
@@ -292,6 +356,70 @@ mod tests {
         }
         fn flush(&mut self) -> io::Result<()> {
             self.file.flush()
+        }
+    }
+
+    struct SyncSource {
+        role: Role,
+    }
+
+    impl TaskSource for SyncSource {
+        fn prepare(&self, history: &Contexts) -> Option<PreparedPrompt> {
+            if history.marked_entries().next().is_some() {
+                return None;
+            }
+            let text = String::from("resources");
+            Some(if self.role.is_system() {
+                PreparedPrompt::Full {
+                    text,
+                    sources: Default::default(),
+                }
+            } else {
+                PreparedPrompt::Delta {
+                    text,
+                    changes: [("test".to_owned(), None)].into(),
+                }
+            })
+        }
+
+        fn router(&self) -> Arc<Router> {
+            Arc::new(Router::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_prompt_or_merged_anchor_only_requires_resync_after_recovery() {
+        for role in [Role::System, Role::User] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("session.jsonl");
+            let source = Arc::new(SyncSource { role });
+            let (agent, handle) = Agent::new(options(path.clone()));
+            let mut agent = agent.with_source(source.clone());
+            agent.log = Log::with_writer(Box::new(RejectRecord {
+                file: File::create(&path).expect("create log"),
+                reject: |entry| entry.has_prompt_sync(),
+            }));
+            let mut events = handle.subscribe();
+            agent.apply(task());
+            let mut faults = Vec::new();
+            while let Ok(entry) = events.try_recv() {
+                if matches!(entry.data, Kind::Fault { .. }) {
+                    faults.push(entry);
+                }
+            }
+            assert!(faults.iter().any(
+                |e| matches!(&e.data, Kind::Fault {error} if error.contains("record write failed"))
+            ));
+            agent.apply(task());
+            let live = agent.tree.node(1).expect("root").contexts();
+            assert_eq!(live.marked_entries().count(), 1);
+            let first = &live.messages()[0];
+            assert_eq!(first.role, role);
+            assert_eq!(first.content[0], Content::new_text("resources"));
+            assert!(source.prepare(live).is_none());
+            drop(agent);
+            let restored = Agent::read_snapshot(&path);
+            assert!(source.prepare(restored[0].contexts()).is_some());
         }
     }
 
@@ -339,8 +467,6 @@ mod tests {
         }));
         let mut events = handle.subscribe();
         agent.apply(task());
-        let failure = agent.event_rx.try_recv().unwrap();
-        agent.apply(failure);
         assert!(agent.event_rx.try_recv().is_err());
         let rows = Log::read(&path);
         assert_eq!(rows.len(), 2);
@@ -380,11 +506,6 @@ mod tests {
             node: None,
             input: Message::new(Role::User, vec![Content::new_text("lost")]),
         });
-        let failure = agent.event_rx.try_recv().unwrap();
-        assert!(
-            matches!(&failure, Event::RecordFailed { context, .. } if context.message_data().unwrap().role.is_user())
-        );
-        agent.apply(failure);
         agent.apply(task());
         let live = agent.tree.node(1).unwrap();
         assert!(live.restorable());
@@ -414,13 +535,9 @@ mod tests {
         let (mut agent, _) = Agent::new(options(path.clone()));
         for effect in agent.tree.reduce(task()) {
             if let Effect::Record(context) = effect {
-                agent.record(context);
+                assert!(agent.record(context).is_none());
             }
         }
-        agent.tree.reduce(Event::Select {
-            node: 1,
-            tool: "missing-model".into(),
-        });
         let ids = ["a", "b"];
         let job = agent.tree.node(1).unwrap().job().unwrap();
         agent.apply(Event::Completed {

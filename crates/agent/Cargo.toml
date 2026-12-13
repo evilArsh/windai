@@ -19,7 +19,8 @@ schemars = { workspace = true }
 jsonschema = { workspace = true }
 nanoid = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
+rand = { workspace = true }
 thiserror = { workspace = true }
 strum = { workspace = true }
 log = { workspace = true }

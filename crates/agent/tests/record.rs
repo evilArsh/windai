@@ -63,16 +63,17 @@ impl Session {
         let mut failures = VecDeque::new();
         loop {
             match effects.pop_front() {
-                Some(Effect::Select { node }) => effects.extend(self.tree.reduce(Event::Select {
-                    node,
-                    tool: "selected".into(),
-                })),
                 Some(Effect::Record(context)) => {
                     if let Some(log) = &mut self.log
                         && let Err(error) = log.append(&context)
+                        && !matches!(context.data, Kind::Fault { .. })
                     {
                         failures.push_back(Event::RecordFailed {
-                            context,
+                            node: context.node,
+                            structural: matches!(
+                                context.data,
+                                Kind::Spawn { .. } | Kind::Fork { .. }
+                            ),
                             error: error.to_string(),
                         });
                     }
@@ -214,22 +215,6 @@ fn prompts_wait_for_input_and_only_system_prompts_enter_the_projection() {
         ]
     );
     s.verify_restore();
-}
-
-#[test]
-fn legacy_user_prompt_decodes_as_a_record_only_update() {
-    let row = json!({"kind": "prompt", "node": 1, "id": "update", "at": 1,
-        "data": text(Role::User, "prefix")});
-    let update: Context = serde_json::from_value(row).unwrap();
-    assert_eq!(
-        serde_json::to_value(&update).unwrap()["kind"],
-        "prompt_update"
-    );
-    assert!(update.should_record());
-    assert!(!update.is_request_context());
-    let nodes = fold(vec![Context::spawn(1, None, None), update]);
-    assert!(nodes[0].contexts().is_empty());
-    assert!(nodes[0].anchor().is_none());
 }
 
 fn run_tool_chain(s: &mut Session) {
@@ -497,18 +482,11 @@ fn system_entries_recover_as_independent_prompts_without_a_user_anchor() {
     let message = text(Role::System, "system message");
     let system = Context::message(1, message.clone());
     assert!(matches!(system.data, Kind::Prompt { .. }));
-    let legacy = Context {
-        data: Kind::Message {
-            data: message.clone(),
-            stop_reason: StopReason::End,
-        },
-        ..system
-    };
     let mut prompt = Context::prompt(1, text(Role::System, "system prompt")).unwrap();
     prompt.parent_id = Some("unknown".into());
     let mut reply = Context::message(1, text(Role::Assistant, "orphan"));
-    reply.parent_id = Some(legacy.id.clone());
-    let nodes = fold(vec![Context::spawn(1, None, None), legacy, prompt, reply]);
+    reply.parent_id = Some(system.id.clone());
+    let nodes = fold(vec![Context::spawn(1, None, None), system, prompt, reply]);
     let root = &nodes[0];
     assert_eq!(
         root.contexts().messages(),
@@ -551,34 +529,6 @@ fn recovery_only_accepts_anchors_already_seen_in_user_messages() {
     assert!(!projection.push(prompt));
     assert!(!projection.push(Context::message(1, text(Role::Assistant, "unanchored"))));
     assert!(Context::prompt(1, text(Role::Tool, "invalid")).is_none());
-}
-
-#[test]
-fn selection_reenters_the_prepared_round_and_leaves_new_input_pending() {
-    let mut tree = Tree::new(broadcast::channel(8).0);
-    let enqueue = |value| Event::Enqueue {
-        node: None,
-        input: text(Role::User, value),
-    };
-    let effects = tree.reduce(enqueue("first"));
-    assert!(
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::Select { node: 1 }))
-    );
-    assert!(tree.reduce(enqueue("later")).is_empty());
-    let select = || Event::Select {
-        node: 1,
-        tool: "model".into(),
-    };
-    assert!(matches!(
-        tree.reduce(select()).as_slice(),
-        [Effect::Launch { .. }]
-    ));
-    let root = tree.node(1).unwrap();
-    assert_eq!(root.pending().len(), 1);
-    assert_eq!(root.contexts().messages(), [text(Role::User, "first")]);
-    assert!(tree.reduce(select()).is_empty());
 }
 
 #[test]
@@ -798,7 +748,7 @@ fn duplicate_call_ids_fail_before_dispatching_any_step() {
     let faults: Vec<_> = records
         .iter()
         .filter_map(|record| match &record.data {
-            Kind::Fault { error } => Some(error.as_str()),
+            Kind::Fault { error, .. } => Some(error.as_str()),
             _ => None,
         })
         .collect();
@@ -870,7 +820,8 @@ fn a_failed_fork_suppresses_only_its_branch_and_still_reports_faults() {
         .find(|e| matches!(e.data, Kind::Fork { .. }))
         .unwrap();
     s.apply(Event::RecordFailed {
-        context: fork,
+        node: fork.node,
+        structural: true,
         error: "write failed".into(),
     });
     let start = s.records().len();
@@ -906,4 +857,21 @@ fn a_failed_fork_suppresses_only_its_branch_and_still_reports_faults() {
             .iter()
             .any(|entry| entry.node == 3 && matches!(entry.data, Kind::Fault { .. }))
     );
+}
+
+#[test]
+fn a_user_task_launches_directly_and_cannot_consume_queued_input_twice() {
+    let mut tree = Tree::new(broadcast::channel(8).0);
+    let enqueue = |input| Event::Enqueue {
+        node: None,
+        input: text(Role::User, input),
+    };
+    let effects = tree.reduce(enqueue("first"));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::Launch { node: 1, .. }))
+    );
+    assert!(tree.reduce(enqueue("later")).is_empty());
+    assert_eq!(tree.node(1).expect("root").pending().len(), 1);
 }
