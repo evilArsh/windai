@@ -1,4 +1,5 @@
 use super::{Result, TopicError, error::io};
+use agent::context::ModelId;
 use module::valid_name;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -15,6 +16,7 @@ pub struct TopicFile {
     pub id: String,
     pub work_directory: PathBuf,
     pub enabled_mods: BTreeSet<String>,
+    pub disabled_models: BTreeSet<ModelId>,
 }
 
 const TOPIC_VERSION: u32 = 2;
@@ -43,6 +45,7 @@ impl TopicFile {
             id,
             work_directory,
             enabled_mods,
+            disabled_models: BTreeSet::new(),
         };
         fs::create_dir_all(&root).map_err(|e| io(&root, e))?;
         fs::create_dir(&dir).map_err(|e| io(&dir, e))?;

@@ -462,11 +462,6 @@ impl Tree {
     }
 
     pub(crate) fn publish(&self, context: &Context) {
-        if let Some(observer) = &self.observer
-            && let Some(node) = self.node(context.node)
-        {
-            observer(node, context);
-        }
         if self.events.receiver_count() > 0 {
             let _ = self.events.send(context.clone());
         }

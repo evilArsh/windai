@@ -1,12 +1,19 @@
-use super::source::Source;
+use super::source::{Source, TopicSnapshot};
 use super::storage::TopicFile;
 use super::{Result, TopicError};
+use agent::context::ModelId;
 use mcp::{McpOptions, RegistryHandle, ServerId};
 use module::{ModuleStore, View};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr;
 use std::sync::{Arc, Mutex};
+use tokio::task::spawn_blocking;
 use utils::dirs::AppDirs;
+
+pub(crate) enum Selection {
+    Mod(String, bool),
+    Models(BTreeSet<ModelId>),
+}
 
 struct OpenTopic {
     file: TopicFile,
@@ -49,7 +56,9 @@ impl Coordinator {
                 .iter()
                 .any(|name| old.get(name).map(ptr::from_ref) != view.get(name).map(ptr::from_ref))
             {
-                topic.source.update(view.selected(enabled));
+                topic
+                    .source
+                    .update(view.selected(enabled), &topic.file.disabled_models);
             }
         }
         self.reconcile(&mut state, &view, retry_failed);
@@ -58,12 +67,13 @@ impl Coordinator {
 
     pub fn attach(&self, file: TopicFile) -> Result<Arc<Source>> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // An interrupted open may still be completing on a blocking thread.
+        if state.topics.contains_key(&file.id) {
+            return Err(TopicError::AlreadyOpen(file.id));
+        }
         let view = self.store.snapshot();
-        let source = Arc::new(Source::new(
-            view.selected(&file.enabled_mods),
-            &self.registry,
-            &file.work_directory,
-        )?);
+        let visible = view.selected(&file.enabled_mods);
+        let source = Arc::new(Source::new(visible, &self.registry, &file)?);
         state.topics.insert(
             file.id.clone(),
             OpenTopic {
@@ -75,26 +85,61 @@ impl Coordinator {
         Ok(source)
     }
 
-    pub fn select(&self, id: &str, name: String, enable: bool) -> Result<()> {
+    pub fn snapshot(&self, id: &str) -> Result<TopicSnapshot> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let topic = state.topics.get(id).ok_or(TopicError::Closed)?;
+        Ok(topic.source.snapshot(&topic.file))
+    }
+
+    pub async fn select(self: &Arc<Self>, id: &str, selection: Selection) -> Result<()> {
+        let resources = self.clone();
+        let id = id.to_owned();
+        spawn_blocking(move || resources.apply(&id, selection)).await?
+    }
+
+    fn apply(&self, id: &str, selection: Selection) -> Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let topic = state.topics.get_mut(id).ok_or(TopicError::Closed)?;
-        if topic.file.enabled_mods.contains(&name) == enable {
-            return Ok(());
-        }
         let view = self.store.snapshot();
         let mut next = topic.file.clone();
-        if enable {
-            if view.get(&name).is_none() {
-                return Err(TopicError::UnknownMod(name));
+        let visible = match selection {
+            Selection::Mod(name, enable) => {
+                if next.enabled_mods.contains(&name) == enable {
+                    return Ok(());
+                }
+                if enable {
+                    if view.get(&name).is_none() {
+                        return Err(TopicError::UnknownMod(name));
+                    }
+                    next.enabled_mods.insert(name);
+                } else {
+                    next.enabled_mods.remove(&name);
+                }
+                view.selected(&next.enabled_mods)
             }
-            next.enabled_mods.insert(name);
-        } else {
-            next.enabled_mods.remove(&name);
-        }
+            Selection::Models(models) => {
+                let visible = view.selected(&next.enabled_mods);
+                let ids: BTreeSet<_> = visible.models().map(ModelId::from).collect();
+                if let Some(id) = models.difference(&ids).next() {
+                    return Err(TopicError::UnknownModel(id.clone()));
+                }
+                // Hidden models keep their previous setting until they reappear.
+                next.disabled_models.retain(|id| !ids.contains(id));
+                next.disabled_models
+                    .extend(ids.difference(&models).cloned());
+                if next.disabled_models == topic.file.disabled_models {
+                    return Ok(());
+                }
+                visible
+            }
+        };
         next.save(self.store.dirs())?;
-        topic.source.update(view.selected(&next.enabled_mods));
+        let mods_changed = topic.file.enabled_mods != next.enabled_mods;
+        topic.source.update(visible, &next.disabled_models);
         topic.file = next;
-        self.reconcile(&mut state, &view, false);
+        if mods_changed {
+            self.reconcile(&mut state, &view, false);
+        }
         Ok(())
     }
 
@@ -122,5 +167,28 @@ impl Coordinator {
             self.registry.release(&id.source, &id.name);
         }
         state.services = services;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Coordinator, TopicError, TopicFile};
+    use tempfile::TempDir;
+    use utils::dirs::AppDirs;
+
+    #[test]
+    fn retried_attach_cannot_replace_a_topic_awaiting_detach() {
+        let tmp = TempDir::new().unwrap();
+        let dirs = AppDirs::under(tmp.path());
+        let file = TopicFile::create(&dirs, "work".into(), tmp.path(), Default::default()).unwrap();
+        let resources = Coordinator::open(dirs, Default::default()).unwrap();
+        let first = resources.attach(file.clone()).unwrap();
+        assert!(matches!(
+            resources.attach(file.clone()),
+            Err(TopicError::AlreadyOpen(_))
+        ));
+        resources.detach("work");
+        drop(first);
+        assert!(resources.attach(file).is_ok());
     }
 }

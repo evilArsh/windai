@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 mod builtin;
@@ -76,12 +75,5 @@ impl Default for McpOptions {
 }
 
 pub fn init(options: McpOptions) -> RegistryHandle {
-    init_observed(options, |_| {})
-}
-
-pub fn init_observed(
-    options: McpOptions,
-    observe: impl Fn(McpEvent) + Send + Sync + 'static,
-) -> RegistryHandle {
-    RegistryHandle::spawn(options, Arc::new(observe))
+    RegistryHandle::spawn(options)
 }

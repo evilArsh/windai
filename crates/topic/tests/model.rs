@@ -1,7 +1,8 @@
-use agent::context::{Context, Kind};
+use agent::context::{Context, Kind, ModelId};
 use agent::tree::Phase;
 use ai::{Content, Message, Role};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::time::Duration;
@@ -10,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use tokio::time::timeout;
-use topic::Allocator;
+use topic::{Allocator, TopicError, TopicEvent, TopicHandle};
 use utils::{client, dirs::AppDirs};
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -104,6 +105,23 @@ fn call(id: &str, name: &str, arguments: Value) -> Value {
     json!({"type":"function","id":id,"function":{"name":name,"arguments":arguments.to_string()}})
 }
 
+fn chat(source: &str) -> ModelId {
+    ModelId {
+        source: source.into(),
+        name: "chat".into(),
+    }
+}
+
+fn model_tools(body: &Value) -> Vec<&str> {
+    body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .filter(|name| name.starts_with("agent_m_"))
+        .collect()
+}
+
 fn task(text: &str) -> Message {
     Message::new(Role::User, vec![Content::new_text(text)])
 }
@@ -129,7 +147,11 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
     let agent = topic.open_session("draft").await.expect("agent");
     let mut events = agent.subscribe();
     agent.enqueue(None, task("first")).await.expect("task");
+    let state = topic.snapshot().await.unwrap();
+    let unavailable = state.models.iter().find(|m| m.id == chat("two")).unwrap();
+    assert!(unavailable.enabled && !unavailable.available);
     let (socket, initial) = request(&listener, "original-key").await;
+    assert_eq!(model_tools(&initial), ["agent_m_one_m_model_m_chat"]);
     assert_eq!(initial["temperature"], 0.1);
     assert_eq!(initial["messages"][0]["role"], "system");
     assert!(
@@ -162,9 +184,9 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
     let approval = event(&mut events, |e| matches!(e.data, Kind::Approve { .. })).await;
     agent.enqueue(None, task("queued")).await.expect("queue");
     model(&dirs, &listener, "one", "rotated-key", 0.3);
-    app.rescan().expect("rotate");
+    app.rescan().await.expect("rotate");
     fs::write(prompts.join("style.md"), "A2").expect("second");
-    app.rescan().expect("change");
+    app.rescan().await.expect("change");
     agent.approve(approval.node, "read").await.expect("approve");
     let (socket, continued) = request(&listener, "rotated-key").await;
     assert_eq!(continued["temperature"], 0.3);
@@ -190,7 +212,7 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
     let approval = event(&mut events, |e| matches!(e.data, Kind::Approve { .. })).await;
     model(&dirs, &listener, "one", "", 0.1);
     model(&dirs, &listener, "two", "replacement-key", 0.9);
-    app.rescan().expect("disable");
+    app.rescan().await.expect("disable");
     agent
         .approve(approval.node, "skills")
         .await
@@ -203,7 +225,7 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
             .contains(">A2</instructions>")
     );
     model(&dirs, &listener, "one", "restored-key", 0.5);
-    app.rescan().expect("restore original");
+    app.rescan().await.expect("restore original");
     reply(socket, vec![]).await;
 
     event(&mut events, |e| {
@@ -405,7 +427,7 @@ async fn model_approval_dispatches_only_the_selected_model() {
     .await;
     model(&dirs, &listener, "one", "", 0.1);
     model(&dirs, &listener, "two", "replacement", 0.9);
-    app.rescan().expect("switch available model");
+    app.rescan().await.expect("switch available model");
     agent
         .approve(waiting.node, "second")
         .await
@@ -424,6 +446,259 @@ async fn model_approval_dispatches_only_the_selected_model() {
             .expect("failure")
             .contains("approved model is unavailable")
     );
+    reply(socket, vec![]).await;
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn delegated_models_are_never_substituted_on_launch_or_continuation() {
+    client::get().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    model(&dirs, &listener, "one", "key", 0.1);
+    model(&dirs, &listener, "two", "key", 0.9);
+    let mut app = Allocator::open(dirs, Default::default()).unwrap();
+    let topic = app.create_topic("work", tmp.path()).await.unwrap();
+
+    for session in ["launch", "continuation"] {
+        topic
+            .set_models([chat("one"), chat("two")].into())
+            .await
+            .unwrap();
+        let agent = topic.open_session(session).await.unwrap();
+        agent.enqueue(None, task("delegate")).await.unwrap();
+        let (socket, parent) = request(&listener, "key").await;
+        let (root, child) = if parent["temperature"] == 0.1 {
+            ("one", "two")
+        } else {
+            ("two", "one")
+        };
+        let delegate = call(
+            "child",
+            &format!("agent_m_{child}_m_model_m_chat"),
+            json!({"params": [Content::new_text("subtask")]}),
+        );
+        let (socket, next) = if session == "continuation" {
+            reply(socket, vec![delegate]).await;
+            let (socket, delegated) = request(&listener, "key").await;
+            assert_ne!(delegated["temperature"], parent["temperature"]);
+            assert_eq!(model_tools(&delegated), model_tools(&parent));
+            (
+                socket,
+                call(
+                    "skills",
+                    "skills_m__builtin_m_skills_m_list",
+                    json!({"params": {}}),
+                ),
+            )
+        } else {
+            (socket, delegate)
+        };
+        topic.set_models([chat(root)].into()).await.unwrap();
+        reply(socket, vec![next]).await;
+        let (socket, resumed) = request(&listener, "key").await;
+        let result = resumed["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(result["role"], "tool", "{session}");
+        assert_eq!(result["tool_call_id"], "child", "{session}");
+        assert!(
+            result["content"]
+                .as_str()
+                .unwrap()
+                .contains("model is unavailable")
+        );
+        reply(socket, vec![]).await;
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn first_request_declares_all_enabled_models_and_never_changes_the_scope() {
+    client::get().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    for source in ["one", "two"] {
+        model(&dirs, &listener, source, "private-key", 0.1);
+    }
+    let mut app = Allocator::open(dirs.clone(), Default::default()).unwrap();
+    let topic = app.create_topic("work", tmp.path()).await.unwrap();
+    let initial = topic.snapshot().await.unwrap();
+    assert_eq!(initial.models.len(), 2);
+    assert!(
+        initial
+            .models
+            .iter()
+            .all(|model| model.enabled && model.available)
+    );
+    let public = serde_json::to_string(&initial).unwrap();
+    for secret in ["private-key", "127.0.0.1", "temperature"] {
+        assert!(!public.contains(secret));
+    }
+    let meta = fs::read(dirs.topic_meta("work")).unwrap();
+    let mut events = topic.subscribe().await.unwrap();
+    let agent = topic.open_session("a").await.unwrap();
+    agent.enqueue(None, task("choose")).await.unwrap();
+    let (socket, body) = request(&listener, "private-key").await;
+    assert_eq!(
+        model_tools(&body),
+        ["agent_m_one_m_model_m_chat", "agent_m_two_m_model_m_chat"]
+    );
+    reply(socket, vec![]).await;
+    let picked = timeout(WAIT, async {
+        loop {
+            let TopicEvent::Agent { context, .. } = events.recv().await.unwrap() else {
+                panic!("selecting a model must not trigger a resource change");
+            };
+            if let Kind::Select { model } = &context.data {
+                return model.clone();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    app.close_topic("work").await.unwrap();
+    assert_eq!(fs::read(dirs.topic_meta("work")).unwrap(), meta);
+
+    let topic = app.open_topic("work").await.unwrap();
+    let restored = topic.open_session("a").await.unwrap();
+    let sibling = topic.open_session("b").await.unwrap();
+    assert_eq!(restored.snapshot().await.unwrap()[0].model(), Some(&picked));
+    let manual = if picked == chat("one") { "two" } else { "one" };
+    let mut stream = topic.subscribe().await.unwrap();
+    topic.set_models([chat(manual)].into()).await.unwrap();
+    assert!(matches!(
+        stream.recv().await,
+        Ok(TopicEvent::ResourcesChanged)
+    ));
+    topic.set_models([chat(manual)].into()).await.unwrap();
+    assert!(matches!(
+        topic.set_models([chat("other")].into()).await,
+        Err(TopicError::UnknownModel(_))
+    ));
+    assert!(matches!(
+        stream.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+    for handle in [&restored, &sibling] {
+        handle.enqueue(None, task("manual")).await.unwrap();
+        let (socket, body) = request(&listener, "private-key").await;
+        assert_eq!(
+            model_tools(&body),
+            [format!("agent_m_{manual}_m_model_m_chat")]
+        );
+        assert_eq!(
+            handle.snapshot().await.unwrap()[0].model(),
+            Some(&chat(manual))
+        );
+        reply(socket, vec![]).await;
+    }
+    app.shutdown().await;
+}
+
+async fn enabled(topic: &TopicHandle) -> BTreeSet<ModelId> {
+    topic
+        .snapshot()
+        .await
+        .unwrap()
+        .models
+        .into_iter()
+        .filter(|model| model.enabled)
+        .map(|model| model.id)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_disabled_model_stays_disabled_while_new_models_default_to_enabled() {
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    for source in ["one", "two"] {
+        model(&dirs, &listener, source, "private-key", 0.1);
+    }
+    let mut app = Allocator::open(dirs.clone(), Default::default()).unwrap();
+    let topic = app.create_topic("work", tmp.path()).await.unwrap();
+    topic.set_models([chat("one")].into()).await.unwrap();
+    topic.disable_mod("two").await.unwrap();
+    topic.set_models(BTreeSet::new()).await.unwrap();
+    topic.enable_mod("two").await.unwrap();
+    assert!(enabled(&topic).await.is_empty());
+    app.unload("two").await.unwrap();
+    topic.set_models([chat("one")].into()).await.unwrap();
+    app.close_topic("work").await.unwrap();
+    model(&dirs, &listener, "three", "key", 0.1);
+    app.rescan().await.unwrap();
+    let topic = app.open_topic("work").await.unwrap();
+    assert_eq!(enabled(&topic).await, [chat("one")].into());
+    topic.enable_mod("three").await.unwrap();
+    assert_eq!(enabled(&topic).await, [chat("one"), chat("three")].into());
+
+    let new = add_model(&dirs, "two");
+    app.rescan().await.unwrap();
+    assert_eq!(
+        enabled(&topic).await,
+        [chat("one"), chat("three"), new].into()
+    );
+    app.shutdown().await;
+}
+
+fn add_model(dirs: &AppDirs, source: &str) -> ModelId {
+    let path = dirs.mod_root(source).join("models").join("local.json");
+    let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    file["models"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"extra"}));
+    fs::write(path, file.to_string()).unwrap();
+    ModelId {
+        source: source.into(),
+        name: "extra".into(),
+    }
+}
+
+#[tokio::test]
+async fn disabling_all_models_blocks_execution_and_failed_writes_preserve_routing() {
+    client::get().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    model(&dirs, &listener, "one", "one-key", 0.1);
+    model(&dirs, &listener, "two", "two-key", 0.1);
+    let mut app = Allocator::open(dirs.clone(), Default::default()).unwrap();
+    let topic = app.create_topic("work", tmp.path()).await.unwrap();
+    topic.set_models(BTreeSet::new()).await.unwrap();
+    app.close_topic("work").await.unwrap();
+    let topic = app.open_topic("work").await.unwrap();
+    let state = topic.snapshot().await.unwrap();
+    assert_eq!(state.models.len(), 2);
+    assert!(state.models.iter().all(|m| !m.enabled && m.available));
+    let agent = topic.open_session("a").await.unwrap();
+    agent.enqueue(None, task("no fallback")).await.unwrap();
+    let nodes = agent.snapshot().await.unwrap();
+    assert!(nodes[0].phase().is_done());
+    assert!(nodes[0].model().is_none());
+    assert!(
+        nodes[0]
+            .contexts()
+            .messages()
+            .last()
+            .unwrap()
+            .clone()
+            .to_text()
+            .contains("no model can serve")
+    );
+    topic.set_models([chat("one")].into()).await.unwrap();
+    fs::rename(
+        dirs.topic_meta("work"),
+        dirs.topic_dir("work").join("saved"),
+    )
+    .unwrap();
+    fs::create_dir(dirs.topic_meta("work")).unwrap();
+    assert!(topic.set_models([chat("two")].into()).await.is_err());
+    assert_eq!(enabled(&topic).await, [chat("one")].into());
+    agent.enqueue(None, task("restored")).await.unwrap();
+    let (socket, body) = request(&listener, "one-key").await;
+    assert_eq!(model_tools(&body), ["agent_m_one_m_model_m_chat"]);
     reply(socket, vec![]).await;
     app.shutdown().await;
 }

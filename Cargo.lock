@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agent"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ai",
  "async-stream",
@@ -27,6 +27,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "tools-macros",
  "utils",
 ]
 
@@ -55,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "ai"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -1384,10 +1385,12 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
 name = "mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "async-stream",
  "async-trait",
  "env_logger",
+ "futures",
  "libc",
  "log",
  "process-wrap",
@@ -1443,12 +1446,11 @@ dependencies = [
 
 [[package]]
 name = "module"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ai",
  "log",
  "mcp",
- "schemars",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2041,7 +2043,7 @@ dependencies = [
 
 [[package]]
 name = "rule"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "evalexpr",
  "log",
@@ -2612,17 +2614,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tools-macros"
+version = "0.4.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "topic"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "agent",
  "ai",
- "async-trait",
- "chrono",
+ "async-stream",
+ "encoding_rs",
+ "futures",
  "log",
  "mcp",
  "module",
- "nanoid",
  "quick-xml",
  "rmcp",
  "schemars",
@@ -2783,7 +2794,7 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "utils"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "mime_guess",

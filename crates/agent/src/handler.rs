@@ -5,7 +5,7 @@ use crate::log::{Log, fold};
 use crate::router::Router;
 use crate::tools::ToolId;
 use crate::tree::event::{Effect, Event};
-use crate::tree::{Node, NodeId, Observer, Spawn, Tree};
+use crate::tree::{Node, NodeId, Spawn, Tree};
 use ai::{Content, Message, Role};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -187,11 +187,6 @@ impl Agent {
         self
     }
 
-    pub fn with_observer(mut self, observer: Arc<Observer>) -> Self {
-        self.tree.observer = Some(observer);
-        self
-    }
-
     pub fn read_snapshot(path: &Path) -> Vec<Node> {
         fold(Log::read(path))
     }
@@ -278,15 +273,16 @@ impl Agent {
                 .is_some_and(|spawn| router.available(spawn.tool()));
         let select = is_model && (fallback || node.model().is_none());
         if fallback {
-            if node.model().is_none()
-                && node
-                    .spawn()
-                    .is_some_and(|spawn| spawn.options.approval && spawn.call_id().is_some())
-            {
+            if node.parent().is_some() {
+                let error = if node.spawn().is_some_and(|spawn| spawn.options.approval) {
+                    "approved model is unavailable"
+                } else {
+                    "requested model is unavailable"
+                };
                 return Some(Event::Failed {
                     node: node_id,
                     job: Some(job_id),
-                    error: "approved model is unavailable".into(),
+                    error: error.into(),
                 });
             }
             let Some(tool) = router.pick_model_tool() else {

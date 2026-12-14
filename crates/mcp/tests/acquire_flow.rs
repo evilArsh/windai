@@ -163,10 +163,8 @@ async fn an_acquired_server_lists_and_calls_its_tools() {
 
 #[tokio::test]
 async fn a_released_service_can_start_again_without_residual_tools() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let registry = mcp::init_observed(McpOptions::default(), move |event| {
-        tx.send(event).expect("observer");
-    });
+    let registry = mcp::init(McpOptions::default());
+    let mut rx = registry.subscribe();
     let mut spec = definition(SOURCE);
     spec.config = McpConfig::Stdio {
         command: "/no-such-windai-test-program".into(),

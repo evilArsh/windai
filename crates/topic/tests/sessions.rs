@@ -1,11 +1,16 @@
 use agent::context::Kind;
 use agent::handler::AgentHandle;
 use ai::{Content, Message, Role};
+use quick_xml::Reader;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::QName;
 use serde_json::json;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
-use topic::{Allocator, TopicError};
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::time::{Duration, timeout};
+use topic::{Allocator, TopicError, TopicEvent};
 use utils::dirs::AppDirs;
 
 fn install(root: &Path, name: &str) {
@@ -25,6 +30,16 @@ async fn input(handle: &AgentHandle, text: &str) {
         )
         .await
         .expect("enqueue");
+}
+
+fn assert_document(text: &str, root: &str) {
+    let mut reader = Reader::from_str(text);
+    assert_eq!(
+        reader.read_event().unwrap(),
+        Event::Start(BytesStart::new(root))
+    );
+    reader.read_to_end(QName(root)).unwrap();
+    assert_eq!(reader.read_event().unwrap(), Event::Eof);
 }
 
 #[tokio::test]
@@ -60,7 +75,7 @@ async fn topics_share_resources_but_sessions_keep_independent_histories() {
     let body = "---\nname: review\ndescription: A & B\n---\n";
     fs::write(&skill_file, format!("{body}PRIVATE BODY")).expect("skill file");
     install(&dirs.mod_root("empty"), "empty");
-    app.rescan().expect("scan");
+    app.rescan().await.expect("scan");
     for source in ["guide", "empty"] {
         first.enable_mod(source).await.expect("select");
         other.enable_mod(source).await.expect("select");
@@ -83,6 +98,7 @@ async fn topics_share_resources_but_sessions_keep_independent_histories() {
     let update = entries[3].message_data().expect("user");
     assert_eq!(update.content[1], Content::new_text("second"));
     let text = update.content[0].to_string();
+    assert_document(&text, "system-reminder");
     assert!(text.contains("<module action=\"added\" source=\"empty\"/>"));
     assert!(text.contains("id=\"style.md\"> \t&lt;foo&gt;&amp;&#13;\ntext \n</instructions>"));
     assert!(text.contains("A &amp; B") && !text.contains("PRIVATE BODY"));
@@ -90,11 +106,12 @@ async fn topics_share_resources_but_sessions_keep_independent_histories() {
     input(&second, "other").await;
     let fresh = second.snapshot().await.expect("fresh");
     let system = fresh[0].contexts().messages()[0].clone().to_text();
+    assert_document(&system, "resources");
     assert!(system.contains("<module source=\"empty\"/>"));
     assert!(system.contains("R&amp;D</cwd>"));
 
     fs::write(&skill_file, format!("{body}new body")).expect("body");
-    app.rescan().expect("scan");
+    app.rescan().await.expect("scan");
     input(&handle, "third").await;
     let unchanged = handle.snapshot().await.expect("unchanged");
     let user = unchanged[0].contexts().entries()[5]
@@ -102,8 +119,8 @@ async fn topics_share_resources_but_sessions_keep_independent_histories() {
         .expect("user");
     assert_eq!(user.content, [Content::new_text("third")]);
     fs::remove_file(&skill_file).expect("delete");
-    app.rescan().expect("scan");
-    app.unload("empty").expect("remove");
+    app.rescan().await.expect("scan");
+    app.unload("empty").await.expect("remove");
     input(&handle, "fourth").await;
     let changed = handle.snapshot().await.expect("changed");
     let change = changed[0].contexts().entries()[7]
@@ -111,6 +128,7 @@ async fn topics_share_resources_but_sessions_keep_independent_histories() {
         .expect("user")
         .content[0]
         .to_string();
+    assert_document(&change, "system-reminder");
     assert!(
         change.contains("action=\"removed\" source=\"empty\"")
             && change.contains("action=\"modified\" source=\"guide\"")
@@ -166,9 +184,18 @@ async fn missing_selection_rejects_metadata_without_rewriting_it() {
     let dir = dirs.topic_dir("test");
     fs::create_dir_all(&dir).expect("topic dir");
     let file = dirs.topic_meta("test");
-    let raw = json!({"version":1,"id":"test","work_directory":tmp.path()}).to_string();
+    let raw = json!({
+        "version": 2,
+        "id": "test",
+        "work_directory": tmp.path().canonicalize().unwrap(),
+        "enabled_mods": []
+    })
+    .to_string();
     fs::write(&file, &raw).expect("metadata");
-    assert!(app.open_topic("test").await.is_err());
+    assert!(matches!(
+        app.open_topic("test").await,
+        Err(TopicError::Shape { .. })
+    ));
     assert_eq!(fs::read_to_string(file).expect("unchanged"), raw);
     app.shutdown().await;
 }
@@ -181,7 +208,7 @@ async fn module_updates_preserve_topic_selection_across_restarts() {
     let topic = app.create_topic("work", tmp.path()).await.expect("create");
     let root = dirs.mod_root("alpha");
     install(&root, "alpha");
-    app.load(&root).expect("load");
+    app.load(&root).await.expect("load");
     assert_eq!(app.list()[0].name, "alpha");
     let handle = topic.open_session("draft").await.expect("session");
     input(&handle, "first").await;
@@ -193,11 +220,11 @@ async fn module_updates_preserve_topic_selection_across_restarts() {
             .contains("alpha")
     );
     topic.enable_mod("alpha").await.expect("enable");
-    app.unload("alpha").expect("unload");
+    app.unload("alpha").await.expect("unload");
     assert!(app.list().is_empty());
     app.close_topic("work").await.expect("close");
     let topic = app.open_topic("work").await.expect("reopen");
-    app.load(&root).expect("reinstall");
+    app.load(&root).await.expect("reinstall");
     let handle = topic.open_session("draft").await.expect("session");
     input(&handle, "second").await;
     let next = handle.snapshot().await.expect("updated");
@@ -209,5 +236,92 @@ async fn module_updates_preserve_topic_selection_across_restarts() {
             .to_string()
             .contains("action=\"added\" source=\"alpha\"")
     );
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn topic_subscriptions_only_forward_live_local_events() {
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let root = dirs.mod_root("alpha");
+    install(&root, "alpha");
+    let mut app = Allocator::open(dirs, Default::default()).unwrap();
+    let left = app.create_topic("left", tmp.path()).await.unwrap();
+    let right = app.create_topic("right", tmp.path()).await.unwrap();
+    let mut stream = left.subscribe().await.unwrap();
+    let mut other = right.subscribe().await.unwrap();
+    assert!(matches!(stream.try_recv(), Err(TryRecvError::Empty)));
+    left.enable_mod("alpha").await.unwrap();
+    assert!(matches!(
+        stream.recv().await,
+        Ok(TopicEvent::ResourcesChanged)
+    ));
+    left.enable_mod("alpha").await.unwrap();
+    app.rescan().await.unwrap();
+    assert!(matches!(stream.try_recv(), Err(TryRecvError::Empty)));
+    fs::create_dir(root.join("prompts")).unwrap();
+    fs::write(root.join("prompts/test.md"), "new instructions").unwrap();
+    app.rescan().await.unwrap();
+    assert!(matches!(
+        stream.recv().await,
+        Ok(TopicEvent::ResourcesChanged)
+    ));
+
+    let agent = left.open_session("draft").await.unwrap();
+    let mut direct = agent.subscribe();
+    input(&agent, "first").await;
+    let expected = direct.recv().await.unwrap();
+    let first = timeout(Duration::from_secs(5), stream.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let TopicEvent::Agent {
+        session_id,
+        context,
+    } = first
+    else {
+        panic!("expected a live agent event");
+    };
+    assert_eq!(session_id, "draft");
+    assert_eq!(context.id, expected.id);
+    left.close_session("draft").await.unwrap();
+    assert!(agent.is_stopped());
+    let mut late = left.subscribe().await.unwrap();
+    let restored = left.open_session("draft").await.unwrap();
+    assert!(!restored.snapshot().await.unwrap().is_empty());
+    assert!(matches!(late.try_recv(), Err(TryRecvError::Empty)));
+    assert!(matches!(other.try_recv(), Err(TryRecvError::Empty)));
+    app.close_topic("left").await.unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), late.recv()).await.unwrap(),
+        Err(RecvError::Closed)
+    ));
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_lagging_topic_subscriber_does_not_block_agent_tasks() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = Allocator::open(AppDirs::under(tmp.path()), Default::default()).unwrap();
+    let topic = app.create_topic("work", tmp.path()).await.unwrap();
+    let agent = topic.open_session("a").await.unwrap();
+    let mut slow = topic.subscribe().await.unwrap();
+    let mut live = topic.subscribe().await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        for _ in 0..80 {
+            input(&agent, "task").await;
+            loop {
+                if let TopicEvent::Agent { context, .. } = live.recv().await.unwrap()
+                    && matches!(context.data, Kind::Phase { to } if to.is_done())
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(slow.try_recv(), Err(TryRecvError::Lagged(_))));
+    assert!(agent.snapshot().await.unwrap()[0].phase().is_done());
     app.shutdown().await;
 }

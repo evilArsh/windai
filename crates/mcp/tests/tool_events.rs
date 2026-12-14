@@ -1,4 +1,4 @@
-use mcp::{BUILTIN_SOURCE, McpEvent, ServiceState, init_observed};
+use mcp::{BUILTIN_SOURCE, McpEvent, ServiceState, init};
 use rmcp::model::{
     ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, SubscriptionFilter,
     Tool,
@@ -8,7 +8,7 @@ use rmcp::{ErrorData, ServerHandler};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, broadcast};
 use tokio::time::timeout;
 
 #[derive(Default)]
@@ -59,7 +59,7 @@ impl ServerHandler for DynamicTools {
     }
 }
 
-async fn next(rx: &mut mpsc::UnboundedReceiver<McpEvent>) -> McpEvent {
+async fn next(rx: &mut broadcast::Receiver<McpEvent>) -> McpEvent {
     timeout(Duration::from_secs(5), rx.recv())
         .await
         .expect("event before deadline")
@@ -68,10 +68,9 @@ async fn next(rx: &mut mpsc::UnboundedReceiver<McpEvent>) -> McpEvent {
 
 #[tokio::test]
 async fn an_empty_service_can_publish_new_tools_without_a_call_or_restart() {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let registry = init_observed(Default::default(), move |event| {
-        tx.send(event).expect("events")
-    });
+    let registry = init(Default::default());
+    let mut rx = registry.subscribe();
+    let mut second = registry.subscribe();
     let service = DynamicTools::default();
     let trigger = service.trigger.clone();
     registry
@@ -79,6 +78,8 @@ async fn an_empty_service_can_publish_new_tools_without_a_call_or_restart() {
         .await
         .expect("start builtin");
     let start = next(&mut rx).await;
+    assert_eq!(next(&mut second).await, start);
+    drop(second);
     assert_eq!(start.source, BUILTIN_SOURCE);
     assert_eq!(start.state, ServiceState::Starting);
     assert_eq!(

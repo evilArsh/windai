@@ -1,20 +1,25 @@
-use super::coordinator::Coordinator;
-use super::source::Source;
+use super::coordinator::{Coordinator, Selection};
+use super::events::forward_session;
+use super::source::{Source, TopicSnapshot};
 use super::storage::{self, TopicFile};
-use super::{Result, TopicError};
+use super::{Result, TopicError, TopicEvent};
+use agent::context::ModelId;
 use agent::handler::{Agent, AgentHandle, AgentOptions};
 use agent::router::Router;
-use std::collections::BTreeMap;
+use mcp::McpEvent;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio_util::sync::CancellationToken;
 
 type Reply<T> = oneshot::Sender<Result<T>>;
 
 enum Command {
-    Select(String, bool, Reply<()>),
+    Subscribe(Reply<broadcast::Receiver<TopicEvent>>),
+    Snapshot(Reply<TopicSnapshot>),
+    Select(Selection, Reply<()>),
     Open(String, Reply<AgentHandle>),
     Close(String, Reply<()>),
 }
@@ -38,13 +43,29 @@ impl TopicHandle {
         rx.await.map_err(|_| TopicError::Closed)?
     }
 
+    /// Observe live events. Obtain session history with `AgentHandle::snapshot`.
+    pub async fn subscribe(&self) -> Result<broadcast::Receiver<TopicEvent>> {
+        self.request(Command::Subscribe).await
+    }
+
+    pub async fn snapshot(&self) -> Result<TopicSnapshot> {
+        self.request(Command::Snapshot).await
+    }
+
+    /// Enable exactly these models among the currently visible ones.
+    /// An empty set disables all visible models. Newly added models default to enabled.
+    pub async fn set_models(&self, models: BTreeSet<ModelId>) -> Result<()> {
+        self.request(|tx| Command::Select(Selection::Models(models), tx))
+            .await
+    }
+
     pub async fn enable_mod(&self, name: impl Into<String>) -> Result<()> {
-        self.request(|tx| Command::Select(name.into(), true, tx))
+        self.request(|tx| Command::Select(Selection::Mod(name.into(), true), tx))
             .await
     }
 
     pub async fn disable_mod(&self, name: impl Into<String>) -> Result<()> {
-        self.request(|tx| Command::Select(name.into(), false, tx))
+        self.request(|tx| Command::Select(Selection::Mod(name.into(), false), tx))
             .await
     }
 
@@ -85,6 +106,7 @@ pub(crate) struct Topic {
     source: Arc<Source>,
     cancel: CancellationToken,
     commands: mpsc::Receiver<Command>,
+    mcp: broadcast::Receiver<McpEvent>,
     sessions: BTreeMap<String, Session>,
 }
 
@@ -102,6 +124,7 @@ impl Topic {
         cancel: CancellationToken,
     ) -> Result<(Self, TopicHandle)> {
         let id = file.id.clone();
+        let mcp = resources.registry.subscribe();
         let source = resources.attach(file)?;
         let (tx, commands) = mpsc::channel(64);
         let handle = TopicHandle {
@@ -115,6 +138,7 @@ impl Topic {
                 source,
                 cancel,
                 commands,
+                mcp,
                 sessions: BTreeMap::new(),
             },
             handle,
@@ -126,14 +150,31 @@ impl Topic {
             let command = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => break,
+                event = self.mcp.recv() => {
+                    match event {
+                        Ok(event) => self.source.forward_mcp(event),
+                        Err(broadcast::error::RecvError::Lagged(_)) => (),
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                    continue;
+                }
                 command = self.commands.recv() => match command {
                     Some(command) => command,
                     None => break,
                 },
             };
             match command {
-                Command::Select(name, enable, reply) => {
-                    let _ = reply.send(self.resources.select(&self.id, name, enable));
+                Command::Subscribe(reply) => {
+                    let _ = reply.send(Ok(self.source.events.subscribe()));
+                }
+                Command::Snapshot(reply) => {
+                    let resources = self.resources.clone();
+                    let id = self.id.clone();
+                    let result = spawn_blocking(move || resources.snapshot(&id)).await;
+                    let _ = reply.send(result.map_err(TopicError::from).and_then(|result| result));
+                }
+                Command::Select(selection, reply) => {
+                    let _ = reply.send(self.resources.select(&self.id, selection).await);
                 }
                 Command::Open(id, reply) => {
                     let _ = reply.send(self.open_session(id).await);
@@ -148,6 +189,10 @@ impl Topic {
         for session in mem::take(&mut self.sessions).into_values() {
             session.stop().await;
         }
+        // Detaching may wait for a module scan to release the coordinator.
+        if let Err(error) = spawn_blocking(move || drop(self)).await {
+            log::warn!("cannot detach topic: {error}");
+        }
     }
 
     async fn open_session(&mut self, id: String) -> Result<AgentHandle> {
@@ -157,13 +202,27 @@ impl Topic {
             }
             self.close_session(id.clone()).await?;
         }
-        let session = storage::session_path(self.resources.store.dirs(), &self.id, &id)?;
-        let (agent, handle) = Agent::new(AgentOptions {
-            cancel: self.cancel.child_token(),
-            router: Router::new(),
-            session,
-        });
-        let task = tokio::spawn(agent.with_source(self.source.clone()).run());
+        let resources = self.resources.clone();
+        let topic = self.id.clone();
+        let key = id.clone();
+        let cancel = self.cancel.child_token();
+        let (agent, handle) = spawn_blocking(move || {
+            let session = storage::session_path(resources.store.dirs(), &topic, &key)?;
+            Ok::<_, TopicError>(Agent::new(AgentOptions {
+                cancel,
+                router: Router::new(),
+                session,
+            }))
+        })
+        .await??;
+        let events = handle.subscribe();
+        let job = tokio::spawn(agent.with_source(self.source.clone()).run());
+        let task = tokio::spawn(forward_session(
+            self.source.events.clone(),
+            id.clone(),
+            events,
+            job,
+        ));
         self.sessions.insert(
             id,
             Session {

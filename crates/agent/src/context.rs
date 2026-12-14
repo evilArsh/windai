@@ -1,7 +1,7 @@
 use crate::block::BlockDelta;
 use crate::tools::{CallOptions, ToolDelta};
 use crate::tree::{NodeId, Phase, Spawn};
-use ai::{Content, Message, Role};
+use ai::{Content, Message, Model, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -15,6 +15,15 @@ pub type PromptChanges = BTreeMap<String, Option<[u8; 32]>>;
 pub struct ModelId {
     pub source: String,
     pub name: String,
+}
+
+impl From<&Model> for ModelId {
+    fn from(model: &Model) -> Self {
+        Self {
+            source: model.source.clone(),
+            name: model.name.clone(),
+        }
+    }
 }
 
 /// A node event, optionally retained in the session log

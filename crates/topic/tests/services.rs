@@ -10,8 +10,9 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 use tokio::time::{sleep, timeout};
-use topic::Allocator;
+use topic::{Allocator, TopicEvent};
 use utils::dirs::AppDirs;
 
 const WAIT: Duration = Duration::from_secs(45);
@@ -65,6 +66,24 @@ async fn until(condition: impl Fn() -> bool) {
     .expect("service state");
 }
 
+async fn wait_ready(events: &mut Receiver<TopicEvent>) {
+    timeout(WAIT, async {
+        loop {
+            if let TopicEvent::Mcp { event } = events.recv().await.unwrap() {
+                assert_eq!(
+                    (event.source.as_str(), event.server.as_str()),
+                    ("demo", "test")
+                );
+                if matches!(event.state, mcp::ServiceState::Ready { .. }) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("ready service");
+}
+
 fn stopped(dir: &Path, label: &str) -> bool {
     OpenOptions::new()
         .read(true)
@@ -88,19 +107,24 @@ async fn main() {
     until(|| server.join("old").exists()).await;
     let other = app.create_topic("other", tmp.path()).await.expect("other");
     owner.disable_mod("demo").await.expect("disable");
-    app.rescan().expect("unchanged");
+    let mut disabled = owner.subscribe().await.expect("disabled topic");
+    let mut enabled = other.subscribe().await.expect("enabled topic");
+    app.rescan().await.expect("unchanged");
     assert!(!stopped(&server, "old"));
     configure(&root, "new");
-    app.load(&root).expect("replace");
+    app.load(&root).await.expect("replace");
     until(|| stopped(&server, "old") && server.join("new").exists()).await;
     assert_eq!(
         fs::read_to_string(server.join("old")).expect("starts"),
         "start\n"
     );
+    wait_ready(&mut enabled).await;
+    assert!(matches!(disabled.try_recv(), Err(TryRecvError::Empty)));
     other.disable_mod("demo").await.expect("last owner");
     until(|| stopped(&server, "new")).await;
     owner.enable_mod("demo").await.expect("enable");
     until(|| fs::read_to_string(server.join("new")).is_ok_and(|s| s == "start\nstart\n")).await;
+    wait_ready(&mut disabled).await;
     app.shutdown().await;
     until(|| stopped(&server, "new")).await;
 }

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -46,7 +46,6 @@ pub struct BoundTool {
     pub tool: ToolDescriptor,
 }
 
-type Observer = dyn Fn(McpEvent) + Send + Sync;
 type ConfigFilter = dyn Fn(&ServerId, &McpConfig) -> bool + Send + Sync;
 
 #[derive(Clone)]
@@ -60,7 +59,7 @@ struct Registry {
     locks: Arc<StartupLocks>,
     options: McpOptions,
     closed: AtomicBool,
-    observe: Arc<Observer>,
+    events: broadcast::Sender<McpEvent>,
 }
 
 struct Slot {
@@ -107,17 +106,21 @@ enum Command {
 }
 
 impl RegistryHandle {
-    pub(crate) fn spawn(options: McpOptions, observe: Arc<Observer>) -> Self {
+    pub(crate) fn spawn(options: McpOptions) -> Self {
         Self {
             filter: None,
             inner: Arc::new(Registry {
                 servers: RwLock::default(),
                 locks: Arc::default(),
                 options,
-                observe,
+                events: broadcast::channel(256).0,
                 closed: AtomicBool::new(false),
             }),
         }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<McpEvent> {
+        self.inner.events.subscribe()
     }
 
     pub fn filtered(
@@ -169,7 +172,7 @@ impl RegistryHandle {
             let worker = Worker {
                 id,
                 registry: Arc::downgrade(&self.inner),
-                observe: self.inner.observe.clone(),
+                events: self.inner.events.clone(),
                 options: self.inner.options.clone(),
                 locks: self.inner.locks.clone(),
                 commands: rx,
@@ -328,7 +331,7 @@ impl RegistryHandle {
 struct Worker {
     id: ServerId,
     registry: Weak<Registry>,
-    observe: Arc<Observer>,
+    events: broadcast::Sender<McpEvent>,
     options: McpOptions,
     locks: Arc<StartupLocks>,
     commands: mpsc::UnboundedReceiver<Command>,
@@ -337,7 +340,7 @@ struct Worker {
 
 impl Worker {
     fn emit(&self, state: ServiceState) {
-        (self.observe)(McpEvent {
+        let _ = self.events.send(McpEvent {
             source: self.id.source.clone(),
             server: self.id.name.clone(),
             state,

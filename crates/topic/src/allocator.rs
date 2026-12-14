@@ -5,9 +5,9 @@ use super::{Result, TopicError, TopicHandle};
 use mcp::McpOptions;
 use module::{ModInfo, ModuleStore};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio_util::sync::CancellationToken;
 use utils::dirs::AppDirs;
 
@@ -30,14 +30,27 @@ impl Allocator {
         self.resources.store.list()
     }
 
-    pub fn load(&mut self, path: impl AsRef<Path>) -> Result<ModInfo> {
-        self.resources.update(false, |store| store.load(path))
+    async fn update<T: Send + 'static>(
+        &mut self,
+        retry_failed: bool,
+        change: impl FnOnce(&ModuleStore) -> module::Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let resources = self.resources.clone();
+        spawn_blocking(move || resources.update(retry_failed, change)).await?
     }
-    pub fn unload(&mut self, name: &str) -> Result<()> {
-        self.resources.update(false, |store| store.unload(name))
+
+    pub async fn load(&mut self, path: impl AsRef<Path>) -> Result<ModInfo> {
+        let path = path.as_ref().to_owned();
+        self.update(false, move |store| store.load(path)).await
     }
-    pub fn rescan(&mut self) -> Result<()> {
-        self.resources.update(true, ModuleStore::rescan)
+
+    pub async fn unload(&mut self, name: &str) -> Result<()> {
+        let name = name.to_owned();
+        self.update(false, move |store| store.unload(&name)).await
+    }
+
+    pub async fn rescan(&mut self) -> Result<()> {
+        self.update(true, ModuleStore::rescan).await
     }
 
     pub async fn create_topic(
@@ -45,28 +58,12 @@ impl Allocator {
         id: &str,
         work_directory: impl AsRef<Path>,
     ) -> Result<TopicHandle> {
-        self.ensure_closed(id).await?;
-        let enabled = self
-            .resources
-            .store
-            .snapshot()
-            .modules()
-            .filter(|(_, loaded)| loaded.default_enabled())
-            .map(|(name, _)| name.to_owned())
-            .collect();
-        let file = TopicFile::create(
-            self.resources.store.dirs(),
-            id.into(),
-            work_directory.as_ref(),
-            enabled,
-        )?;
-        self.start(file)
+        self.start(id, Some(work_directory.as_ref().to_owned()))
+            .await
     }
 
     pub async fn open_topic(&mut self, id: &str) -> Result<TopicHandle> {
-        self.ensure_closed(id).await?;
-        let file = TopicFile::open(self.resources.store.dirs(), id)?;
-        self.start(file)
+        self.start(id, None).await
     }
 
     async fn ensure_closed(&mut self, id: &str) -> Result<()> {
@@ -79,11 +76,30 @@ impl Allocator {
         Ok(())
     }
 
-    fn start(&mut self, file: TopicFile) -> Result<TopicHandle> {
-        let id = file.id.clone();
-        let (topic, handle) = Topic::new(self.resources.clone(), file, self.cancel.child_token())?;
+    async fn start(&mut self, id: &str, directory: Option<PathBuf>) -> Result<TopicHandle> {
+        self.ensure_closed(id).await?;
+        let resources = self.resources.clone();
+        let cancel = self.cancel.child_token();
+        let key = id.to_owned();
+        let (topic, handle) = spawn_blocking(move || {
+            let dirs = resources.store.dirs();
+            let file = if let Some(directory) = directory {
+                let enabled = resources
+                    .store
+                    .snapshot()
+                    .modules()
+                    .filter(|(_, loaded)| loaded.default_enabled())
+                    .map(|(name, _)| name.to_owned())
+                    .collect();
+                TopicFile::create(dirs, key, &directory, enabled)?
+            } else {
+                TopicFile::open(dirs, &key)?
+            };
+            Topic::new(resources, file, cancel)
+        })
+        .await??;
         self.topics
-            .insert(id, (handle.clone(), tokio::spawn(topic.run())));
+            .insert(id.to_owned(), (handle.clone(), tokio::spawn(topic.run())));
         Ok(handle)
     }
 
@@ -105,5 +121,47 @@ impl Allocator {
             }
         }
         self.resources.registry.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Allocator;
+    use ai::{Content, Message, Role};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use tokio::sync::oneshot;
+    use utils::dirs::AppDirs;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_blocked_module_update_does_not_block_an_agent_turn() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = Allocator::open(AppDirs::under(tmp.path()), Default::default()).unwrap();
+        let topic = app.create_topic("work", tmp.path()).await.unwrap();
+        let agent = topic.open_session("draft").await.unwrap();
+        let (started, ready) = oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        let update = app.update(false, move |_| {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5))
+                .expect("agent can run during update");
+            Ok(())
+        });
+        let turn = async {
+            ready.await.unwrap();
+            agent
+                .enqueue(
+                    None,
+                    Message::new(Role::User, vec![Content::new_text("hello")]),
+                )
+                .await
+                .unwrap();
+            assert!(agent.snapshot().await.unwrap()[0].phase().is_done());
+            release.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(update, turn);
+        result.unwrap();
+        app.shutdown().await;
     }
 }

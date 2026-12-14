@@ -1,3 +1,4 @@
+use agent::context::ModelId;
 use agent::error::CoreError;
 use module::ModError;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,9 @@ pub enum TopicError {
 
     #[error("unknown mod {0}")]
     UnknownMod(String),
+
+    #[error("unknown model {0:?}")]
+    UnknownModel(ModelId),
 
     #[error("the session {0} is not open")]
     MissingSession(String),

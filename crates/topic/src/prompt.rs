@@ -1,11 +1,14 @@
 use agent::context::{Contexts, Kind, PromptChanges, PromptSources};
 use agent::handler::PreparedPrompt;
 use module::{Loaded, View};
-use quick_xml::se;
+use quick_xml::{Writer, events::BytesText};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fmt::Display;
+use std::io::{self, Write};
 use std::ptr;
+use std::sync::Arc;
 
 #[derive(Serialize)]
 struct Instruction<'a> {
@@ -29,146 +32,152 @@ struct Skills<'a> {
     skill: Vec<Skill<'a>>,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Action {
-    Added,
-    Modified,
-    Removed,
+struct Fragment {
+    digest: [u8; 32],
+    xml: Vec<u8>,
 }
 
-#[derive(Serialize)]
-struct Module<'a> {
-    #[serde(rename = "@action", skip_serializing_if = "Option::is_none")]
-    action: Option<Action>,
-    #[serde(rename = "@source")]
-    source: &'a str,
-    instructions: Vec<Instruction<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    available_skills: Option<Skills<'a>>,
-}
-
-impl<'a> Module<'a> {
-    fn new(source: &'a str, data: Option<&'a Loaded>, action: Option<Action>) -> Self {
-        let instructions = data
-            .into_iter()
-            .flat_map(|m| &m.prompts)
-            .map(|item| Instruction {
-                id: &item.id,
-                text: &item.content,
-            })
-            .collect();
-        let available_skills = data.filter(|m| !m.skills.is_empty()).map(|m| Skills {
-            skill: m
-                .skills
-                .iter()
-                .map(|s| Skill {
-                    id: &s.name,
-                    name: &s.name,
-                    description: &s.description,
-                    path: &s.path,
-                })
-                .collect(),
-        });
-        Self {
-            action,
-            source,
-            instructions,
-            available_skills,
+impl Fragment {
+    fn new(data: &Loaded) -> Result<Self, quick_xml::SeError> {
+        let mut writer = Writer::new(Vec::new());
+        for prompt in &data.prompts {
+            let instruction = Instruction {
+                id: &prompt.id,
+                text: &prompt.content,
+            };
+            writer.write_serializable("instructions", &instruction)?;
         }
+        if !data.skills.is_empty() {
+            let skills = Skills {
+                skill: data
+                    .skills
+                    .iter()
+                    .map(|s| Skill {
+                        id: &s.name,
+                        name: &s.name,
+                        description: &s.description,
+                        path: &s.path,
+                    })
+                    .collect(),
+            };
+            writer.write_serializable("available_skills", &skills)?;
+        }
+        let xml = writer.into_inner();
+        Ok(Self {
+            digest: Sha256::digest(&xml).into(),
+            xml,
+        })
     }
 }
 
-#[derive(Serialize)]
-enum Document<'a> {
-    #[serde(rename = "resources")]
-    Full {
-        cwd: &'a str,
-        module: Vec<Module<'a>>,
-    },
-    #[serde(rename = "system-reminder")]
-    Delta { module: Vec<Module<'a>> },
+fn xml_error(error: impl Display) {
+    log::error!("cannot serialize resource prompt: {error}");
 }
 
-fn xml(document: Document<'_>) -> Option<String> {
-    match se::to_string(&document) {
-        // XML parsers normalize literal carriage returns to line feeds
-        Ok(text) => Some(text.replace('\r', "&#13;")),
-        Err(error) => {
-            log::error!("cannot serialize resource prompt: {error}");
-            None
-        }
+fn document(
+    root: &str,
+    content: impl FnOnce(&mut Writer<Vec<u8>>) -> io::Result<()>,
+) -> Option<String> {
+    let mut writer = Writer::new(Vec::new());
+    writer
+        .create_element(root)
+        .write_inner_content(content)
+        .map_err(xml_error)
+        .ok()?;
+    String::from_utf8(writer.into_inner())
+        .map_err(xml_error)
+        .ok()
+}
+
+fn write_module(
+    writer: &mut Writer<Vec<u8>>,
+    source: &str,
+    action: Option<&str>,
+    fragment: Option<&Fragment>,
+) -> io::Result<()> {
+    let mut module = writer.create_element("module");
+    if let Some(action) = action {
+        module = module.with_attribute(("action", action));
     }
+    let module = module.with_attribute(("source", source));
+    if let Some(fragment) = fragment.filter(|item| !item.xml.is_empty()) {
+        module.write_inner_content(|writer| writer.get_mut().write_all(&fragment.xml))?;
+    } else {
+        module.write_empty()?;
+    }
+    Ok(())
 }
 
 pub struct Resources {
-    sources: Option<PromptSources>,
+    full: PreparedPrompt,
+    fragments: BTreeMap<String, Arc<Fragment>>,
 }
 
 impl Resources {
-    pub fn new(view: &View, previous: Option<(&View, &Self)>) -> Self {
-        let sources = view
-            .modules()
-            .map(|(source, m)| {
-                if let Some((old, resources)) = previous
-                    && old.get(source).is_some_and(|loaded| ptr::eq(loaded, m))
-                    && let Some(digest) = resources.sources.as_ref().and_then(|map| map.get(source))
-                {
-                    return Some((source.to_owned(), *digest));
+    pub fn new(view: &View, cwd: &str, previous: Option<(&View, &Self)>) -> Option<Self> {
+        let mut fragments = BTreeMap::new();
+        let mut sources = PromptSources::new();
+        for (source, data) in view.modules() {
+            let cached = previous.and_then(|(old, resources)| {
+                if ptr::eq(old.get(source)?, data) {
+                    resources.fragments.get(source).cloned()
+                } else {
+                    None
                 }
-                let module = Module::new(source, Some(m), None);
-                let bytes = serde_json::to_vec(&module)
-                    .map_err(|error| {
-                        log::error!("cannot encode resource digest: {error}");
-                    })
-                    .ok()?;
-                Some((source.to_owned(), Sha256::digest(bytes).into()))
-            })
-            .collect();
-        Self { sources }
+            });
+            let fragment = match cached {
+                Some(fragment) => fragment,
+                None => Arc::new(Fragment::new(data).map_err(xml_error).ok()?),
+            };
+            sources.insert(source.to_owned(), fragment.digest);
+            fragments.insert(source.to_owned(), fragment);
+        }
+        let text = document("resources", |writer| {
+            writer
+                .create_element("cwd")
+                .write_text_content(BytesText::new(cwd))?;
+            for (source, fragment) in &fragments {
+                write_module(writer, source, None, Some(fragment))?;
+            }
+            Ok(())
+        })?;
+        Some(Self {
+            full: PreparedPrompt::Full { text, sources },
+            fragments,
+        })
     }
 
-    pub fn prepare(&self, view: &View, history: &Contexts, cwd: &str) -> Option<PreparedPrompt> {
-        let sources = self.sources.as_ref()?;
+    pub fn prepare(&self, history: &Contexts) -> Option<PreparedPrompt> {
         let Some(previous) = baseline(history) else {
-            let module = view
-                .modules()
-                .map(|(source, m)| Module::new(source, Some(m), None))
-                .collect();
-            return Some(PreparedPrompt::Full {
-                text: xml(Document::Full { cwd, module })?,
-                sources: sources.clone(),
-            });
+            return Some(self.full.clone());
         };
         let mut changes = PromptChanges::new();
-        for (source, digest) in sources {
-            if previous.get(source.as_str()) != Some(digest) {
-                changes.insert(source.clone(), Some(*digest));
+        for (source, fragment) in &self.fragments {
+            if previous.get(source.as_str()) != Some(&fragment.digest) {
+                changes.insert(source.clone(), Some(fragment.digest));
             }
         }
         for source in previous.keys() {
-            if !sources.contains_key(*source) {
+            if !self.fragments.contains_key(*source) {
                 changes.insert((*source).to_owned(), None);
             }
         }
         if changes.is_empty() {
             return None;
         }
-        let module = changes
-            .iter()
-            .map(|(source, digest)| {
-                let action = match (digest, previous.contains_key(source.as_str())) {
-                    (None, _) => Action::Removed,
-                    (Some(_), true) => Action::Modified,
-                    (Some(_), false) => Action::Added,
+        let text = document("system-reminder", |writer| {
+            for source in changes.keys() {
+                let fragment = self.fragments.get(source).map(Arc::as_ref);
+                let action = match fragment {
+                    None => "removed",
+                    Some(_) if previous.contains_key(source.as_str()) => "modified",
+                    Some(_) => "added",
                 };
-                Module::new(source, view.get(source), Some(action))
-            })
-            .collect();
-        Some(PreparedPrompt::Delta {
-            text: xml(Document::Delta { module })?,
-            changes,
-        })
+                write_module(writer, source, Some(action), fragment)?;
+            }
+            Ok(())
+        })?;
+        Some(PreparedPrompt::Delta { text, changes })
     }
 }
 
