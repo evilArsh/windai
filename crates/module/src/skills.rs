@@ -7,13 +7,9 @@ use yaml_rust2::Yaml;
 use yaml_rust2::YamlLoader;
 use yaml_rust2::yaml::Hash;
 
-/// 技能的入口文件
 const SKILL_FILE: &str = "SKILL.md";
-/// 技能名的字符上限
 const NAME_MAX: usize = 64;
-/// 技能描述的字符上限
 const DESCRIPTION_MAX: usize = 1024;
-/// 兼容性说明的字符上限
 const COMPATIBILITY_MAX: usize = 500;
 
 /// Metadata of one skill, read from the frontmatter of its `SKILL.md`.
@@ -53,7 +49,6 @@ enum SkillsError {
     Io(String),
 }
 
-/// 递归扫描技能，遇到含 `SKILL.md` 的目录即取该目录并停止下探
 pub(crate) fn scan(root: &Path, inputs: &mut scan::Inputs) -> Result<Vec<SkillsMeta>> {
     let mut skills = Vec::new();
     walk(root, &mut skills, inputs)?;

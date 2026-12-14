@@ -1,6 +1,6 @@
 use crate::context::{Context, Kind};
 use crate::tools::ToolId;
-use crate::tree::{Node, NodeId, Phase, Spawn};
+use crate::tree::{Node, NodeId, Phase, Spawn, SpawnTarget};
 use std::collections::{BTreeMap, HashSet};
 
 pub fn fold(entries: Vec<Context>) -> Vec<Node> {
@@ -19,9 +19,7 @@ pub fn fold(entries: Vec<Context>) -> Vec<Node> {
                         log::warn!("[log] spawn of node {id} without parent {parent_id}");
                         continue;
                     };
-                    if data.as_ref().is_some_and(Spawn::is_call) {
-                        node.set_anchor(parent.anchor().map(str::to_owned));
-                    }
+                    node.set_anchor(entry.parent_id.filter(|id| anchors.contains(id)));
                     parent.push_child(id);
                 }
                 node.set_spawn(data.map(consumed));
@@ -81,9 +79,6 @@ pub fn fold(entries: Vec<Context>) -> Vec<Node> {
                 {
                     continue;
                 }
-                if node.spawn().is_some_and(Spawn::is_call) && data.role.is_assistant() {
-                    node.set_anchor(entry.parent_id.clone());
-                }
                 node.push_context(entry);
             }
             _ => (),
@@ -99,17 +94,12 @@ pub fn fold(entries: Vec<Context>) -> Vec<Node> {
 }
 
 fn consumed(mut spawn: Spawn) -> Spawn {
-    match &mut spawn {
-        Spawn::ModelRun(run) => {
-            run.input.clear();
-            run.fork = false;
-        }
-        Spawn::ToolCall(call) => {
-            call.call_params = None;
-            call.fork = false;
-            call.suspended = false;
-        }
+    match &mut spawn.target {
+        SpawnTarget::Model { input, .. } => input.clear(),
+        SpawnTarget::Tool { params, .. } => *params = None,
     }
+    spawn.options.fork = false;
+    spawn.options.approval = false;
     spawn
 }
 
@@ -128,7 +118,8 @@ fn settle(node: &mut Node) {
 mod tests {
     use super::fold;
     use crate::context::{Context, StopReason};
-    use crate::tree::{ModelRun, Phase, Spawn, ToolCall};
+    use crate::tools::{CallOptions, Mode};
+    use crate::tree::{Phase, Spawn, SpawnTarget};
     use ai::{Content, Message, Role};
     use serde_json::json;
 
@@ -177,36 +168,44 @@ mod tests {
 
     #[test]
     fn recovered_spawns_keep_routing_metadata_and_consume_one_time_inputs() {
-        let model = Spawn::ModelRun(ModelRun {
+        let options = CallOptions {
+            mode: Mode::Background,
+            fork: true,
+            approval: true,
+        };
+        let model = Spawn {
             tool: "model".into(),
-            call_id: Some("run".into()),
-            detached: true,
-            input: vec![Content::new_text("input")],
-            fork: true,
-        });
-        let tool = Spawn::ToolCall(ToolCall {
+            options,
+            target: SpawnTarget::Model {
+                call_id: Some("run".into()),
+                input: vec![Content::new_text("input")],
+            },
+        };
+        let tool = Spawn {
             tool: "tool".into(),
-            call_id: "call".into(),
-            call_params: Some(json!({"x": 1})),
-            fork: true,
-            detached: true,
-            suspended: true,
-        });
+            options,
+            target: SpawnTarget::Tool {
+                call_id: "call".into(),
+                params: Some(json!({"x": 1})),
+            },
+        };
         let nodes = fold(vec![
             Context::spawn(1, None, Some(model)),
             Context::spawn(2, Some(1), Some(tool)),
         ]);
         let model = nodes[0].spawn().unwrap();
         let tool = nodes[1].spawn().unwrap();
-        assert!(matches!(model, Spawn::ModelRun(run) if run.input.is_empty()));
-        assert!(
-            matches!(tool, Spawn::ToolCall(call) if call.call_params.is_none() && !call.suspended)
-        );
+        assert!(matches!(&model.target, SpawnTarget::Model { input, .. } if input.is_empty()));
+        assert!(matches!(
+            tool.target,
+            SpawnTarget::Tool { params: None, .. }
+        ));
         for (spawn, name, id) in [(model, "model", "run"), (tool, "tool", "call")] {
             assert_eq!(spawn.tool(), name);
             assert_eq!(spawn.call_id(), Some(id));
             assert!(spawn.is_detached());
-            assert!(!spawn.need_fork());
+            assert!(!spawn.options.fork);
+            assert!(!spawn.options.approval);
         }
     }
 

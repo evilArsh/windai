@@ -1,8 +1,10 @@
 use super::builtin;
-use super::connector::{CallOutcome, Connection, ToolDescriptor};
+use super::connector::{CallEvent, CallOutcome, Connection, Inflight, ToolDescriptor};
 use super::error::{McpError, Result};
 use super::runner::{self, LaunchPlan};
 use crate::{BUILTIN_SOURCE, McpConfig, McpDefinition, McpOptions, ServerId};
+use async_stream::stream;
+use futures::stream::{BoxStream, StreamExt};
 use rmcp::ServerHandler;
 use serde::Serialize;
 use serde_json::Value;
@@ -131,13 +133,11 @@ impl RegistryHandle {
         }
     }
 
-    /// 仅检查配置，避免无关主题的操作触发失败服务重试
     pub fn matches(&self, id: &ServerId, config: &McpConfig) -> bool {
         matches!(self.read().get(id).and_then(|slot| slot.target.as_ref()),
             Some(Target::Mod(current)) if current.as_ref() == config)
     }
 
-    /// 返回是否已提交新的启动命令
     pub fn acquire(&self, definition: McpDefinition) -> bool {
         if definition.source == BUILTIN_SOURCE {
             return false;
@@ -242,6 +242,43 @@ impl RegistryHandle {
         cancel: CancellationToken,
         deadline: Instant,
     ) -> CallOutcome {
+        let mut stream = self.call_stream(source, server, tool, arguments, cancel, deadline);
+        while let Some(event) = stream.next().await {
+            if let CallEvent::Finish(result) = event {
+                return result;
+            }
+        }
+        CallOutcome::Failed("MCP stream ended without a result".into())
+    }
+
+    pub fn call_stream<'a>(
+        &'a self,
+        source: &'a str,
+        server: &'a str,
+        tool: &'a str,
+        arguments: Value,
+        cancel: CancellationToken,
+        deadline: Instant,
+    ) -> BoxStream<'a, CallEvent> {
+        Box::pin(stream! {
+            match self.select_tool(source, server, tool) {
+                Ok(permit) => {
+                    let mut events = permit.stream(tool, arguments, cancel, deadline);
+                    while let Some(event) = events.next().await {
+                        yield event;
+                    }
+                }
+                Err(message) => yield CallEvent::Finish(CallOutcome::Failed(message.into())),
+            }
+        })
+    }
+
+    fn select_tool(
+        &self,
+        source: &str,
+        server: &str,
+        tool: &str,
+    ) -> std::result::Result<Inflight, &'static str> {
         let id = ServerId::new(source, server);
         let selected = {
             let slots = self.read();
@@ -257,12 +294,12 @@ impl RegistryHandle {
             })
         };
         let Some((target, permit)) = selected else {
-            return CallOutcome::Failed("MCP tool unavailable".into());
+            return Err("MCP tool unavailable");
         };
         if !self.visible(&id, &target) {
-            return CallOutcome::Failed("MCP service disabled".into());
+            return Err("MCP service disabled");
         }
-        permit.call(tool, arguments, cancel, deadline).await
+        Ok(permit)
     }
 
     pub async fn shutdown(&self) {
@@ -315,7 +352,6 @@ impl Worker {
         let Some(slot) = slots.get_mut(&self.id) else {
             return false;
         };
-        // 写入目标和入队共用注册表锁，等待中的替换或释放使本次结果失效
         if slot.target.is_none() || !self.commands.is_empty() {
             return false;
         }
@@ -428,7 +464,6 @@ impl Worker {
                     let _ = reply.send(self.install(started).await);
                 }
                 Some(Command::Release) => {
-                    // 先通知再移除槽位，立即重开的同名服务仍由当前任务串行处理
                     self.emit(ServiceState::Removed);
                     let Some(registry) = self.registry.upgrade() else {
                         return;

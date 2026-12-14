@@ -12,7 +12,6 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use utils::dirs::AppDirs;
 
-/// 独占应用目录，串行发布资源并管理主题任务
 pub struct Allocator {
     resources: Arc<Coordinator>,
     cancel: CancellationToken,

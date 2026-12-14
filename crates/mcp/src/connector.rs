@@ -2,16 +2,21 @@ use crate::McpOptions;
 use crate::error::{McpError, Result};
 use crate::runner::LaunchPlan;
 use crate::{McpConfig, McpDefinition};
+use async_stream::stream;
+use futures::FutureExt;
+use futures::stream::{BoxStream, StreamExt};
 use process_wrap::tokio::CommandWrap;
 #[cfg(unix)]
 use process_wrap::tokio::ProcessGroup;
+use rmcp::handler::client::progress::ProgressDispatcher;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ProtocolVersion, SubscriptionFilter,
-    Tool,
+    CallToolRequestParams, CallToolResult, CancelledNotificationParam, ClientRequest,
+    ProgressNotificationParam, ProtocolVersion, Request, RequestId, ServerResult,
+    SubscriptionFilter, Tool,
 };
 use rmcp::service::{
-    ClientLifecycleMode, ClientServiceExt, DynService, NotificationContext, Peer, RunningService,
-    RunningServiceCancellationToken,
+    ClientLifecycleMode, ClientServiceExt, DynService, NotificationContext, Peer,
+    PeerRequestOptions, RunningService, RunningServiceCancellationToken,
 };
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransport;
 use rmcp::transport::{IntoTransport, TokioChildProcess};
@@ -19,6 +24,7 @@ use rmcp::{ClientHandler, RoleClient, ServiceExt};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::pin::pin;
 use std::process::Stdio;
 use std::sync::Arc;
 #[cfg(unix)]
@@ -26,9 +32,11 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::process::{ChildStderr, Command};
+use tokio::runtime::Handle;
 use tokio::sync::{Mutex, Notify};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, yield_now};
 use tokio::time::Instant;
+use tokio::time::{sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 type Client = RunningService<RoleClient, Box<dyn DynService<RoleClient>>>;
@@ -40,7 +48,7 @@ fn payload_of(result: CallToolResult) -> std::result::Result<Value, serde_json::
     }
 }
 
-/// stderr 单行保留的字节数
+/// Maximum bytes retained per stderr line
 const STDERR_LINE_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -66,7 +74,49 @@ pub enum CallOutcome {
     Failed(String),
 }
 
+#[derive(Debug, PartialEq)]
+pub enum CallEvent {
+    Progress {
+        progress: f64,
+        total: Option<f64>,
+        message: Option<String>,
+    },
+    Finish(CallOutcome),
+}
+
+impl From<ProgressNotificationParam> for CallEvent {
+    fn from(update: ProgressNotificationParam) -> Self {
+        Self::Progress {
+            progress: update.progress,
+            total: update.total,
+            message: update.message,
+        }
+    }
+}
+
+/// Best-effort cancellation of an outstanding request on drop
+struct Pending {
+    peer: Peer<RoleClient>,
+    id: Option<RequestId>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take()
+            && let Ok(runtime) = Handle::try_current()
+        {
+            let peer = self.peer.clone();
+            runtime.spawn(async move {
+                let _ = peer
+                    .notify_cancelled(CancelledNotificationParam::new(Some(id), None))
+                    .await;
+            });
+        }
+    }
+}
+
 pub struct Connection {
+    progress: ProgressDispatcher,
     peer: Peer<RoleClient>,
     service: Mutex<Option<(RunningServiceCancellationToken, JoinHandle<()>)>>,
     pub(crate) disconnected: CancellationToken,
@@ -74,7 +124,7 @@ pub struct Connection {
     closed: AtomicBool,
     inflight: AtomicUsize,
     idle: Notify,
-    /// 进程组 id，0 表示没有子进程
+    /// Zero when no child process group is registered
     #[cfg(unix)]
     pgid: AtomicU32,
     #[cfg(unix)]
@@ -84,36 +134,92 @@ pub struct Connection {
 pub(crate) struct Inflight(Arc<Connection>);
 
 impl Inflight {
-    pub(crate) async fn call(
+    pub(crate) fn stream(
         self,
         tool: &str,
         arguments: Value,
         cancel: CancellationToken,
         deadline: Instant,
-    ) -> CallOutcome {
-        let Value::Object(arguments) = arguments else {
-            return CallOutcome::Failed("the tool arguments must be a json object".to_owned());
-        };
-        let params = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
-        let response = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return CallOutcome::Failed("the call was cancelled".to_owned()),
-            result = tokio::time::timeout_at(deadline, self.0.peer.call_tool_once(params)) => result,
-        };
-        let response = match response {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => return CallOutcome::Failed(error.to_string()),
-            Err(_) => return CallOutcome::Failed("the operation timed out".to_owned()),
-        };
-        match response {
-            CallToolResponse::Complete(result) => match payload_of(result) {
-                Ok(value) => CallOutcome::Ok(value),
-                Err(error) => {
-                    CallOutcome::Failed(format!("cannot serialize the tool result: {error}"))
+    ) -> BoxStream<'static, CallEvent> {
+        let tool = tool.to_owned();
+        Box::pin(stream! {
+            let Value::Object(arguments) = arguments else {
+                drop(self);
+                yield CallEvent::Finish(CallOutcome::Failed("the tool arguments must be a json object".into()));
+                return;
+            };
+            let params = CallToolRequestParams::new(tool).with_arguments(arguments);
+            let request = ClientRequest::CallToolRequest(Request::new(params));
+            let send = self.0.peer.send_cancellable_request(request, PeerRequestOptions::no_options());
+            let handle = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err("the call was cancelled".to_owned()),
+                sent = timeout_at(deadline,send) => match sent {
+                    Ok(result) => result.map_err(|e| e.to_string()),
+                    Err(_) => Err("the operation timed out".to_owned()),
                 }
-            },
-            _ => CallOutcome::Failed("the server returned an unsupported tool response".to_owned()),
+            };
+            let handle = match handle {
+                Ok(handle) => handle,
+                Err(error) => {
+                    drop(self);
+                    yield CallEvent::Finish(CallOutcome::Failed(error));
+                    return;
+                }
+            };
+            let mut pending = Pending { peer: self.0.peer.clone(), id: Some(handle.id.clone()) };
+            let mut progress = self.0.progress.subscribe(handle.progress_token.clone()).await;
+            let mut response = pin!(handle.await_response());
+            let outcome = loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break CallOutcome::Failed("the call was cancelled".into()),
+                    _ = sleep_until(deadline) => break CallOutcome::Failed("the operation timed out".into()),
+                    result = &mut response => {
+                        pending.id = None;
+                        break match result {
+                            Ok(result) => tool_outcome(result),
+                            Err(error) => CallOutcome::Failed(error.to_string()),
+                        };
+                    }
+                    Some(update) = progress.next() => {
+                        yield CallEvent::from(update);
+                    }
+                }
+            };
+            drop(self);
+            if pending.id.is_none() {
+                // rmcp dispatches progress notifications in separate tasks
+                yield_now().await;
+                // Drain at most one subscription buffer before yielding the result
+                for _ in 0..16 {
+                    let Some(Some(update)) = progress.next().now_or_never() else { break };
+                    yield CallEvent::from(update);
+                }
+            }
+            drop(progress);
+            drop(pending);
+            yield CallEvent::Finish(outcome);
+        })
+    }
+}
+
+fn tool_outcome(response: ServerResult) -> CallOutcome {
+    let result = match response {
+        ServerResult::CallToolResult(result) => result,
+        ServerResult::EmptyResult(_) | ServerResult::TaskAckResult(_) => CallToolResult::default(),
+        ServerResult::CustomResult(custom)
+            if custom.0.as_object().is_some_and(|obj| {
+                obj.len() == 1 && obj.get("_meta").is_some_and(Value::is_object)
+            }) =>
+        {
+            CallToolResult::default()
         }
+        _ => return CallOutcome::Failed("the server returned an unsupported tool response".into()),
+    };
+    match payload_of(result) {
+        Ok(value) => CallOutcome::Ok(value),
+        Err(error) => CallOutcome::Failed(format!("cannot serialize the tool result: {error}")),
     }
 }
 
@@ -218,7 +324,7 @@ impl Connection {
         if pgid == 0 || self.group_killed.swap(true, Ordering::SeqCst) {
             return;
         }
-        // SAFETY: kill 只接收整数进程组 id，不涉及指针
+        // SAFETY: `kill` takes only an integer process group ID and signal number
         unsafe {
             libc::kill(-(pgid as i32), libc::SIGKILL);
         }
@@ -236,7 +342,7 @@ impl Connection {
         }
     }
 
-    fn new(client: Client, changed: Arc<Notify>) -> Self {
+    fn new(client: Client, changed: Arc<Notify>, progress: ProgressDispatcher) -> Self {
         let peer = client.peer().clone();
         let cancel = client.cancellation_token();
         let disconnected = CancellationToken::new();
@@ -262,6 +368,7 @@ impl Connection {
         });
         Self {
             peer,
+            progress,
             service: Mutex::new(Some((cancel, task))),
             disconnected,
             changed,
@@ -286,11 +393,22 @@ impl Drop for Connection {
     }
 }
 
-struct Notifications(Arc<Notify>);
+struct Notifications {
+    changed: Arc<Notify>,
+    progress: ProgressDispatcher,
+}
 
 impl ClientHandler for Notifications {
     async fn on_tool_list_changed(&self, _: NotificationContext<RoleClient>) {
-        self.0.notify_one();
+        self.changed.notify_one();
+    }
+
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _: NotificationContext<RoleClient>,
+    ) {
+        self.progress.handle_notification(params).await;
     }
 }
 
@@ -300,20 +418,23 @@ where
     E: std::error::Error + Send + Sync + 'static,
 {
     let changed = Arc::new(Notify::new());
+    let progress = ProgressDispatcher::new();
     let started = tokio::time::timeout(
         options.connect_timeout,
-        Notifications(changed.clone())
-            .into_dyn()
-            .serve_with_lifecycle(transport, lifecycle()),
+        Notifications {
+            changed: changed.clone(),
+            progress: progress.clone(),
+        }
+        .into_dyn()
+        .serve_with_lifecycle(transport, lifecycle()),
     );
     match started.await {
-        Ok(Ok(client)) => Ok(Arc::new(Connection::new(client, changed))),
+        Ok(Ok(client)) => Ok(Arc::new(Connection::new(client, changed, progress))),
         Ok(Err(error)) => Err(McpError::Connect(error.to_string())),
         Err(_) => Err(McpError::Timeout),
     }
 }
 
-/// 优先协商最新协议，对旧服务端回退到 initialize
 fn lifecycle() -> ClientLifecycleMode {
     ClientLifecycleMode::Auto {
         preferred_versions: vec![ProtocolVersion::LATEST],
@@ -326,7 +447,7 @@ fn command(plan: &LaunchPlan, env: &BTreeMap<String, String>) -> CommandWrap {
     command
         .args(&plan.args)
         .current_dir(&plan.cwd)
-        // TODO: 沙箱化后恢复环境隔离
+        // TODO: Clear the inherited environment once the child runs in a sandbox
         // .env_clear()
         .kill_on_drop(true);
     for (key, value) in env {
@@ -351,7 +472,6 @@ where
     tokio::spawn(drain_reader(stderr, log));
 }
 
-/// 单行最多保留 STDERR_LINE_LIMIT 字节，超出部分丢弃
 async fn drain_reader<R, F>(reader: R, log: F)
 where
     R: AsyncRead + Unpin,
@@ -399,8 +519,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{CallOutcome, STDERR_LINE_LIMIT, ToolDescriptor, drain_reader, payload_of};
+    use super::{
+        CallEvent, CallOutcome, STDERR_LINE_LIMIT, ToolDescriptor, drain_reader, payload_of,
+    };
     use crate::builtin;
+    use futures::StreamExt;
+    use rmcp::model::ProgressNotificationParam;
     use rmcp::model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Tool,
     };
@@ -410,7 +534,114 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
+    use tokio::sync::mpsc;
     use tokio::time::{Instant, timeout};
+
+    struct Reporting(mpsc::Sender<String>);
+
+    impl ServerHandler for Reporting {
+        async fn call_tool(
+            &self,
+            params: CallToolRequestParams,
+            ctx: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            let token = ctx.meta.get_progress_token().expect("progress token");
+            ctx.peer
+                .notify_progress(
+                    ProgressNotificationParam::new(token, 1.0)
+                        .with_total(2.0)
+                        .with_message(params.name.to_string()),
+                )
+                .await
+                .expect("notify");
+            if params.name == "fast" {
+                ctx.peer
+                    .notify_progress(ProgressNotificationParam::new(
+                        ctx.meta.get_progress_token().expect("token"),
+                        2.0,
+                    ))
+                    .await
+                    .expect("last update");
+                return Ok(CallToolResult::structured(json!({"done":true})).into());
+            }
+            ctx.ct.cancelled().await;
+            self.0
+                .send(params.name.into_owned())
+                .await
+                .expect("report cancellation");
+            Ok(CallToolResult::structured(json!({})).into())
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_progress_is_scoped_and_dropping_a_call_cancels_it() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let (connection, server) = builtin::connect(Reporting(tx), &Default::default())
+            .await
+            .expect("service");
+        let wait = Duration::from_secs(5);
+        let start = |name| {
+            connection
+                .enter()
+                .stream(name, json!({}), Default::default(), Instant::now() + wait)
+        };
+        let mut a = start("first");
+        let mut b = start("second");
+        let (one, two) = timeout(wait, async { tokio::join!(a.next(), b.next()) })
+            .await
+            .expect("both ready");
+        for (event, name) in [(one, "first"), (two, "second")] {
+            assert!(
+                matches!(event,Some(CallEvent::Progress {progress:1.0,total:Some(2.0),message:Some(msg)}) if msg==name)
+            );
+        }
+        drop(a);
+        assert_eq!(
+            timeout(wait, rx.recv())
+                .await
+                .expect("cancel first")
+                .as_deref(),
+            Some("first")
+        );
+        drop(b);
+        assert_eq!(
+            timeout(wait, rx.recv())
+                .await
+                .expect("cancel second")
+                .as_deref(),
+            Some("second")
+        );
+        connection.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn queued_progress_precedes_the_final_result() {
+        let (tx, _) = mpsc::channel(1);
+        let (connection, server) = builtin::connect(Reporting(tx), &Default::default())
+            .await
+            .expect("service");
+        let mut stream = connection.enter().stream(
+            "fast",
+            json!({}),
+            Default::default(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        let mut seen = Vec::new();
+        while let Some(event) = stream.next().await {
+            match event {
+                CallEvent::Progress { progress, .. } => seen.push(progress),
+                CallEvent::Finish(result) => {
+                    assert_eq!(result, CallOutcome::Ok(json!({"done":true})));
+                    break;
+                }
+            }
+        }
+        assert_eq!(seen, [1.0, 2.0]);
+        drop(stream);
+        connection.close().await;
+        server.abort();
+    }
 
     struct Echo;
 
@@ -438,15 +669,17 @@ mod tests {
             () = tokio::task::yield_now() => (),
         }
         assert!(!connection.ready());
-        let reply = permit
-            .call(
-                "echo",
-                json!({}),
-                Default::default(),
-                Instant::now() + Duration::from_secs(5),
-            )
-            .await;
-        assert_eq!(reply, CallOutcome::Ok(json!({"ok":true})));
+        let mut stream = permit.stream(
+            "echo",
+            json!({}),
+            Default::default(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        let reply = stream.next().await;
+        assert_eq!(
+            reply,
+            Some(CallEvent::Finish(CallOutcome::Ok(json!({"ok":true}))))
+        );
         timeout(Duration::from_secs(5), closing)
             .await
             .expect("drained");

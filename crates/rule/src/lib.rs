@@ -20,7 +20,7 @@ impl EvalContext {
         Self { vars: Map::new() }
     }
 
-    /// 键按字面量存入，因此含 `.` 的键用 `get` 取不到。
+    /// Dots are literal in stored keys but separate path segments on lookup
     pub fn with(mut self, key: &str, value: impl Into<Value>) -> Self {
         self.vars.insert(key.to_string(), value.into());
         self

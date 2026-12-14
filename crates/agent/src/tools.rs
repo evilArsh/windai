@@ -1,21 +1,22 @@
-use super::error::Result;
-use super::tree::NodeId;
+mod host;
+mod options;
+
 use ai::{Content, FunctionTool, Model, Tools};
-use async_trait::async_trait;
-use schemars::{Schema, schema_for};
-use serde::{Deserialize, Serialize};
+pub use host::*;
+pub use options::{CallOptions, Capability, Mode, ToolArg, ToolCapabilities};
+use schemars::Schema;
 use serde_json::{Value, json};
-use std::sync::LazyLock;
-use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
+use std::sync::{Arc, LazyLock};
 use utils::name::is_name;
+
+pub fn hosts() -> Vec<Arc<dyn ToolHost>> {
+    Vec::new()
+}
 
 pub(crate) const MODEL_SOURCE: &str = "agent";
 pub(crate) const MODEL_SERVER: &str = "model";
 
 pub(crate) const NAME_MAX: usize = 64;
-
-static COMMON_SCHEMA: LazyLock<Schema> = LazyLock::new(|| schema_for!(ToolArg));
 
 static INPUT_SCHEMA: LazyLock<Schema> = LazyLock::new(Content::input_schema);
 
@@ -29,27 +30,6 @@ pub(crate) fn escape(part: &str) -> String {
 
 fn unescape(part: &str) -> String {
     part.replace(DOT_ESCAPE, ".")
-}
-
-pub struct CallCtx {
-    pub node: NodeId,
-    pub call_id: String,
-    pub cancel: CancellationToken,
-    pub deadline: Instant,
-}
-
-#[async_trait]
-pub trait ToolHost: Send + Sync {
-    fn source(&self) -> &str;
-    fn list_tools(&self) -> Vec<Tool>;
-    async fn call(
-        &self,
-        source: &str,
-        server_name: &str,
-        tool_name: &str,
-        arguments: Value,
-        ctx: CallCtx,
-    ) -> Result<Value>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -125,33 +105,6 @@ impl ToolId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Tool {
-    pub source: String,
-    pub server_name: String,
-    pub tool_name: String,
-    pub description: String,
-    pub input: Option<Schema>,
-    /// Whether the model may choose the run mode
-    ///
-    /// When enabled the call may run sync or in background, when disabled or unset it runs sync
-    pub mode: bool,
-    /// Whether the model may inherit the parent context
-    ///
-    /// When enabled the parent context may be copied, when disabled or unset it is not copied
-    pub fork: bool,
-    /// Whether the model may request approval for this call
-    ///
-    /// When enabled approval may be requested, when not requested or explicitly false the call runs directly
-    pub approval: bool,
-}
-
-impl Tool {
-    pub fn matches(&self, source: &str, server_name: &str, tool_name: &str) -> bool {
-        self.source == source && self.server_name == server_name && self.tool_name == tool_name
-    }
-}
-
 pub(crate) fn tool_of(model: &Model) -> Tool {
     let mut input = INPUT_SCHEMA.clone();
     input.insert("minItems".into(), Value::from(1));
@@ -161,97 +114,35 @@ pub(crate) fn tool_of(model: &Model) -> Tool {
         tool_name: model.name.clone(),
         description: model.description.clone(),
         input: Some(input),
-        mode: true,
-        fork: true,
-        approval: true,
+        capabilities: ToolCapabilities::MODEL,
     }
 }
 
 pub(crate) fn declaration(name: String, tool: &Tool) -> Tools {
-    let mut schema = COMMON_SCHEMA.clone();
-    if let Some(properties) = schema
-        .pointer_mut("/properties")
-        .and_then(Value::as_object_mut)
-    {
-        let params = match &tool.input {
-            Some(input) => {
-                let mut input = input.clone();
-                if let Some(object) = input.as_object_mut() {
-                    object
-                        .entry("$id")
-                        .or_insert_with(|| json!("urn:windai:tool-input"));
-                }
-                input.to_value()
+    let params = match &tool.input {
+        Some(input) => {
+            let mut input = input.clone();
+            if let Some(object) = input.as_object_mut() {
+                object
+                    .entry("$id")
+                    .or_insert_with(|| json!("urn:windai:tool-input"));
             }
-            None => json!({}),
-        };
-        properties.insert("params".to_owned(), params);
-        if !tool.mode {
-            properties.remove("mode");
+            input.to_value()
         }
-        if !tool.fork {
-            properties.remove("fork");
-        }
-        if !tool.approval {
-            properties.remove("approval");
-        }
+        None => json!({}),
+    };
+    let mut schema = json!({
+        "type": "object",
+        "properties": { "params": params },
+        "required": ["params"],
+        "additionalProperties": false,
+    });
+    if tool.capabilities != ToolCapabilities::NONE {
+        schema["properties"]["options"] = CallOptions::schema(tool.capabilities);
     }
-    schema.insert("required".to_string(), json!(["params"]));
     Tools::Function(FunctionTool {
         name,
         description: Some(tool.description.clone()),
-        parameters: Some(schema.as_value().clone()),
+        parameters: Some(schema),
     })
-}
-
-/// How the tool call runs
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Serialize,
-    Deserialize,
-    PartialEq,
-    Eq,
-    Default,
-    strum::AsRefStr,
-    strum::EnumString,
-    schemars::JsonSchema,
-)]
-#[strum(serialize_all = "snake_case")]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    /// Execute the tool call synchronously.
-    #[default]
-    Sync,
-    /// Execute the tool call in the background (non-blocking).
-    Background,
-}
-
-impl Mode {
-    pub fn is_sync(&self) -> bool {
-        matches!(self, Mode::Sync)
-    }
-    pub fn is_background(&self) -> bool {
-        matches!(self, Mode::Background)
-    }
-}
-
-/// Arguments of one tool call
-#[derive(Debug, Default, Clone, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ToolArg {
-    /// Wait for the result (sync) or keep going and read the result in the future (background).
-    #[serde(default)]
-    #[schemars(with = "Mode")]
-    pub mode: Option<Mode>,
-    pub params: Value,
-    /// Run the task on its own copy of the current conversation.
-    #[serde(default)]
-    #[schemars(with = "bool")]
-    pub fork: Option<bool>,
-    /// Set to true when this call needs human approval before execution; omit otherwise.
-    #[serde(default)]
-    #[schemars(with = "bool")]
-    pub approval: Option<bool>,
 }

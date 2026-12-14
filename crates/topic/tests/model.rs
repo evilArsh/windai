@@ -124,7 +124,9 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
     fs::write(tmp.path().join("example.txt"), "workspace-text").expect("workspace");
     let mut app = Allocator::open(dirs.clone(), Default::default()).expect("allocator");
     assert_eq!(app.snapshot().models().count(), 2);
-    let topic = app.create_topic("work", tmp.path()).await.expect("topic");
+    let work = tmp.path().join("A2");
+    fs::create_dir(&work).expect("topic directory");
+    let topic = app.create_topic("work", &work).await.expect("topic");
     let agent = topic.open_session("draft").await.expect("agent");
     let mut events = agent.subscribe();
     agent.enqueue(None, task("first")).await.expect("task");
@@ -135,7 +137,14 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
         initial["messages"][0]["content"]
             .as_str()
             .expect("prompt")
-            .contains("A1")
+            .contains(">A1</instructions>")
+    );
+    let cwd = format!("<cwd>{}</cwd>", topic.state().work_directory().display());
+    assert!(
+        initial["messages"][0]["content"]
+            .as_str()
+            .expect("system")
+            .contains(&cwd)
     );
     assert_eq!(initial["messages"][1]["content"], "first");
     assert!(!initial.to_string().contains("prompt_meta"));
@@ -144,7 +153,7 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
         vec![call(
             "read",
             "fs_m__builtin_m_fs_m_read",
-            json!({"params":{"path":"example.txt"},"approval":true}),
+            json!({"params":{"path":tmp.path().join("example.txt")},"options":{"approval":true}}),
         )],
     )
     .await;
@@ -179,19 +188,20 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
     assert_eq!(continued["temperature"], 0.3);
     let messages = &continued["messages"];
     assert_eq!(messages.as_array().expect("messages").len(), 4);
+    assert_eq!(messages[0], initial["messages"][0]);
     assert!(
         messages[3]["content"]
             .as_str()
             .expect("result")
             .contains("workspace-text")
     );
-    assert!(!messages.to_string().contains("A2"));
+    assert!(!messages.to_string().contains(">A2</instructions>"));
     reply(
         socket,
         vec![call(
             "skills",
             "skills_m__builtin_m_skills_m_list",
-            json!({"params":{},"approval":true}),
+            json!({"params":{},"options":{"approval":true}}),
         )],
     )
     .await;
@@ -205,7 +215,11 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
         .expect("approve");
     let (socket, fallback) = request(&listener, "replacement-key").await;
     assert_eq!(fallback["temperature"], 0.9);
-    assert!(!fallback["messages"].to_string().contains("A2"));
+    assert!(
+        !fallback["messages"]
+            .to_string()
+            .contains(">A2</instructions>")
+    );
     model(&dirs, &listener, "one", "restored-key", 0.5);
     app.rescan().expect("restore original");
     reply(socket, vec![]).await;
@@ -220,14 +234,14 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
         content[0]["text"]
             .as_str()
             .expect("reminder")
-            .contains("A2")
+            .contains(">A2</instructions>")
     );
     assert_eq!(content[1]["text"], "queued");
     let child = |id: &str, fork: bool| {
         call(
             id,
             "agent_m_two_m_model_m_chat",
-            json!({"fork":fork,"params":[Content::new_text(id)]}),
+            json!({"options":{"fork":fork},"params":[Content::new_text(id)]}),
         )
     };
     reply(socket, vec![child("fork", true), child("fresh", false)]).await;
@@ -236,13 +250,21 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
         let (socket, body) = request(&listener, "replacement-key").await;
         let messages = body["messages"].as_array().expect("history");
         sizes.push(messages.len());
+        assert_eq!(
+            messages[0]["content"]
+                .as_str()
+                .expect("system")
+                .matches(&cwd)
+                .count(),
+            1
+        );
         assert!(!body["messages"].to_string().contains("queued"));
         if messages.len() == 2 {
             assert!(
                 messages[0]["content"]
                     .as_str()
                     .expect("full")
-                    .contains("A2")
+                    .contains(">A2</instructions>")
             );
             assert_eq!(messages[1]["content"], "fresh");
         } else {
@@ -250,13 +272,13 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
                 messages[0]["content"]
                     .as_str()
                     .expect("inherited")
-                    .contains("A1")
+                    .contains(">A1</instructions>")
             );
             assert!(
                 messages[7]["content"][0]["text"]
                     .as_str()
                     .expect("delta")
-                    .contains("A2")
+                    .contains(">A2</instructions>")
             );
             assert_eq!(messages[7]["content"][1]["text"], "fork");
         }
@@ -379,4 +401,158 @@ async fn provider_failures_do_not_expose_response_bodies_in_events_or_history() 
     let history = fs::read_to_string(dirs.session_file("work", "draft")).expect("log");
     assert!(history.contains("401"));
     assert!(!history.contains("private-key"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_output_is_live_only_and_resubscription_follows_the_job() {
+    client::get().expect("HTTP client");
+    let tmp = TempDir::new().expect("temp");
+    let dirs = AppDirs::under(tmp.path());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("listen");
+    model(&dirs, &listener, "one", "local", 0.1);
+    let mut app = Allocator::open(dirs.clone(), Default::default()).expect("allocator");
+    let topic = app.create_topic("work", tmp.path()).await.expect("topic");
+    let agent = topic.open_session("live").await.expect("session");
+    let mut events = agent.subscribe();
+    agent.enqueue(None, task("run")).await.expect("task");
+    let (socket, _) = request(&listener, "local").await;
+    let args = json!({"params": {
+        "command": "/bin/sh",
+        "cwd": tmp.path(),
+        "args": ["-c", "printf 'tick\\r' >&2; while [ ! -e release ]; do sleep 0.03; done; printf done"]
+    }});
+    reply(
+        socket,
+        vec![call("live-id", "fs_m__builtin_m_fs_m_exec", args)],
+    )
+    .await;
+    let tick = event(
+        &mut events,
+        |e| matches!(&e.data, Kind::ToolDelta{call_id,..} if call_id=="live-id"),
+    )
+    .await;
+    let mut sub = topic.subscribe_session("live").await.expect("live");
+    let state = serde_json::to_value(sub.recv().await.expect("snapshot")).expect("wire");
+    let session = &state["event"]["state"]["topics"]["work"]["sessions"]["live"];
+    let output = &session["nodes"][tick.node.to_string()]["tool_output"];
+    assert_eq!(output["call_id"], "live-id");
+    assert_eq!(output["stderr"], "tick\r");
+    assert!(!session["records"].to_string().contains("tool_delta"));
+    fs::write(tmp.path().join("release"), "").expect("release");
+    let (socket, next) = request(&listener, "local").await;
+    assert!(!next.to_string().contains("tool_delta"));
+    assert!(
+        next["messages"][3]["content"]
+            .as_str()
+            .expect("result")
+            .contains("done")
+    );
+    reply(socket, vec![]).await;
+    event(&mut events, |e| {
+        e.node == 1 && matches!(e.data, Kind::Phase { to: Phase::Done })
+    })
+    .await;
+    let mut sub = topic.subscribe_session("live").await.expect("finished");
+    let state = serde_json::to_value(sub.recv().await.expect("final snapshot")).expect("wire");
+    assert!(
+        state["event"]["state"]["topics"]["work"]["sessions"]["live"]["nodes"]
+            [tick.node.to_string()]["tool_output"]
+            .is_null()
+    );
+    app.shutdown().await;
+    let history = fs::read_to_string(dirs.session_file("work", "live")).expect("log");
+    assert!(!history.contains("tool_delta"));
+}
+
+#[tokio::test]
+async fn model_approval_dispatches_only_the_selected_model() {
+    client::get().expect("HTTP client");
+    let tmp = TempDir::new().expect("temp");
+    let dirs = AppDirs::under(tmp.path());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("listen");
+    model(&dirs, &listener, "one", "original", 0.1);
+    model(&dirs, &listener, "two", "", 0.9);
+    let mut app = Allocator::open(dirs.clone(), Default::default()).expect("allocator");
+    let topic = app.create_topic("work", tmp.path()).await.expect("topic");
+    let agent = topic.open_session("review").await.expect("agent");
+    let mut events = agent.subscribe();
+    agent.enqueue(None, task("delegate")).await.expect("task");
+    let (socket, first) = request(&listener, "original").await;
+    let name = "agent_m_one_m_model_m_chat";
+    let definition = first["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|decl| decl["function"]["name"] == name)
+        .expect("model declaration");
+    let properties = &definition["function"]["parameters"]["properties"];
+    assert!(properties.get("mode").is_none());
+    assert_eq!(
+        properties["options"]["properties"]["approval"]["type"],
+        "boolean"
+    );
+    let delegate = |id: &str| {
+        call(
+            id,
+            name,
+            json!({
+                "params":[Content::new_text(id)], "options":{"approval":true,"fork":true}
+            }),
+        )
+    };
+    reply(socket, vec![delegate("first")]).await;
+    let waiting = event(
+        &mut events,
+        |entry| matches!(&entry.data,Kind::Approve {call_id,..} if call_id == "first"),
+    )
+    .await;
+    agent
+        .approve(waiting.node, "first")
+        .await
+        .expect("approve first");
+    let (socket, child) = request(&listener, "original").await;
+    assert_eq!(
+        child["messages"]
+            .as_array()
+            .expect("messages")
+            .last()
+            .expect("input")["content"],
+        "first"
+    );
+    reply(socket, vec![]).await;
+    let (socket, _) = request(&listener, "original").await;
+    reply(socket, vec![delegate("second")]).await;
+    let waiting = event(
+        &mut events,
+        |entry| matches!(&entry.data,Kind::Approve {call_id,..} if call_id == "second"),
+    )
+    .await;
+    model(&dirs, &listener, "one", "", 0.1);
+    model(&dirs, &listener, "two", "replacement", 0.9);
+    app.rescan().expect("switch available model");
+    agent
+        .approve(waiting.node, "second")
+        .await
+        .expect("approve second");
+    let (socket, parent) = request(&listener, "replacement").await;
+    let result = parent["messages"]
+        .as_array()
+        .expect("parent history")
+        .last()
+        .expect("tool result");
+    assert_eq!(result["role"], "tool");
+    assert_eq!(result["tool_call_id"], "second");
+    assert!(
+        result["content"]
+            .as_str()
+            .expect("failure")
+            .contains("approved model is unavailable")
+    );
+    reply(socket, vec![]).await;
+    app.shutdown().await;
 }

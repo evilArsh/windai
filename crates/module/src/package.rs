@@ -9,14 +9,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-/// 一个解压到目录中的 mod
+/// An unpacked mod on disk
 #[derive(Debug, Clone)]
 pub struct Package {
-    /// mod 目录的绝对路径
+    /// Canonical path to the mod directory
     pub root: PathBuf,
-    /// 清单原文
     pub manifest_raw: String,
-    /// 解析后的清单
     pub manifest: Manifest,
 }
 
@@ -130,7 +128,6 @@ impl Package {
         })
     }
 
-    /// `./` 开头的词取自该服务目录
     fn command_word(&self, dir: &Path, word: &str) -> Result<String> {
         let Some(relative) = word.strip_prefix("./") else {
             return Ok(word.to_owned());

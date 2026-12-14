@@ -82,14 +82,17 @@ impl<'a> Module<'a> {
 #[derive(Serialize)]
 enum Document<'a> {
     #[serde(rename = "resources")]
-    Full { module: Vec<Module<'a>> },
+    Full {
+        cwd: &'a str,
+        module: Vec<Module<'a>>,
+    },
     #[serde(rename = "system-reminder")]
     Delta { module: Vec<Module<'a>> },
 }
 
 fn xml(document: Document<'_>) -> Option<String> {
     match se::to_string(&document) {
-        // XML 解析时会将字面回车归一化为换行
+        // XML parsers normalize literal carriage returns to line feeds
         Ok(text) => Some(text.replace('\r', "&#13;")),
         Err(error) => {
             log::error!("cannot serialize resource prompt: {error}");
@@ -125,7 +128,7 @@ impl Resources {
         Self { sources }
     }
 
-    pub fn prepare(&self, view: &View, history: &Contexts) -> Option<PreparedPrompt> {
+    pub fn prepare(&self, view: &View, history: &Contexts, cwd: &str) -> Option<PreparedPrompt> {
         let sources = self.sources.as_ref()?;
         let Some(previous) = baseline(history) else {
             let module = view
@@ -133,7 +136,7 @@ impl Resources {
                 .map(|(source, m)| Module::new(source, Some(m), None))
                 .collect();
             return Some(PreparedPrompt::Full {
-                text: xml(Document::Full { module })?,
+                text: xml(Document::Full { cwd, module })?,
                 sources: sources.clone(),
             });
         };

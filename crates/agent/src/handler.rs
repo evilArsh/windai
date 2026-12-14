@@ -278,6 +278,17 @@ impl Agent {
                 .is_some_and(|spawn| router.available(spawn.tool()));
         let select = is_model && (fallback || node.model().is_none());
         if fallback {
+            if node.model().is_none()
+                && node
+                    .spawn()
+                    .is_some_and(|spawn| spawn.options.approval && spawn.call_id().is_some())
+            {
+                return Some(Event::Failed {
+                    node: node_id,
+                    job: Some(job_id),
+                    error: "approved model is unavailable".into(),
+                });
+            }
             let Some(tool) = router.pick_model_tool() else {
                 return Some(Event::Failed {
                     node: node_id,
@@ -296,7 +307,7 @@ impl Agent {
         };
         log::debug!("[Agent Launch] {node}");
 
-        match router.build(node.spawn_mut()?, contexts, &ctx) {
+        match router.build(node.spawn_mut()?, contexts) {
             Ok(task) => {
                 self.job.dispatch(ctx, task);
                 if !select {
@@ -324,7 +335,7 @@ impl Agent {
 mod tests {
     use super::*;
     use crate::context::StopReason;
-    use crate::tree::{Phase, Plan, Spawn, Step, ToolCall};
+    use crate::tree::{Phase, Plan, Spawn, SpawnTarget, Step};
     use serde_json::Value;
     use std::fs::File;
     use std::io::{self, Write};
@@ -551,12 +562,14 @@ mod tests {
             plan: Some(Plan {
                 steps: ids
                     .map(|id| {
-                        Step::Spawn(Spawn::ToolCall(ToolCall {
-                            call_id: id.into(),
+                        Step::Spawn(Spawn {
                             tool: "missing-tool".into(),
-                            call_params: Some(Value::Null),
-                            ..Default::default()
-                        }))
+                            options: Default::default(),
+                            target: SpawnTarget::Tool {
+                                call_id: id.into(),
+                                params: Some(Value::Null),
+                            },
+                        })
                     })
                     .into(),
             }),

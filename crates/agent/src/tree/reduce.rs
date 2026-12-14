@@ -1,5 +1,5 @@
 use super::event::{Effect, Event};
-use super::{ModelRun, Node, NodeId, Pending, Phase, Plan, Spawn, Step, Tree};
+use super::{Node, NodeId, Pending, Phase, Plan, Spawn, SpawnTarget, Step, Tree};
 use crate::context::{Context, Kind, StopReason};
 use crate::handler::PreparedPrompt;
 use ai::{Content, Message, Role};
@@ -33,8 +33,8 @@ impl Tree {
                 let Some(node) = self.target_or_root(node) else {
                     return vec![];
                 };
-                if self.is_call_node(node) {
-                    log::warn!("[tree] enqueue to the call node {node} ignored");
+                if self.rejects_input(node) {
+                    log::warn!("[tree] enqueue to node {node} ignored");
                     return vec![];
                 }
                 if let Some(current) = self.node_mut(node) {
@@ -47,8 +47,8 @@ impl Tree {
                 let Some(node) = self.target_or_root(node) else {
                     return vec![];
                 };
-                if self.is_call_node(node) {
-                    log::warn!("[tree] prompt to the call node {node} ignored");
+                if self.rejects_input(node) {
+                    log::warn!("[tree] prompt to node {node} ignored");
                     return vec![];
                 }
                 if matches!(prompt.role, Role::System | Role::User)
@@ -135,6 +135,17 @@ impl Tree {
                 self.fail_node(node, error)
             }
 
+            Event::ToolDelta {
+                node,
+                job,
+                call_id,
+                delta,
+            } => {
+                if self.accepts_job(node, job) {
+                    self.publish(&Context::new(node, Kind::ToolDelta { call_id, delta }));
+                }
+                vec![]
+            }
             Event::Delta { node, job, delta } => {
                 if self.accepts_job(node, job) {
                     self.publish(&Context::delta(node, delta));
@@ -154,9 +165,10 @@ impl Tree {
         self.insert_node(None, Phase::Idle, None)
     }
 
-    fn is_call_node(&self, node: NodeId) -> bool {
-        self.node(node)
-            .is_some_and(|node| node.spawn().is_some_and(Spawn::is_call))
+    fn rejects_input(&self, node: NodeId) -> bool {
+        self.node(node).is_some_and(|node| {
+            node.phase().is_suspended() || node.spawn().is_some_and(Spawn::is_call)
+        })
     }
 
     fn accepts_job(&self, node: NodeId, job: super::JobId) -> bool {
@@ -203,6 +215,7 @@ impl Tree {
         } else {
             error
         };
+        self.discard_unapproved_input(node);
         let mut effects = self.ensure_spawn(node);
         effects.extend(self.emit(Context::fault(node, &error)));
         let output = Message::new(Role::Assistant, vec![Content::new_text(error)]);
@@ -388,15 +401,9 @@ impl Tree {
         if current.started() {
             return vec![];
         }
-        let spawn = current.spawn().cloned().map(|spawn| match spawn {
-            // model node content is logged as messages, not repeated in Spawn
-            Spawn::ModelRun(run) => Spawn::ModelRun(ModelRun {
-                input: Vec::new(),
-                ..run
-            }),
-            call => call,
-        });
-        let context = Context::spawn(node, current.parent(), spawn);
+        let mut context = Context::spawn(node, current.parent(), current.spawn().cloned());
+        // The parent may have started another turn while approval was pending
+        context.parent_id = current.anchor().map(str::to_owned);
         let mut effects = self.emit(context);
         if let Some(current) = self.node_mut(node) {
             current.mark_started();
@@ -407,7 +414,17 @@ impl Tree {
         effects
     }
 
+    fn discard_unapproved_input(&mut self, node: NodeId) {
+        if let Some(current) = self.node_mut(node)
+            && current.phase().is_suspended()
+            && !current.started()
+        {
+            current.discard_initial_input();
+        }
+    }
+
     fn abort_node(&mut self, node: NodeId) -> Vec<Effect> {
+        self.discard_unapproved_input(node);
         let Some(current) = self.node(node) else {
             return vec![];
         };
@@ -556,7 +573,7 @@ fn match_requests(result: &Message, plan: &Plan) -> Option<HashMap<String, Strin
     }
     let mut approvals = HashMap::new();
     for step in &plan.steps {
-        if matches!(step, Step::Spawn(spawn) if spawn.is_suspended()) {
+        if matches!(step, Step::Spawn(spawn) if spawn.options.approval) {
             let id = step.call_id()?;
             approvals.insert(id.to_owned(), (*names.get(id)?).to_owned());
         }
@@ -565,17 +582,20 @@ fn match_requests(result: &Message, plan: &Plan) -> Option<HashMap<String, Strin
 }
 
 fn approval_request(node: &Node, name: String) -> Result<Context, String> {
-    let Some(Spawn::ToolCall(call)) = node.spawn() else {
-        return Err("suspended node is not a tool call".into());
-    };
-    let Some(params) = call.call_params.as_ref() else {
-        return Err("approval input is missing".into());
+    let spawn = node.spawn().ok_or("approval target is missing")?;
+    let call_id = spawn.call_id().ok_or("approval call ID is missing")?;
+    let args = match &spawn.target {
+        SpawnTarget::Model { input, .. } => {
+            serde_json::to_value(input).map_err(|e| e.to_string())?
+        }
+        SpawnTarget::Tool { params, .. } => params.clone().ok_or("approval input is missing")?,
     };
     Ok(Context::approve(
         node.id(),
-        call.call_id.clone(),
+        call_id,
         name,
-        params.clone(),
+        args,
+        spawn.options,
     ))
 }
 

@@ -85,7 +85,6 @@ pub trait Adapter: Send + Sync {
 
     fn response(&self) -> ResponseFn;
 
-    /// None 表示该适配器不分帧
     fn frame(&self) -> Option<FrameFn>;
 }
 
@@ -118,7 +117,7 @@ pub async fn once_stream<A: Adapter + ?Sized>(
     let events = response.bytes_stream().eventsource();
     Ok(events
         .flat_map(move |event| iter(chunk_of_event(event, frame)))
-        // `[DONE]` 不会成为一个事件，事件流的自然结束就是整条流的结束
+        // The SSE parser filters out `[DONE]` before it reaches the adapter
         .chain(once_ready(ready(Ok(Chunk::Done))))
         .boxed())
 }

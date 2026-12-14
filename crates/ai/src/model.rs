@@ -16,13 +16,10 @@ pub struct Model {
     pub base_url: String,
     #[serde(skip)]
     pub api_key: String,
-    /// 专属端点，缺省时用适配器的默认端点
+    /// An absent or empty path selects the adapter's default endpoint
     pub endpoint: Option<String>,
     pub config: Option<Map<String, Value>>,
-    /// 改写请求的规则集
-    ///
-    /// 值是规则操作组成的 JSON 数组,用于改写模型请求body.
-    /// 详情参考 `rule::RuleSet;`
+    /// JSON array of operations that rewrite the request body
     pub rule_str: Option<String>,
 }
 

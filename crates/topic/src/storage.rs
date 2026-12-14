@@ -54,7 +54,7 @@ impl TopicFile {
     }
 
     pub fn save(&self, dirs: &AppDirs) -> Result<()> {
-        let path = dirs.topic_dir(&self.id).join("meta.json");
+        let path = dirs.topic_meta(&self.id);
         let bytes = serde_json::to_vec_pretty(self).map_err(|source| TopicError::Shape {
             path: path.clone(),
             source,
@@ -65,7 +65,7 @@ impl TopicFile {
     pub fn open(dirs: &AppDirs, id: &str) -> Result<Self> {
         validate_id(id)?;
         let dir = dirs.topic_dir(id);
-        let path = dir.join("meta.json");
+        let path = dirs.topic_meta(id);
         if !fs::symlink_metadata(&dir)
             .map_err(|e| io(&dir, e))?
             .is_dir()

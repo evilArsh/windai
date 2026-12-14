@@ -2,10 +2,10 @@ use std::time::Duration;
 
 #[derive(Default, Debug, Eq, PartialEq, Clone)]
 pub struct Event {
-    /// 事件名，空字符串表示未给出
+    /// Defaults to `"message"` on dispatch
     pub event: String,
     pub data: String,
-    /// 事件 id，空字符串表示未给出
+    /// Last event ID, initially empty
     pub id: String,
     pub retry: Option<Duration>,
 }

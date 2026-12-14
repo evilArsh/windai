@@ -2,6 +2,7 @@ use super::HistorySource;
 use super::source::{ResourceChanges, ResourceState};
 use agent::block::Block;
 use agent::context::{Context, Kind, ModelId};
+use agent::tools::{ToolDelta, ToolProgress};
 use agent::tree::{JobId, Node, NodeId, Phase};
 use chrono::Utc;
 use mcp::{BUILTIN_SOURCE, McpEvent, ServerId, ServiceState};
@@ -125,6 +126,43 @@ pub struct NodeView {
     pub model: Option<ModelId>,
     pub approval: Option<Arc<Context>>,
     pub output: BTreeMap<i64, Block>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_output: Option<ToolOutput>,
+}
+
+/// Output tails and latest progress for the running job only
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct ToolOutput {
+    pub call_id: String,
+    pub stdout: String,
+    pub stderr: String,
+    pub text: String,
+    pub progress: Option<ToolProgress>,
+}
+
+const OUTPUT_TAIL: usize = 32 * 1024;
+
+impl ToolOutput {
+    fn absorb(&mut self, delta: &ToolDelta) {
+        let (buffer, text) = match delta {
+            ToolDelta::Stdout { text } => (&mut self.stdout, text),
+            ToolDelta::Stderr { text } => (&mut self.stderr, text),
+            ToolDelta::Text { text } => (&mut self.text, text),
+            ToolDelta::Progress(progress) => {
+                let mut progress = progress.clone();
+                if let Some(message) = &mut progress.message {
+                    message.truncate(message.floor_char_boundary(OUTPUT_TAIL));
+                }
+                self.progress = Some(progress);
+                return;
+            }
+        };
+        buffer.push_str(text);
+        if buffer.len() > OUTPUT_TAIL {
+            let start = buffer.ceil_char_boundary(buffer.len() - OUTPUT_TAIL);
+            buffer.drain(..start);
+        }
+    }
 }
 
 impl NodeView {
@@ -136,6 +174,7 @@ impl NodeView {
             model: node.model().cloned(),
             approval: None,
             output: Default::default(),
+            tool_output: None,
         }
     }
 
@@ -143,6 +182,7 @@ impl NodeView {
         self.phase = node.phase();
         if self.job != node.job() || !self.phase.is_running() {
             self.output.clear();
+            self.tool_output = None;
         }
         self.job = node.job();
         if !self.phase.is_suspended() {
@@ -151,7 +191,19 @@ impl NodeView {
         match &context.data {
             Kind::Approve { .. } => self.approval = Some(context.clone()),
             Kind::Select { model } => self.model = Some(model.clone()),
-            Kind::Message { .. } => self.output.clear(),
+            Kind::Message { .. } => {
+                self.output.clear();
+                self.tool_output = None;
+            }
+            Kind::ToolDelta { call_id, delta } => {
+                let output = self.tool_output.get_or_insert_with(|| ToolOutput {
+                    call_id: call_id.clone(),
+                    ..Default::default()
+                });
+                for part in delta {
+                    output.absorb(part);
+                }
+            }
             Kind::Delta { delta } => {
                 for part in delta {
                     self.output
@@ -230,7 +282,7 @@ impl Subscriber {
     }
 }
 
-/// 队列溢出或发布器退出时结束当前流，调用方需重新订阅
+/// Queue overflow or publisher shutdown ends the subscription
 pub struct Subscription {
     rx: mpsc::Receiver<EventEnvelope>,
 }
@@ -407,7 +459,7 @@ impl Hub {
                     if change.source == BUILTIN_SOURCE {
                         bindings.remove(pos);
                     } else {
-                        // 快速重新启用时，先前连接的退出不撤销当前主题的绑定
+                        // A removal can arrive after the topic has re-enabled the server
                         bindings[pos].state = None;
                         continue;
                     }
@@ -489,5 +541,29 @@ impl Hub {
         if let Some(models) = used {
             self.send_topic(id, TopicEvent::ModelsUsedChanged { models });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OUTPUT_TAIL, ToolDelta, ToolOutput, ToolProgress};
+
+    #[test]
+    fn output_keeps_a_utf8_tail_and_the_latest_progress() {
+        let mut output = ToolOutput::default();
+        output.absorb(&ToolDelta::Text {
+            text: "你".to_owned() + &"x".repeat(OUTPUT_TAIL - 1),
+        });
+        assert_eq!(output.text, "x".repeat(OUTPUT_TAIL - 1));
+        for progress in [1.0, 2.0] {
+            output.absorb(&ToolDelta::Progress(ToolProgress {
+                progress,
+                total: None,
+                message: Some("进".repeat(OUTPUT_TAIL)),
+            }));
+        }
+        let latest = output.progress.expect("progress");
+        assert_eq!(latest.progress, 2.0);
+        assert!(latest.message.expect("message").len() <= OUTPUT_TAIL);
     }
 }

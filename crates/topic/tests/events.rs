@@ -252,8 +252,8 @@ async fn metadata_write_failure_keeps_selection() {
     let mut app = Allocator::open(dirs.clone(), Default::default()).expect("open");
     let topic = app.create_topic("draft", tmp.path()).await.expect("create");
     let dir = dirs.topic_dir("draft");
-    fs::rename(dir.join("meta.json"), dir.join("saved")).expect("move");
-    fs::create_dir(dir.join("meta.json")).expect("block");
+    fs::rename(dirs.topic_meta("draft"), dir.join("saved")).expect("move");
+    fs::create_dir(dirs.topic_meta("draft")).expect("block");
     assert!(topic.disable_mod("demo").await.is_err());
     let state = next(&mut topic.subscribe().await.expect("topic state")).await;
     assert_eq!(

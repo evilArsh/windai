@@ -34,7 +34,9 @@ async fn topics_share_resources_but_sessions_keep_independent_histories() {
     let dirs = AppDirs::under(tmp.path());
     let mut app = Allocator::open(dirs.clone(), Default::default()).expect("allocator");
     let first = app.create_topic("first", tmp.path()).await.expect("create");
-    let other = app.create_topic("other", tmp.path()).await.expect("create");
+    let work = tmp.path().join("R&D");
+    fs::create_dir(&work).expect("work");
+    let other = app.create_topic("other", &work).await.expect("create");
     assert!(matches!(
         app.open_topic("first").await,
         Err(TopicError::AlreadyOpen(_))
@@ -43,13 +45,24 @@ async fn topics_share_resources_but_sessions_keep_independent_histories() {
     let before = first.session_snapshot("a.b").await.expect("preview");
     assert_eq!(before.source, HistorySource::Recovered);
     assert!(!path.exists());
+    let cwd = format!("<cwd>{}</cwd>", first.state().work_directory().display());
+    let other_prompt = other
+        .session_snapshot("a.b")
+        .await
+        .expect("preview")
+        .initial_prompt
+        .expect("system")
+        .message()
+        .to_text();
+    assert!(other_prompt.contains("R&amp;D</cwd>"));
+    assert!(!other_prompt.contains(&cwd));
     assert!(
         before
             .initial_prompt
             .expect("empty full")
             .message()
             .to_text()
-            .starts_with("<resources")
+            .contains(&cwd)
     );
     let (left, right) = tokio::join!(first.open_session("a.b"), first.open_session("a.b"));
     let left = left.expect("open");
@@ -84,12 +97,19 @@ async fn topics_share_resources_but_sessions_keep_independent_histories() {
     assert!(text.contains("<module action=\"added\" source=\"empty\"/>"));
     assert!(text.contains("id=\"style.md\"> \t&lt;foo&gt;&amp;&#13;\ntext \n</instructions>"));
     assert!(text.contains("A &amp; B") && !text.contains("PRIVATE BODY"));
+    assert!(!text.contains("<cwd>"));
     let saved = fs::read(&path).expect("log");
     first.close_session("a.b").await.expect("close");
     assert!(right.is_stopped() && !sibling.is_stopped());
     let replay = first.session_snapshot("a.b").await.expect("replay");
     assert_eq!(replay.source, HistorySource::Recovered);
     assert_eq!(preview.nodes[&1].preview, replay.nodes[&1].preview);
+    assert!(
+        replay.nodes[&1].contexts.messages()[0]
+            .clone()
+            .to_text()
+            .contains(&cwd)
+    );
     assert_eq!(fs::read(&path).expect("unchanged"), saved);
     let handle = first.open_session("a.b").await.expect("restore");
     input(&handle, "second").await;
@@ -167,7 +187,7 @@ async fn invalid_paths_and_missing_workspace_do_not_change_metadata() {
         assert!(topic.open_session(id).await.is_err());
         assert!(topic.session_snapshot(id).await.is_err());
     }
-    let path = dirs.topic_dir("valid").join("meta.json");
+    let path = dirs.topic_meta("valid");
     let saved = fs::read(&path).expect("meta");
     let first = topic.open_session("demo").await.expect("start");
     first.shutdown();
@@ -196,7 +216,7 @@ async fn missing_selection_rejects_metadata_without_rewriting_it() {
     let mut app = Allocator::open(dirs.clone(), Default::default()).expect("allocator");
     let dir = dirs.topic_dir("test");
     fs::create_dir_all(&dir).expect("topic dir");
-    let file = dir.join("meta.json");
+    let file = dirs.topic_meta("test");
     let raw = json!({"version":1,"id":"test","work_directory":tmp.path()}).to_string();
     fs::write(&file, &raw).expect("metadata");
     assert!(app.open_topic("test").await.is_err());
@@ -263,7 +283,7 @@ async fn topic_selection_is_frozen_at_creation_and_stored_even_when_empty() {
     let dirs = AppDirs::under(tmp.path());
     let mut app = Allocator::open(dirs.clone(), Default::default()).expect("allocator");
     let first = app.create_topic("first", tmp.path()).await.expect("create");
-    let meta = fs::read(dirs.topic_dir("first").join("meta.json")).expect("read");
+    let meta = fs::read(dirs.topic_meta("first")).expect("read");
     let meta: serde_json::Value = serde_json::from_slice(&meta).expect("json");
     assert_eq!(meta["enabled_mods"], json!([]));
     install(&dirs.mod_root("alpha"), "alpha");

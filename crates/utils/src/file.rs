@@ -9,10 +9,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use thiserror::Error;
 
-/// 单个文件的大小上限，100 MiB
+/// 100 MiB per file
 pub const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
 
-/// 归入文本的 application 子类型
 const TEXT_APPLICATION: [&str; 5] = ["json", "xml", "javascript", "ecmascript", "x-sh"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,16 +22,14 @@ pub enum FileKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileContent {
-    /// 含后缀的文件名
     pub name: String,
     pub kind: FileKind,
     pub mime: String,
-    /// 不带 data 头的 base64
+    /// Base64 payload without the data URL prefix
     pub base64: String,
 }
 
 impl FileContent {
-    /// 形如 `data:<mime>;base64,<base64>`
     pub fn data_url(&self) -> String {
         format!("data:{};base64,{}", self.mime, self.base64)
     }
@@ -46,7 +43,6 @@ impl FileContent {
         Ok(FileContent::of(loaded(path, bytes, MAX_FILE_SIZE)?))
     }
 
-    /// 同步读取，供同步的请求构造使用
     pub fn read_sync(path: impl AsRef<Path>) -> Result<Self, FileError> {
         Ok(FileContent::of(load_sync(path.as_ref())?))
     }
@@ -61,10 +57,8 @@ impl FileContent {
     }
 }
 
-/// 文件原文与名字，供要上传原文的请求使用
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileBytes {
-    /// 含后缀的文件名
     pub name: String,
     pub bytes: Vec<u8>,
 }
@@ -106,7 +100,6 @@ impl FileBytes {
         Ok(Self { name, bytes })
     }
 
-    /// 同步读取，供同步的请求构造使用
     pub fn read_sync(path: impl AsRef<Path>) -> Result<Self, FileError> {
         let load = load_sync(path.as_ref())?;
         Ok(FileBytes {

@@ -6,6 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+futures = { workspace = true }
+async-stream = { workspace = true }
 rmcp = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

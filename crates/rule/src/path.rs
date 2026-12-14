@@ -3,7 +3,7 @@ use serde_json::{Map, Value};
 
 pub const ROOT_PATH: &str = "$";
 
-/// TODO: 改成返回 `Vec<&str>`，省掉每段的字符串分配。
+/// TODO: Return `Vec<&str>` to avoid allocating a string per segment
 pub fn segments(path: &str) -> Vec<String> {
     if path == ROOT_PATH {
         return Vec::new();

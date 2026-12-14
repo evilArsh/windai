@@ -1,14 +1,17 @@
 use agent::context::{Context, Kind, StopReason};
-use agent::error::CoreError;
 use agent::handler::{Agent, AgentHandle, AgentOptions};
 use agent::log::{Log, fold};
 use agent::router::Router;
-use agent::tools::{CallCtx, SEPARATOR, Tool, ToolHost};
+use agent::tools::{
+    CallCtx, Capability, SEPARATOR, Tool, ToolCapabilities, ToolChunk, ToolDelta, ToolHost,
+    ToolRequest, ToolStream,
+};
 use agent::tree::Phase;
 use ai::{AdapterType, Content, Message, Model, Role};
-use async_trait::async_trait;
+use async_stream::try_stream;
 use schemars::{Schema, schema_for};
 use serde_json::{Value, json};
+use std::fs;
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -131,7 +134,6 @@ const CATALOG_SERVER: &str = "warehouse-inventory-and-product-availability-servi
 
 struct Lookup(Mutex<Schema>);
 
-#[async_trait]
 impl ToolHost for Lookup {
     fn source(&self) -> &str {
         "catalog"
@@ -143,24 +145,15 @@ impl ToolHost for Lookup {
             tool_name: "lookup".into(),
             description: String::new(),
             input: Some(self.0.lock().unwrap().clone()),
-            mode: false,
-            fork: false,
-            approval: true,
+            capabilities: ToolCapabilities::NONE.with(Capability::Approval),
         }]
     }
-    async fn call(
-        &self,
-        source: &str,
-        server_name: &str,
-        tool: &str,
-        arguments: Value,
-        ctx: CallCtx,
-    ) -> Result<Value, CoreError> {
-        assert_eq!(
-            (source, server_name, ctx.call_id.as_str()),
-            ("demo", CATALOG_SERVER, "c7")
-        );
-        Ok(json!({"operation":tool,"item":arguments}))
+    fn call(&self, request: ToolRequest, ctx: CallCtx) -> ToolStream<'_> {
+        Box::pin(try_stream! {
+            assert_eq!((request.source.as_str(), request.server_name.as_str(), ctx.call_id.as_str()), ("demo", CATALOG_SERVER, "c7"));
+            yield ToolChunk::Delta(ToolDelta::Text {text: "volatile-tick".into()});
+            yield ToolChunk::Finish(json!({"operation":request.tool_name,"item":request.arguments}));
+        })
     }
 }
 
@@ -193,7 +186,7 @@ async fn schema_changes_during_approval_are_reported_as_tool_results() {
         .await
         .expect("input");
     let (socket, first) = next_request(&listener).await;
-    let call = json!({"type":"function","id":"c7","function":{"name":lookup_name(&first),"arguments":r#"{"params":7,"approval":true}"#}});
+    let call = json!({"type":"function","id":"c7","function":{"name":lookup_name(&first),"arguments":r#"{"params":7,"options":{"approval":true}}"#}});
     complete(
         socket,
         json!({"role":"assistant","tool_calls":[call]}),
@@ -264,7 +257,7 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
         json!([{"role":"system","content":"Use the catalog"},{"role":"user","content":"Find 7"}])
     );
     let name = lookup_name(&first);
-    let call = json!({"type":"function","id":"c7","function":{"name":name,"arguments":r#"{"params":7,"approval":true}"#}});
+    let call = json!({"type":"function","id":"c7","function":{"name":name,"arguments":r#"{"params":7,"options":{"approval":true}}"#}});
     complete(
         socket,
         json!({"role":"assistant","tool_calls":[call]}),
@@ -279,10 +272,12 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
         call_id,
         tool,
         args,
+        options,
     } = approval.data
     else {
         unreachable!()
     };
+    assert!(options.approval);
     assert_eq!(
         (call_id.as_str(), tool.as_str(), args),
         ("c7", name, json!(7))
@@ -293,7 +288,18 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
         .approve(approval.node, call_id)
         .await
         .unwrap();
+    let tick = session
+        .until(|e| matches!(&e.data, Kind::ToolDelta { call_id, .. } if call_id == "c7"))
+        .await;
+    assert_eq!(tick.node, approval.node);
+    assert!(!tick.should_record() && !tick.is_request_context());
     let (socket, next) = next_request(&listener).await;
+    assert!(!next.to_string().contains("volatile-tick"));
+    assert!(
+        !fs::read_to_string(&path)
+            .expect("log")
+            .contains("volatile-tick")
+    );
     let messages = next["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 4);
     assert_eq!(messages[2]["tool_calls"], json!([call]));

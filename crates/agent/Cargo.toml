@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+tools-macros = { workspace = true }
 ai = { workspace = true }
 rule = { workspace = true }
 utils = { workspace = true }

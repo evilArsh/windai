@@ -1,149 +1,51 @@
-use super::descriptor;
-use agent::error::{CoreError, Result};
-use agent::tools::{CallCtx, Tool, ToolHost};
-use async_trait::async_trait;
-use schemars::schema_for;
+use agent::tools::{Result, ToolChunk, ToolDelta, ToolError, ToolRequest, ToolStream, tool_host};
+use async_stream::try_stream;
+use encoding_rs::UTF_8;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::task::{JoinHandle, spawn_blocking};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio::task::{JoinSet, spawn_blocking};
+use tokio::time::timeout;
 
-/// 读取字节上限
+/// Maximum bytes per read
 const READ_LIMIT_MAX: u64 = 1024 * 1024;
 
-/// 单路输出保留的字节上限
+/// Maximum bytes retained per output stream
 const OUTPUT_LIMIT: usize = 32 * 1024;
 
-/// 子进程退出后等待管道关闭的宽限
+/// Time allowed for pipes to drain after the child exits
 const PIPE_GRACE: Duration = Duration::from_millis(500);
 
-/// 默认的子进程超时
+/// Default process timeout in milliseconds
 const EXEC_TIMEOUT: u64 = 30_000;
 
-/// 目录扫描的默认条目上限
+/// Default entry limit per directory scan
 const SCAN_LIMIT: usize = 2000;
 
-/// 扫描时跳过的目录名
-const IGNORED_DIRS: &[&str] = &[
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    "__pycache__",
-    "vendor",
-    "coverage",
-    "out",
-    "venv",
-];
+pub struct Fs;
 
-/// 允许扫描的隐藏目录
-const ALLOWED_HIDDEN_DIRS: &[&str] = &[".skills", ".agents"];
-
-/// topic 内建的文件工具宿主
-///
-/// 四个工具共用一个结构体：它们共享同一个工作目录，拆开只会让注册表和测试多出三份
-/// 相同的路径解析。
-#[derive(Clone)]
-pub struct Fs {
-    workspace: PathBuf,
-    tools: Vec<Tool>,
-}
-
-impl Fs {
-    pub fn new(workspace: impl Into<PathBuf>) -> Self {
-        Self {
-            workspace: workspace.into(),
-            tools: vec![
-                descriptor(
-                    "fs",
-                    READ,
-                    "Read a file. Returns the file size and the requested text slice; binary content is not returned.",
-                    schema_for!(ReadArgs),
-                ),
-                descriptor(
-                    "fs",
-                    WRITE,
-                    "Write text to a file, creating parent directories as needed.",
-                    schema_for!(WriteArgs),
-                ),
-                descriptor(
-                    "fs",
-                    SCAN,
-                    "List a directory tree, skipping hidden and dependency directories.",
-                    schema_for!(ScanArgs),
-                ),
-                descriptor(
-                    "fs",
-                    EXEC,
-                    "Run a program directly, without a shell, and capture its output.",
-                    schema_for!(ExecArgs),
-                ),
-            ],
-        }
+fn absolute_path(path: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err(ToolError::Denied("path must be absolute".into()));
     }
-
-    /// 相对路径按工作目录解析，绝对路径原样使用
-    fn resolve(&self, path: &str) -> PathBuf {
-        let path = Path::new(path);
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.workspace.join(path)
-        }
-    }
-}
-
-const READ: &str = "read";
-const WRITE: &str = "write";
-const SCAN: &str = "scan";
-const EXEC: &str = "exec";
-
-#[async_trait]
-impl ToolHost for Fs {
-    fn source(&self) -> &str {
-        "fs"
-    }
-
-    fn list_tools(&self) -> Vec<Tool> {
-        self.tools.clone()
-    }
-
-    async fn call(
-        &self,
-        source: &str,
-        server_name: &str,
-        name: &str,
-        arguments: Value,
-        _ctx: CallCtx,
-    ) -> Result<Value> {
-        if !self
-            .tools
-            .iter()
-            .any(|tool| tool.matches(source, server_name, name))
-        {
-            return Err(CoreError::Denied(format!("unknown tool: {name}")));
-        }
-        match name {
-            READ => self.read(arguments).await,
-            WRITE => self.write(arguments).await,
-            SCAN => self.scan(arguments).await,
-            EXEC => self.exec(arguments).await,
-            _ => Err(CoreError::Denied(format!("unknown tool: {name}"))),
-        }
-    }
+    Ok(path)
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ReadArgs {
-    /// Path of the file to read, relative to the workspace unless absolute.
+    /// Absolute path of the file to read.
     path: String,
     /// Byte offset to start reading from. Defaults to 0.
     offset: Option<u64>,
@@ -154,7 +56,7 @@ struct ReadArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WriteArgs {
-    /// Path of the file to write, relative to the workspace unless absolute.
+    /// Absolute path of the file to write.
     path: String,
     /// Text to write.
     data: String,
@@ -170,7 +72,7 @@ fn default_true() -> bool {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ScanArgs {
-    /// Directory to scan, relative to the workspace unless absolute.
+    /// Absolute path of the directory to scan.
     path: String,
     /// Whether to scan subdirectories. Defaults to true.
     #[serde(default = "default_true")]
@@ -190,7 +92,7 @@ struct ExecArgs {
     /// Command-line arguments.
     #[serde(default)]
     args: Vec<String>,
-    /// Working directory. Defaults to the workspace.
+    /// Optional working directory. If omitted, inherits the host process directory.
     cwd: Option<String>,
     /// Environment variables to add or override.
     #[serde(default)]
@@ -200,11 +102,6 @@ struct ExecArgs {
     timeout_ms: Option<u64>,
 }
 
-fn parse<T: for<'de> Deserialize<'de>>(arguments: Value) -> Result<T> {
-    serde_json::from_value(arguments)
-        .map_err(|error| CoreError::Denied(format!("invalid tool arguments: {error}")))
-}
-
 async fn blocking<T, F>(task: F) -> Result<T>
 where
     T: Send + 'static,
@@ -212,67 +109,80 @@ where
 {
     spawn_blocking(task)
         .await
-        .map_err(|error| CoreError::Internal(format!("blocking task failed: {error}")))?
+        .map_err(|error| ToolError::Internal(format!("blocking task failed: {error}")))?
 }
 
-fn io_error(path: &Path, error: std::io::Error) -> CoreError {
-    CoreError::Denied(format!("{}: {error}", path.display()))
+fn io_error(path: &Path, error: std::io::Error) -> ToolError {
+    ToolError::Denied(format!("{}: {error}", path.display()))
 }
 
+#[tool_host(source = "fs")]
 impl Fs {
-    async fn read(&self, arguments: Value) -> Result<Value> {
-        let args: ReadArgs = parse(arguments)?;
-        let path = self.resolve(&args.path);
+    /// Read a file. Returns the file size and the requested text slice; binary content is not returned.
+    #[tool]
+    async fn read(&self, args: ReadArgs) -> Result<Value> {
+        let path = absolute_path(&args.path)?;
         blocking(move || read_blocking(path, args)).await
     }
 
-    async fn write(&self, arguments: Value) -> Result<Value> {
-        let args: WriteArgs = parse(arguments)?;
-        let path = self.resolve(&args.path);
+    /// Write text to a file, creating parent directories as needed.
+    #[tool]
+    async fn write(&self, args: WriteArgs) -> Result<Value> {
+        let path = absolute_path(&args.path)?;
         blocking(move || write_blocking(path, args)).await
     }
 
-    async fn scan(&self, arguments: Value) -> Result<Value> {
-        let args: ScanArgs = parse(arguments)?;
+    /// List a directory tree.
+    #[tool]
+    async fn scan(&self, args: ScanArgs) -> Result<Value> {
         let limit = match args.limit {
-            Some(0) => return Err(CoreError::Denied("limit must be positive".into())),
+            Some(0) => return Err(ToolError::Denied("limit must be positive".into())),
             Some(limit) => limit,
             None => SCAN_LIMIT,
         };
-        let root = self.resolve(&args.path);
+        let root = absolute_path(&args.path)?;
         blocking(move || scan_blocking(root, args, limit)).await
     }
 
-    async fn exec(&self, arguments: Value) -> Result<Value> {
-        let args: ExecArgs = parse(arguments)?;
-        let timeout = match args.timeout_ms {
-            Some(0) => return Err(CoreError::Denied("timeout_ms must be positive".into())),
-            Some(value) => value,
-            None => EXEC_TIMEOUT,
-        };
-        let cwd = match &args.cwd {
-            Some(cwd) => self.resolve(cwd),
-            None => self.workspace.clone(),
-        };
-        if !cwd.is_dir() {
-            return Err(CoreError::Denied(format!(
-                "cwd is not a directory: {}",
-                cwd.display()
-            )));
-        }
-        exec(args, cwd, timeout).await
+    /// Run a program directly without a shell and stream stdout and stderr.
+    #[tool(timeout = exec_timeout)]
+    fn exec(&self, args: ExecArgs) -> ToolStream<'_> {
+        Box::pin(try_stream! {
+            let (tx, mut rx) = mpsc::channel(16);
+            let mut run = pin!(exec(args, tx));
+            let result = loop {
+                tokio::select! {
+                    result = &mut run => break result,
+                    Some(delta) = rx.recv() => yield ToolChunk::Delta(delta),
+                }
+            };
+            while let Ok(delta) = rx.try_recv() {
+                yield ToolChunk::Delta(delta);
+            }
+            yield ToolChunk::Finish(result?);
+        })
     }
+}
+
+/// Tool timeout = process timeout + pipe drain grace period + 1 s for cleanup
+fn exec_timeout(request: &ToolRequest) -> Duration {
+    let ms = request
+        .arguments
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(EXEC_TIMEOUT);
+    Duration::from_millis(ms) + PIPE_GRACE + Duration::from_secs(1)
 }
 
 fn read_blocking(path: PathBuf, args: ReadArgs) -> Result<Value> {
     let limit = match args.limit {
-        Some(0) => return Err(CoreError::Denied("limit must be positive".into())),
+        Some(0) => return Err(ToolError::Denied("limit must be positive".into())),
         Some(limit) => limit.min(READ_LIMIT_MAX),
         None => READ_LIMIT_MAX,
     };
     let meta = std::fs::metadata(&path).map_err(|error| io_error(&path, error))?;
     if meta.is_dir() {
-        return Err(CoreError::Denied(format!(
+        return Err(ToolError::Denied(format!(
             "{} is a directory",
             path.display()
         )));
@@ -302,7 +212,7 @@ fn read_blocking(path: PathBuf, args: ReadArgs) -> Result<Value> {
 
 fn write_blocking(path: PathBuf, args: WriteArgs) -> Result<Value> {
     if path.is_dir() {
-        return Err(CoreError::Denied(format!(
+        return Err(ToolError::Denied(format!(
             "{} is a directory",
             path.display()
         )));
@@ -353,7 +263,7 @@ impl Scan {
 
 fn scan_blocking(root: PathBuf, args: ScanArgs, limit: usize) -> Result<Value> {
     if !root.is_dir() {
-        return Err(CoreError::Denied(format!(
+        return Err(ToolError::Denied(format!(
             "{} is not a directory",
             root.display()
         )));
@@ -393,13 +303,6 @@ fn walk(
         .collect();
     items.sort_by(|left, right| left.0.cmp(&right.0));
     for (path, kind) in items {
-        if kind.is_dir()
-            && path
-                .file_name()
-                .is_some_and(|name| is_ignored_dir(&name.to_string_lossy()))
-        {
-            continue;
-        }
         if kind.is_symlink() {
             if !scan.push(&path, root, "symlink", None) {
                 return Ok(());
@@ -423,18 +326,17 @@ fn walk(
     Ok(())
 }
 
-fn is_ignored_dir(name: &str) -> bool {
-    if name.starts_with('.') {
-        return !ALLOWED_HIDDEN_DIRS.contains(&name);
+async fn exec(args: ExecArgs, tx: mpsc::Sender<ToolDelta>) -> Result<Value> {
+    let ms = args.timeout_ms.unwrap_or(EXEC_TIMEOUT);
+    if ms == 0 {
+        return Err(ToolError::Denied("timeout_ms must be positive".into()));
     }
-    IGNORED_DIRS.contains(&name)
-}
-
-async fn exec(args: ExecArgs, cwd: PathBuf, timeout: u64) -> Result<Value> {
-    let mut command = tokio::process::Command::new(&args.command);
+    let mut command = Command::new(&args.command);
+    if let Some(cwd) = args.cwd {
+        command.current_dir(cwd);
+    }
     command
         .args(&args.args)
-        .current_dir(&cwd)
         .envs(&args.env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -442,60 +344,61 @@ async fn exec(args: ExecArgs, cwd: PathBuf, timeout: u64) -> Result<Value> {
         .kill_on_drop(true);
     let mut child = command
         .spawn()
-        .map_err(|error| CoreError::Denied(format!("cannot start {}: {error}", args.command)))?;
+        .map_err(|error| ToolError::Denied(format!("cannot start {}: {error}", args.command)))?;
     let stdout = Capture::default();
     let stderr = Capture::default();
-    let mut pipes = Pipes(Vec::new());
+    let mut pipes = JoinSet::new();
     if let Some(pipe) = child.stdout.take() {
-        pipes.0.push(spawn_pipe(pipe, stdout.clone()));
+        pipes.spawn(read_pipe(pipe, stdout.clone(), tx.clone(), |text| {
+            ToolDelta::Stdout { text }
+        }));
     }
     if let Some(pipe) = child.stderr.take() {
-        pipes.0.push(spawn_pipe(pipe, stderr.clone()));
+        pipes.spawn(read_pipe(pipe, stderr.clone(), tx, |text| {
+            ToolDelta::Stderr { text }
+        }));
     }
 
-    let (status, timed_out) =
-        match tokio::time::timeout(Duration::from_millis(timeout), child.wait()).await {
-            Ok(status) => (
-                status.map_err(|error| {
-                    CoreError::Denied(format!("cannot wait for the child: {error}"))
+    let (status, timed_out) = match timeout(Duration::from_millis(ms), child.wait()).await {
+        Ok(status) => (
+            status.map_err(|error| {
+                ToolError::Denied(format!("cannot wait for the child: {error}"))
+            })?,
+            false,
+        ),
+        Err(_) => {
+            let _ = child.kill().await;
+            (
+                child.wait().await.map_err(|error| {
+                    ToolError::Denied(format!("cannot reap the child: {error}"))
                 })?,
-                false,
-            ),
-            Err(_) => {
-                let _ = child.kill().await;
-                (
-                    child.wait().await.map_err(|error| {
-                        CoreError::Denied(format!("cannot reap the child: {error}"))
-                    })?,
-                    true,
-                )
-            }
-        };
-
-    let _ = tokio::time::timeout(PIPE_GRACE, async {
-        for task in &mut pipes.0 {
-            let _ = task.await;
+                true,
+            )
         }
+    };
+
+    let drained = timeout(PIPE_GRACE, async {
+        while let Some(result) = pipes.join_next().await {
+            result
+                .map_err(|error| ToolError::Internal(format!("output task failed: {error}")))??;
+        }
+        Ok::<_, ToolError>(())
     })
     .await;
-
+    let incomplete = match drained {
+        Ok(result) => {
+            result?;
+            false
+        }
+        Err(_) => true,
+    };
     Ok(json!({
         "code": status.code(),
         "timed_out": timed_out,
-        "truncated": stdout.truncated() || stderr.truncated(),
+        "truncated": incomplete || stdout.truncated() || stderr.truncated(),
         "stdout": stdout.text(),
         "stderr": stderr.text(),
     }))
-}
-
-struct Pipes(Vec<JoinHandle<()>>);
-
-impl Drop for Pipes {
-    fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
-        }
-    }
 }
 
 #[derive(Clone, Default)]
@@ -524,17 +427,175 @@ impl Capture {
     }
 }
 
-fn spawn_pipe<R>(mut pipe: R, capture: Capture) -> JoinHandle<()>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut buffer = [0u8; 8192];
-        loop {
-            match pipe.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => capture.append(&buffer[..read]),
+async fn read_pipe(
+    mut pipe: impl AsyncRead + Unpin,
+    capture: Capture,
+    tx: mpsc::Sender<ToolDelta>,
+    delta: fn(String) -> ToolDelta,
+) -> Result<()> {
+    let mut decoder = UTF_8.new_decoder_without_bom_handling();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let n = pipe
+            .read(&mut buffer)
+            .await
+            .map_err(|e| ToolError::Internal(format!("cannot read process output: {e}")))?;
+        let chunk = &buffer[..n];
+        capture.append(chunk);
+        let mut text =
+            String::with_capacity(decoder.max_utf8_buffer_length(n).unwrap_or(3 * (n + 4)));
+        let _ = decoder.decode_to_string(chunk, &mut text, n == 0);
+        if !text.is_empty() {
+            // Only live updates are dropped when the queue fills
+            let _ = tx.try_send(delta(text));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Capture, Fs, OUTPUT_LIMIT, read_pipe};
+    use agent::tools::{CallCtx, ToolChunk, ToolDelta, ToolHost, ToolRequest, ToolStream};
+    use futures::StreamExt;
+    use serde_json::{Value, json};
+    use std::time::Duration;
+    use std::{env, fs};
+    use tempfile::tempdir;
+    use tokio::sync::mpsc;
+    use tokio::time::{Instant, timeout};
+
+    fn call<'a>(host: &'a Fs, name: &str, arguments: Value) -> ToolStream<'a> {
+        let request = ToolRequest {
+            source: "_builtin".into(),
+            server_name: "fs".into(),
+            tool_name: name.into(),
+            arguments,
+        };
+        let ctx = CallCtx {
+            contexts: None,
+            node: 1,
+            call_id: "call".into(),
+            cancel: Default::default(),
+            deadline: Instant::now() + host.timeout(&request),
+        };
+        host.call(request, ctx)
+    }
+
+    async fn finish(mut stream: ToolStream<'_>) -> Value {
+        while let Some(chunk) = stream.next().await {
+            if let ToolChunk::Finish(value) = chunk.expect("tool") {
+                assert!(stream.next().await.is_none());
+                return value;
             }
         }
-    })
+        panic!("missing result")
+    }
+
+    #[tokio::test]
+    async fn pipe_preserves_a_split_utf8_character() {
+        let mut input = "x".repeat(8191);
+        input.push('你');
+        let (tx, mut rx) = mpsc::channel(2);
+        read_pipe(input.as_bytes(), Capture::default(), tx, |text| {
+            ToolDelta::Stdout { text }
+        })
+        .await
+        .expect("read");
+        let mut result = String::new();
+        while let Some(ToolDelta::Stdout { text }) = rx.recv().await {
+            result.push_str(&text);
+        }
+        assert_eq!(result, input);
+    }
+
+    #[tokio::test]
+    async fn requires_absolute_paths_and_scans_all_directories() {
+        let dir = tempdir().expect("dir");
+        let host = Fs;
+        for name in [".hidden", "target", "node_modules"] {
+            fs::create_dir(dir.path().join(name)).expect("mkdir");
+        }
+        let scan = finish(call(&host, "scan", json!({"path":dir.path()}))).await;
+        assert_eq!(scan["entries"].as_array().expect("entries").len(), 3);
+        for (name, args) in [
+            ("read", json!({"path":"x"})),
+            ("write", json!({"path":"x","data":"y"})),
+            ("scan", json!({"path":"."})),
+        ] {
+            let error = call(&host, name, args)
+                .next()
+                .await
+                .expect("chunk")
+                .expect_err("relative");
+            assert!(error.to_string().contains("absolute"));
+        }
+        let path = dir.path().join(".hidden/new");
+        finish(call(&host, "write", json!({"path":path,"data":"y"}))).await;
+        assert_eq!(
+            finish(call(&host, "read", json!({"path":path}))).await["content"],
+            "y"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_uses_optional_cwd_and_streams_before_exit() {
+        let dir = tempdir().expect("dir");
+        let host = Fs;
+        let actual = finish(call(&host, "exec", json!({"command":"/bin/pwd"}))).await;
+        assert_eq!(
+            actual["stdout"].as_str().expect("directory").trim(),
+            env::current_dir().expect("cwd").to_string_lossy()
+        );
+        let mut stream = call(
+            &host,
+            "exec",
+            json!({"command":"/bin/sh","cwd":dir.path(),"args":["-c","printf 'tick\\r' >&2; while [ ! -e release ]; do sleep 0.02; done; pwd"],"timeout_ms":4000}),
+        );
+        let first = timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("live output")
+            .expect("chunk")
+            .expect("stderr");
+        fs::write(dir.path().join("release"), "").expect("release");
+        assert_eq!(
+            first,
+            ToolChunk::Delta(ToolDelta::Stderr {
+                text: "tick\r".into()
+            })
+        );
+        let result = finish(stream).await;
+        assert_eq!(result["timed_out"], false);
+        assert_eq!(
+            result["stdout"].as_str().expect("stdout").trim(),
+            dir.path().canonicalize().expect("cwd").to_string_lossy()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_times_out_and_drains_past_the_capture_limit() {
+        let host = Fs;
+        let result = finish(call(
+            &host,
+            "exec",
+            json!({"command":"/bin/sleep","args":["5"],"timeout_ms":30}),
+        ))
+        .await;
+        assert_eq!(result["timed_out"], true);
+        let result = finish(call(
+            &host,
+            "exec",
+            json!({"command":"/bin/sh","args":["-c","printf '%0100000d' 0"]}),
+        ))
+        .await;
+        assert_eq!(result["truncated"], true);
+        assert_eq!(
+            result["stdout"].as_str().expect("stdout").len(),
+            OUTPUT_LIMIT
+        );
+    }
 }

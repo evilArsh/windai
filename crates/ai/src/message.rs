@@ -7,13 +7,13 @@ use std::fmt;
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
 pub struct Usage {
-    /// 含缓存命中的输入
+    /// Total input tokens, including cached tokens
     pub input_tokens: i32,
-    /// 含推理的输出
+    /// Total output tokens, including reasoning tokens
     pub output_tokens: i32,
-    /// 命中缓存的输入
+    /// Input tokens served from the cache
     pub cached_input_tokens: Option<i32>,
-    /// 写入缓存的输入
+    /// Input tokens written to the cache
     pub cache_write_tokens: Option<i32>,
 }
 
@@ -149,7 +149,6 @@ impl Content {
         }
     }
 
-    /// 由本地路径在请求构造时读取
     #[inline]
     pub fn new_file_source(source: impl Into<String>) -> Self {
         Self::File {
@@ -236,7 +235,6 @@ impl Message {
         self.content.push(content);
     }
 
-    /// 将所有 `content` 合并为一个 `vec![Content::Text(..)]` 文本数据
     pub fn to_text_content(self, new_role: Role) -> Self {
         let text = self
             .content
@@ -251,7 +249,6 @@ impl Message {
         }
     }
 
-    /// 将所有 `content` 合并为纯文本数据
     pub fn to_text(self) -> String {
         self.content
             .iter()

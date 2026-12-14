@@ -1,4 +1,5 @@
 use crate::block::BlockDelta;
+use crate::tools::{CallOptions, ToolDelta};
 use crate::tree::{NodeId, Phase, Spawn};
 use ai::{Content, Message, Role};
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,8 @@ pub enum Kind {
         call_id: String,
         tool: String,
         args: Value,
+        #[serde(default)]
+        options: CallOptions,
     },
     /// Selected model
     Select { model: ModelId },
@@ -71,6 +74,11 @@ pub enum Kind {
     Phase { to: Phase },
     /// Streaming delta
     Delta { delta: Vec<BlockDelta> },
+    /// Live tool output omitted from the session log
+    ToolDelta {
+        call_id: String,
+        delta: Vec<ToolDelta>,
+    },
     /// Recorded fault
     Fault { error: String },
 }
@@ -181,6 +189,7 @@ impl Context {
         call_id: impl Into<String>,
         tool: impl Into<String>,
         args: Value,
+        options: CallOptions,
     ) -> Self {
         Self::new(
             node,
@@ -188,6 +197,7 @@ impl Context {
                 call_id: call_id.into(),
                 tool: tool.into(),
                 args,
+                options,
             },
         )
     }
@@ -515,7 +525,7 @@ mod tests {
             assert!(entry.should_record(), "{:?}", entry.data);
         }
         for entry in [
-            Context::approve(2, "id", "tool", json!({})),
+            Context::approve(2, "id", "tool", json!({}), Default::default()),
             Context::phase(2, Phase::Done),
             Context::delta(2, vec![]),
         ] {

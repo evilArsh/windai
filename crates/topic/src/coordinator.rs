@@ -176,7 +176,6 @@ impl Coordinator {
         self.reconcile(&mut state, &mut hub, None, false);
     }
 
-    /// 按完整引用集合对齐，避免同一批次内在主题之间转移引用时重启连接
     fn reconcile(
         &self,
         state: &mut State,

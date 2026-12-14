@@ -17,7 +17,7 @@ struct EventBuilder {
 }
 
 impl EventBuilder {
-    /// 以下步骤摘自 HTML 规范
+    /// Field processing rules from the HTML Standard
     ///
     /// -> If the field name is "event"
     ///    Set the event type buffer to field value.
@@ -46,7 +46,7 @@ impl EventBuilder {
                         self.event.event = val.to_string();
                     }
                     "data" => {
-                        // FIXME: 解析层跳过 `[DONE]` 会丢掉事件，需要重新考虑
+                        // FIXME: Filtering `[DONE]` here can discard a valid SSE event
                         if val == "[DONE]" {
                             return;
                         }
@@ -71,7 +71,7 @@ impl EventBuilder {
         }
     }
 
-    /// 以下步骤摘自 HTML 规范
+    /// Event dispatch steps from the HTML Standard
     ///
     /// 1. Set the last event ID string of the event source to the value of the last event ID
     ///    buffer. The buffer does not get reset, so the last event ID string of the event source
@@ -150,12 +150,10 @@ impl<S> EventStream<S> {
         }
     }
 
-    // /// 设置流的 last event ID，用于以先前的 last event ID 初始化流
     // pub fn set_last_event_id(&mut self, id: impl Into<String>) {
     //     self.last_event_id = id.into();
     // }
 
-    // /// 获取流的 last event ID
     // pub fn last_event_id(&self) -> &str {
     //     &self.last_event_id
     // }

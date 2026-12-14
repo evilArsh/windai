@@ -11,7 +11,7 @@ const DIGEST_BYTES: usize = 8;
 pub struct FileStamp {
     pub size: u64,
     pub modified_ns: i64,
-    /// 文件字节 SHA-256 的前 8 字节，十六进制
+    /// First 8 bytes of the file's SHA-256 digest in lowercase hex
     pub digest: String,
 }
 

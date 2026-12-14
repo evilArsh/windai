@@ -1,5 +1,3 @@
-//! 从字节流构造事件流，并解析服务端发送事件（SSE）
-
 mod event;
 mod event_stream;
 mod parser;

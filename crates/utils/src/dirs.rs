@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
+const TOPIC_META_FILE: &str = "meta.json";
 const MODS_DIR: &str = "mods";
 const SESSIONS_DIR: &str = "sessions";
 const FALLBACK_ROOT: &str = ".windai";
@@ -19,7 +20,6 @@ impl AppDirs {
         Self { root: root.into() }
     }
 
-    /// 读取 `WIND_ROOT_DIR`，缺省为 `<用户主目录>/.windai`
     pub fn resolve() -> Self {
         Self::select(env::var(ROOT_ENV).ok(), env::home_dir())
     }
@@ -42,7 +42,6 @@ impl AppDirs {
         self.root.join(MODS_DIR)
     }
 
-    /// mod 目录，版本号只记录在 `mod.json` 里，磁盘上没有版本层级
     pub fn mod_root(&self, name: &str) -> PathBuf {
         self.mods_root().join(name)
     }
@@ -53,6 +52,10 @@ impl AppDirs {
 
     pub fn topic_dir(&self, topic: &str) -> PathBuf {
         self.sessions_root().join(topic)
+    }
+
+    pub fn topic_meta(&self, topic: &str) -> PathBuf {
+        self.topic_dir(topic).join(TOPIC_META_FILE)
     }
 
     pub fn session_file(&self, topic: &str, session: &str) -> PathBuf {

@@ -4,7 +4,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// 记录扫描实际访问的文件和目录，包含尚未创建的资源根目录
+/// Scanned paths, including resource directories that do not yet exist
 #[derive(Default, Debug)]
 pub(crate) struct Inputs(Vec<(PathBuf, Option<Stamp>)>);
 
@@ -51,7 +51,6 @@ pub fn error(path: &Path, reason: impl ToString) -> ModError {
     }
 }
 
-/// 只有确认路径不存在时才视为删除，断开的符号链接属于读取失败
 pub fn metadata(path: &Path) -> Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_symlink() => fs::metadata(path).map(Some).map_err(|e| error(path, e)),

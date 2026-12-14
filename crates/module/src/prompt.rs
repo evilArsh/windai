@@ -6,11 +6,10 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-/// 一个提示词文件及其内容
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptMeta {
     pub id: String,
-    /// 提示词文件的绝对路径
+    /// Canonical path to the prompt file
     pub path: String,
     pub content: String,
     pub stamp: FileStamp,
@@ -31,7 +30,6 @@ pub(crate) fn scan(root: &Path, inputs: &mut scan::Inputs) -> Result<Vec<PromptM
 fn from_file(path: &Path) -> io::Result<PromptMeta> {
     let metadata = fs::metadata(path)?;
     let bytes = fs::read(path)?;
-    // 内容与标记出自同一次读，避免注入的内容和记录的标记来自不同版本
     let stamp = FileStamp::of_bytes(&bytes, &metadata);
     let content = String::from_utf8(bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;

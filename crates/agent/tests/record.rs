@@ -19,8 +19,9 @@ fn reader_continues_after_invalid_json_and_utf8() {
 use agent::block::BlockDelta;
 use agent::context::{Contexts, StopReason};
 use agent::log::fold;
+use agent::tools::{CallOptions, Mode};
 use agent::tree::event::{Effect, Event};
-use agent::tree::{ModelRun, NodeId, Phase, Plan, Spawn, Step, ToolCall, Tree};
+use agent::tree::{NodeId, Phase, Plan, Spawn, SpawnTarget, Step, Tree};
 use serde_json::json;
 use std::collections::{HashSet, VecDeque};
 use tokio::sync::broadcast;
@@ -132,6 +133,11 @@ impl Session {
                 Kind::Message { .. } => {
                     assert!(anchors.contains(entry.parent_id.as_ref().unwrap()))
                 }
+                Kind::Spawn {
+                    data: Some(spawn), ..
+                } if spawn.is_call() || spawn.options.approval => {
+                    assert!(anchors.contains(entry.parent_id.as_ref().unwrap()))
+                }
                 _ => assert!(entry.parent_id.is_none()),
             }
         }
@@ -162,14 +168,33 @@ impl Session {
 }
 
 fn tool(detached: bool, fork: bool) -> Spawn {
-    Spawn::ToolCall(ToolCall {
+    Spawn {
         tool: "tool".into(),
-        call_id: "call".into(),
-        call_params: Some(json!({})),
-        detached,
-        fork,
-        suspended: false,
-    })
+        options: CallOptions {
+            mode: if detached {
+                Mode::Background
+            } else {
+                Mode::Sync
+            },
+            fork,
+            ..Default::default()
+        },
+        target: SpawnTarget::Tool {
+            call_id: "call".into(),
+            params: Some(json!({})),
+        },
+    }
+}
+
+fn model_call(id: &str, input: &str, options: CallOptions) -> Spawn {
+    Spawn {
+        tool: "model".into(),
+        options,
+        target: SpawnTarget::Model {
+            call_id: Some(id.into()),
+            input: vec![Content::new_text(input)],
+        },
+    }
 }
 
 #[test]
@@ -318,12 +343,14 @@ fn a_late_background_result_reopens_the_parent_after_its_sync_call_finishes() {
     let mut s = Session::new();
     s.enqueue("task");
     let original = s.tree.node(1).unwrap().anchor().unwrap().to_owned();
-    let background = Spawn::ModelRun(ModelRun {
-        call_id: Some("background".into()),
-        input: vec![Content::new_text("background work")],
-        detached: true,
-        ..Default::default()
-    });
+    let background = model_call(
+        "background",
+        "background work",
+        CallOptions {
+            mode: Mode::Background,
+            ..Default::default()
+        },
+    );
     s.complete(
         1,
         tool_requests(&["background", "call"]),
@@ -366,12 +393,15 @@ fn a_reopened_model_fork_keeps_its_history_and_delivers_only_once() {
     s.enqueue("previous task");
     s.complete(1, text(Role::Assistant, "previous answer"), None);
     s.enqueue("delegate");
-    s.call(Spawn::ModelRun(ModelRun {
-        call_id: Some("call".into()),
-        input: vec![Content::new_text("child task")],
-        fork: true,
-        ..Default::default()
-    }));
+    s.call(model_call(
+        "call",
+        "child task",
+        CallOptions {
+            fork: true,
+            ..Default::default()
+        },
+    ));
+
     s.complete(2, text(Role::Assistant, "child answer"), None);
     s.complete(1, text(Role::Assistant, "summary"), None);
     s.tree = Tree::restore(fold(s.records()), broadcast::channel(16).0);
@@ -408,11 +438,15 @@ fn a_reopened_model_fork_keeps_its_history_and_delivers_only_once() {
 fn model_result_uses_the_parent_anchor_on_delivery() {
     let mut s = Session::new();
     s.enqueue("parent");
-    s.call(Spawn::ModelRun(ModelRun {
-        call_id: Some("call".into()),
-        input: vec![Content::new_text("child")],
-        ..Default::default()
-    }));
+    s.call(model_call(
+        "call",
+        "child",
+        CallOptions {
+            fork: false,
+            ..Default::default()
+        },
+    ));
+
     s.complete(2, text(Role::User, "recognized"), None);
     for node in s.tree.nodes() {
         let entry = node.contexts().entries().last().unwrap();
@@ -506,6 +540,8 @@ fn system_entries_recover_as_independent_prompts_without_a_user_anchor() {
 fn recovery_only_accepts_anchors_already_seen_in_user_messages() {
     let prompt = Context::prompt(1, text(Role::User, "prefix")).unwrap();
     let user = Context::message(1, text(Role::User, "task"));
+    let mut child = Context::spawn(2, Some(1), None);
+    child.parent_id = Some(user.id.clone());
     let response = |id: &str| {
         let mut entry = Context::message(2, text(Role::Assistant, "response"));
         entry.parent_id = Some(id.into());
@@ -514,7 +550,7 @@ fn recovery_only_accepts_anchors_already_seen_in_user_messages() {
     let nodes = fold(vec![
         Context::spawn(3, Some(1), None),
         Context::spawn(1, None, None),
-        Context::spawn(2, Some(1), None),
+        child,
         prompt.clone(),
         response(&prompt.id),
         response(&user.id),
@@ -523,7 +559,11 @@ fn recovery_only_accepts_anchors_already_seen_in_user_messages() {
     ]);
     assert_eq!(nodes.len(), 2);
     assert_eq!(nodes[0].contexts().len(), 1);
-    assert_eq!(nodes[1].contexts().len(), 1);
+    assert!(nodes[1].anchor().is_none());
+    assert_eq!(
+        nodes[1].contexts().messages(),
+        [text(Role::Assistant, "response")]
+    );
     assert_eq!(nodes[1].phase(), Phase::Done);
     let mut projection = Contexts::default();
     assert!(!projection.push(prompt));
@@ -573,10 +613,9 @@ fn cancelling_only_the_tool_preserves_the_parents_completed_continuation() {
 fn delayed_approval_keeps_the_detached_tools_original_anchor() {
     let mut s = Session::new();
     s.enqueue("first");
+    let original = s.tree.node(1).unwrap().anchor().unwrap().to_owned();
     let mut spawn = tool(true, false);
-    if let Spawn::ToolCall(call) = &mut spawn {
-        call.suspended = true;
-    }
+    spawn.options.approval = true;
     s.call(spawn);
     s.complete(1, text(Role::Assistant, "started"), None);
     s.enqueue("second");
@@ -584,6 +623,9 @@ fn delayed_approval_keeps_the_detached_tools_original_anchor() {
         node: 2,
         call_id: "call".into(),
     });
+    let restored = fold(s.records());
+    assert_eq!(restored[1].anchor(), Some(original.as_str()));
+    assert!(restored[1].contexts().is_empty());
     s.complete(2, text(Role::Assistant, "result"), None);
     s.complete(1, text(Role::Assistant, "second done"), None);
     s.complete(1, text(Role::Assistant, "all done"), None);
@@ -610,6 +652,12 @@ fn late_job_events_are_ignored_while_the_next_task_is_running() {
         node: 1,
         job: old_job,
         delta: delta.clone(),
+    });
+    s.apply(Event::ToolDelta {
+        node: 1,
+        job: old_job,
+        call_id: "expired".into(),
+        delta: vec![],
     });
     s.apply(Event::Failed {
         node: 1,
@@ -658,13 +706,17 @@ fn the_parent_waits_for_the_approved_call_after_a_sibling_is_denied() {
     let steps = calls
         .iter()
         .map(|&id| {
-            Step::Spawn(Spawn::ToolCall(ToolCall {
+            Step::Spawn(Spawn {
                 tool: "tool".into(),
-                call_id: id.into(),
-                call_params: Some(json!({"op": id})),
-                suspended: true,
-                ..Default::default()
-            }))
+                options: CallOptions {
+                    approval: true,
+                    ..Default::default()
+                },
+                target: SpawnTarget::Tool {
+                    call_id: id.into(),
+                    params: Some(json!({"op":id})),
+                },
+            })
         })
         .collect();
     s.complete(1, tool_requests(&calls), Some(Plan { steps }));
@@ -674,6 +726,7 @@ fn the_parent_waits_for_the_approved_call_after_a_sibling_is_denied() {
             call_id,
             tool,
             args,
+            ..
         } = event.data
         {
             approvals.push((event.node, call_id, tool, args));
@@ -736,11 +789,14 @@ fn duplicate_call_ids_fail_before_dispatching_any_step() {
     let steps = calls
         .iter()
         .map(|&id| {
-            Step::Spawn(Spawn::ToolCall(ToolCall {
+            Step::Spawn(Spawn {
                 tool: "tool".into(),
-                call_id: id.into(),
-                ..Default::default()
-            }))
+                options: Default::default(),
+                target: SpawnTarget::Tool {
+                    call_id: id.into(),
+                    params: None,
+                },
+            })
         })
         .collect();
     s.complete(1, tool_requests(&calls), Some(Plan { steps }));
@@ -807,13 +863,15 @@ fn a_reopened_session_keeps_the_repaired_tool_result_before_the_next_task() {
 fn a_failed_fork_suppresses_only_its_branch_and_still_reports_faults() {
     let mut s = Session::new();
     s.enqueue("parent");
-    s.call(Spawn::ModelRun(ModelRun {
-        tool: "model".into(),
-        call_id: Some("call".into()),
-        input: vec![Content::new_text("child")],
-        fork: true,
-        ..Default::default()
-    }));
+    s.call(model_call(
+        "call",
+        "child",
+        CallOptions {
+            fork: true,
+            ..Default::default()
+        },
+    ));
+
     let fork = s
         .records()
         .into_iter()
@@ -874,4 +932,118 @@ fn a_user_task_launches_directly_and_cannot_consume_queued_input_twice() {
     );
     assert!(tree.reduce(enqueue("later")).is_empty());
     assert_eq!(tree.node(1).expect("root").pending().len(), 1);
+}
+
+#[test]
+fn model_approval_precedes_launch_and_cannot_be_replayed() {
+    for background in [false, true] {
+        let mut s = Session::new();
+        s.enqueue("delegate");
+        let spawn = model_call(
+            "call",
+            "review me",
+            CallOptions {
+                approval: true,
+                mode: if background {
+                    Mode::Background
+                } else {
+                    Mode::Sync
+                },
+                ..Default::default()
+            },
+        );
+        s.call(spawn);
+        let child = s.tree.node(2).expect("child");
+        assert_eq!(child.phase(), Phase::Suspended);
+        assert!(child.job().is_none());
+        assert_eq!(s.tree.node(1).expect("parent").job().is_some(), background);
+        let mut approvals = 0;
+        while let Ok(event) = s.events.try_recv() {
+            if let Kind::Approve {
+                call_id,
+                args,
+                options,
+                ..
+            } = event.data
+            {
+                assert_eq!(call_id, "call");
+                assert_eq!(args, json!([Content::new_text("review me")]));
+                assert_eq!(options.mode.is_background(), background);
+                approvals += 1;
+            }
+        }
+        assert_eq!(approvals, 1);
+        let approve = || Event::Approve {
+            node: 2,
+            call_id: "call".into(),
+        };
+        s.apply(approve());
+        let child = s.tree.node(2).expect("approved child");
+        assert!(child.job().is_some());
+        assert_eq!(child.contexts().messages(), [text(Role::User, "review me")]);
+        assert!(s.tree.reduce(approve()).is_empty());
+    }
+}
+
+#[test]
+fn denied_or_aborted_model_input_never_reaches_a_later_job() {
+    for abort in [true, false] {
+        let mut s = Session::new();
+        s.enqueue("unapproved history");
+        s.complete(1, text(Role::Assistant, "previous answer"), None);
+        s.enqueue("delegate");
+        s.call(model_call(
+            "call",
+            "unapproved",
+            CallOptions {
+                fork: true,
+                approval: true,
+                ..Default::default()
+            },
+        ));
+        s.apply(Event::Enqueue {
+            node: Some(2),
+            input: text(Role::User, "extra"),
+        });
+        s.apply(Event::AppendPrompt {
+            node: Some(2),
+            prompt: text(Role::System, "extra"),
+        });
+        assert!(s.tree.node(2).expect("waiting").pending().is_empty());
+        s.apply(if abort {
+            Event::Abort { node: 2 }
+        } else {
+            Event::Deny {
+                node: 2,
+                call_id: "call".into(),
+                reason: "denied".into(),
+            }
+        });
+        assert!(s.tree.node(2).expect("closed").job().is_none());
+        assert!(
+            !s.records()
+                .iter()
+                .any(|event| event.node == 2 && matches!(event.data, Kind::Fork { .. }))
+        );
+        let mut restored = Tree::restore(fold(s.records()), broadcast::channel(16).0);
+        assert_eq!(
+            restored.node(2).unwrap().anchor(),
+            s.tree.node(2).unwrap().anchor()
+        );
+        for tree in [&mut s.tree, &mut restored] {
+            tree.reduce(Event::Enqueue {
+                node: Some(2),
+                input: text(Role::User, "new"),
+            });
+            assert!(
+                !tree
+                    .node(2)
+                    .expect("child")
+                    .contexts()
+                    .messages()
+                    .into_iter()
+                    .any(|msg| msg.to_text().contains("unapproved"))
+            );
+        }
+    }
 }

@@ -9,29 +9,19 @@ use std::path::{Component, Path};
 use url::Url;
 use utils::name::{is_lower_name, is_symbol};
 
-/// 清单文件名
 pub const MOD_MANIFEST: &str = "mod.json";
-/// 默认的 mcp 子根目录
 pub const MOD_MCP_DIR: &str = "./mcp";
-/// 默认的 skills 子根目录
 pub const MOD_SKILLS_DIR: &str = "./skills";
-/// 默认的 prompts 子根目录
 pub const MOD_PROMPTS_DIR: &str = "./prompts";
-/// 默认的 models 子根目录
 pub const MOD_MODELS_DIR: &str = "./models";
-/// 可作为 prompt 读取的扩展名
 pub const MOD_PROMPT_EXTS: [&str; 3] = ["md", "txt", "html"];
 
 const NAME_MIN: usize = 2;
-/// 名字与标识符的长度上限
 const NAME_MAX: usize = 40;
-/// 名字的字符集为 `^[a-z][a-z0-9_-]{1,39}$`
 const NAME_HINT: &str = "must start with a lowercase letter and hold 2 to 40 characters from \
                          lowercase letters, digits, underscores and hyphens";
-/// 标识符的字符集为 `^[a-zA-Z_][a-zA-Z0-9_-]{0,39}$`
 const SYMBOL_HINT: &str = "must start with a letter or an underscore and hold at most 40 \
                            letters, digits, underscores or hyphens";
-/// 命令行的每个词都不能向上跳出所在目录
 const COMMAND_HINT: &str = "must not contain a `..` path component";
 const MAX_DESCRIPTION_LEN: usize = 500;
 const MIN_URL_LEN: usize = 8;
@@ -45,7 +35,7 @@ pub struct Manifest {
     /// Monotonically increasing version, at least 1.
     #[schemars(range(min = 1))]
     pub version: u32,
-    /// 新建主题时是否默认启用此 mod
+    /// Enable this mod by default in new topics
     #[serde(default)]
     pub default_enabled: bool,
     /// Human readable description, at most 500 characters.

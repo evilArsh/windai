@@ -376,7 +376,7 @@ fn find_mapping<'a>(
 fn eval_compute(op_tree: &Node, current_value: Option<&Value>, ctx: &EvalContext) -> Result<Value> {
     let mut eval_ctx = HashMapContext::new();
     let _ = eval_ctx.set_value("$value".to_string(), json_to_evalexpr(current_value));
-    // TODO: 支持嵌套上下文路径
+    // TODO: Support nested `$ctx` paths in expressions
     for (k, v) in ctx.entries() {
         let _ = eval_ctx.set_value(format!("$ctx.{k}"), json_to_evalexpr(Some(v)));
     }
@@ -426,7 +426,7 @@ fn evalexpr_to_json(v: evalexpr::Value) -> Value {
     }
 }
 
-/// TODO: 合并时是否跳过 body 已有的字段尚未定
+/// TODO: Decide whether merges should preserve existing request fields
 fn merge_root(body: &mut serde_json::Map<String, Value>, map: &serde_json::Map<String, Value>) {
     for (k, v) in map {
         match (body.get_mut(k), v) {

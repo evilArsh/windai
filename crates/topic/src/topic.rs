@@ -47,7 +47,7 @@ pub struct SessionSnapshot {
     pub source: HistorySource,
     pub revision: u64,
     pub nodes: BTreeMap<NodeId, NodeSnapshot>,
-    /// 尚无节点时，首项任务将收到的提示
+    /// Prompt for the first task in an empty session
     pub initial_prompt: Option<PreparedPrompt>,
 }
 
@@ -254,7 +254,7 @@ impl Topic {
         let mut recovered = None;
         if let Some(id) = &session {
             if let Some(handle) = self.active(id).await {
-                // 订阅前完成此前已入队的输入
+                // Wait for previously queued input before subscribing
                 handle.snapshot().await?;
             } else {
                 let path = storage::session_path(&self.state.dirs, &self.state.id, id)?;

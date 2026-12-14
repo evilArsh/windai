@@ -11,7 +11,9 @@ nanoid = { workspace = true }
 chrono = { workspace = true }
 agent = { workspace = true }
 ai = { workspace = true }
-async-trait = { workspace = true }
+async-stream = { workspace = true }
+futures = { workspace = true }
+encoding_rs = { workspace = true }
 log = { workspace = true }
 mcp = { workspace = true }
 module = { workspace = true }

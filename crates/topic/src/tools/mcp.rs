@@ -1,13 +1,15 @@
-use agent::error::{CoreError, Result};
-use agent::tools::{CallCtx, Tool, ToolHost};
-use async_trait::async_trait;
-use mcp::{CallOutcome, RegistryHandle};
+use agent::tools::{
+    CallCtx, Tool, ToolCapabilities, ToolChunk, ToolDelta, ToolError, ToolHost, ToolProgress,
+    ToolRequest, ToolStream,
+};
+use async_stream::try_stream;
+use futures::StreamExt;
+use mcp::{CallEvent, CallOutcome, RegistryHandle};
 use schemars::Schema;
-use serde_json::Value;
+use std::time::Duration;
 
 pub struct Mcp(pub RegistryHandle);
 
-#[async_trait]
 impl ToolHost for Mcp {
     fn source(&self) -> &str {
         "mcp"
@@ -25,38 +27,34 @@ impl ToolHost for Mcp {
                     tool_name: entry.tool.name,
                     description: entry.tool.description.unwrap_or_default(),
                     input: Some(schema),
-                    mode: true,
-                    fork: false,
-                    approval: true,
+                    capabilities: ToolCapabilities::STANDARD,
                 })
             })
             .collect()
     }
 
-    async fn call(
-        &self,
-        source: &str,
-        server_name: &str,
-        name: &str,
-        arguments: Value,
-        ctx: CallCtx,
-    ) -> Result<Value> {
-        match self
-            .0
-            .call(
-                source,
-                server_name,
-                name,
-                arguments,
-                ctx.cancel,
-                ctx.deadline,
-            )
-            .await
-        {
-            CallOutcome::Ok(result) => Ok(result),
-            CallOutcome::Failed(_) => Err(CoreError::Denied(format!(
-                "MCP call failed: {source}/{server_name}/{name}"
-            ))),
-        }
+    fn timeout(&self, _: &ToolRequest) -> Duration {
+        Duration::from_secs(120)
+    }
+
+    fn call(&self, request: ToolRequest, ctx: CallCtx) -> ToolStream<'_> {
+        Box::pin(try_stream! {
+            let ToolRequest { source, server_name, tool_name, arguments } = request;
+            let mut stream = self.0.call_stream(&source, &server_name, &tool_name, arguments, ctx.cancel, ctx.deadline);
+            while let Some(event) = stream.next().await {
+                match event {
+                    CallEvent::Progress {progress, total, message} => {
+                        yield ToolChunk::Delta(ToolDelta::Progress(ToolProgress {progress,total,message}));
+                    }
+                    CallEvent::Finish(CallOutcome::Ok(value)) => {
+                        yield ToolChunk::Finish(value);
+                        return;
+                    }
+                    CallEvent::Finish(CallOutcome::Failed(_)) => {
+                        Err(ToolError::Denied(format!("MCP call failed: {source}/{server_name}/{tool_name}")))?;
+                    }
+                }
+            }
+        })
     }
 }

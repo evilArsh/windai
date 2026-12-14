@@ -15,7 +15,6 @@ use std::ptr;
 use std::sync::{Arc, Mutex, RwLock};
 use utils::dirs::AppDirs;
 
-/// 资源条目的类别
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResourceKind {
@@ -23,22 +22,18 @@ pub enum ResourceKind {
     Skill,
 }
 
-/// 可被注入模型的资源条目
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceEntry {
-    /// mod 名
     pub source: String,
-    /// mod 在清单中声明的版本
     pub version: u32,
     pub kind: ResourceKind,
-    /// 指令为含扩展名的文件名，技能为 frontmatter 的 name
+    /// Filename including extension for instructions, frontmatter `name` for skills
     pub id: String,
-    /// 规范化的绝对路径
+    /// Canonical absolute path
     pub path: String,
     pub stamp: FileStamp,
 }
 
-/// 目录册中的一项，供上层展示
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModInfo {
     pub name: String,
@@ -195,7 +190,6 @@ impl ModuleStore {
             .collect()
     }
 
-    /// 指定 mod 的全部资源条目，按 mod 名、类别、id 排序
     pub fn resources(&self, mods: &BTreeSet<String>) -> Vec<ResourceEntry> {
         let view = self.snapshot();
         let catalog = &view.catalog;

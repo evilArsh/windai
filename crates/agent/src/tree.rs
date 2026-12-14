@@ -5,7 +5,7 @@ mod reduce;
 
 use crate::context::Context;
 use crate::handler::TaskSource;
-pub use node::{ModelRun, Node, Pending, Plan, Spawn, Step, ToolCall};
+pub use node::{Node, Pending, Plan, Spawn, SpawnTarget, Step};
 pub use phase::Phase;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -148,9 +148,9 @@ impl Tree {
             return None;
         }
         let node_id = self.next_node_id();
-        let fork = spawn.as_ref().is_some_and(Spawn::need_fork);
+        let fork = spawn.as_ref().is_some_and(|spawn| spawn.options.fork);
         let mut node = Node::new(node_id, parent, phase);
-        if spawn.as_ref().is_some_and(Spawn::is_call) {
+        if phase.is_suspended() || spawn.as_ref().is_some_and(Spawn::is_call) {
             node.set_anchor(
                 parent
                     .and_then(|id| self.ancestors(id).find_map(Node::anchor))

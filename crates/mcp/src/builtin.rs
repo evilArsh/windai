@@ -6,7 +6,6 @@ use rmcp::ServiceExt;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
-/// 进程内通信缓冲区字节数
 const DUPLEX_BYTES: usize = 64 * 1024;
 
 pub(crate) async fn connect<S>(

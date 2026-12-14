@@ -2,11 +2,11 @@ mod names;
 
 use self::names::ToolNames;
 use super::error::{CoreError, Result};
-use super::jobs::{Job, TaskContext, model::ModelJob, toolcall::ToolCallJob};
-use super::tree::{ModelRun, Plan, Spawn, Step, ToolCall};
+use super::jobs::{Job, model::ModelJob, toolcall::ToolCallJob};
+use super::tree::{Plan, Spawn, SpawnTarget, Step};
 use crate::context::{Context, Contexts};
 use crate::rule::{context_of, rules_of};
-use crate::tools::{self, MODEL_SOURCE, Tool, ToolArg, ToolHost, ToolId};
+use crate::tools::{self, MODEL_SOURCE, Tool, ToolArg, ToolCapabilities, ToolHost, ToolId};
 use ai::{Content, Message, Model, Tools};
 use rand::seq::IteratorRandom;
 use rule::{EvalContext, RuleSet};
@@ -43,9 +43,7 @@ pub(crate) struct RequestTools {
 
 struct DeclaredTool {
     id: ToolId,
-    mode: bool,
-    fork: bool,
-    approval: bool,
+    capabilities: ToolCapabilities,
 }
 
 #[derive(Clone, Default)]
@@ -57,6 +55,22 @@ pub struct Router {
 impl Router {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_defaults() -> Result<Self> {
+        let mut router = Self::new();
+        router.tool_hosts(tools::hosts())?;
+        Ok(router)
+    }
+
+    pub fn tool_hosts(
+        &mut self,
+        hosts: impl IntoIterator<Item = Arc<dyn ToolHost>>,
+    ) -> Result<&mut Self> {
+        for host in hosts {
+            self.tool_host(host)?;
+        }
+        Ok(self)
     }
 
     pub fn model(&mut self, model: Model) -> Result<&mut Self> {
@@ -98,9 +112,7 @@ impl Router {
             };
             let declared = DeclaredTool {
                 id,
-                mode: tool.mode,
-                fork: tool.fork,
-                approval: tool.approval,
+                capabilities: tool.capabilities,
             };
             if request.entries.contains_key(&name) {
                 log::warn!("duplicate tool declaration {name}, skipped");
@@ -157,7 +169,6 @@ impl Router {
         self: &Arc<Self>,
         spawn: &mut Spawn,
         contexts: Arc<Contexts>,
-        ctx: &TaskContext,
     ) -> Result<Box<dyn Job>> {
         if !spawn.is_call() && !contexts.entries().iter().any(Context::is_message) {
             return Err(CoreError::Denied("input content is empty".into()));
@@ -165,31 +176,31 @@ impl Router {
         let tool_name = spawn.tool();
         let id = ToolId::from_full_name(tool_name)
             .ok_or_else(|| CoreError::Denied(format!("invalid tool address: {tool_name}")))?;
-        match spawn {
-            Spawn::ModelRun(run) => {
+        match &mut spawn.target {
+            SpawnTarget::Model { .. } => {
                 let model = self
                     .models
                     .get(&id)
-                    .ok_or_else(|| CoreError::Denied(format!("unknown model: {}", run.tool)))?;
+                    .ok_or_else(|| CoreError::Denied(format!("unknown model: {}", spawn.tool)))?;
                 Ok(Box::new(ModelJob::new(
                     contexts,
                     Arc::clone(model),
                     Arc::clone(self),
                 )))
             }
-            Spawn::ToolCall(call) => {
+            SpawnTarget::Tool { call_id, params } => {
                 let host = self
                     .host(&id.host_source)
-                    .ok_or_else(|| CoreError::Denied(format!("unknown tool: {}", call.tool)))?;
-                let params = call.call_params.take().ok_or_else(|| {
-                    CoreError::Denied(format!("missing params for {}", call.tool))
+                    .ok_or_else(|| CoreError::Denied(format!("unknown tool: {}", spawn.tool)))?;
+                let params = params.take().ok_or_else(|| {
+                    CoreError::Denied(format!("missing params for {}", spawn.tool))
                 })?;
                 Ok(Box::new(ToolCallJob::new(
-                    call.call_id.clone(),
+                    call_id.clone(),
                     id,
                     params,
                     host,
-                    ctx,
+                    spawn.options.fork.then_some(contexts),
                 )))
             }
         }
@@ -229,45 +240,29 @@ impl RequestTools {
             .ok_or_else(|| CoreError::Denied(format!("unknown tool: {tool}")))?;
         let arguments =
             arguments.ok_or_else(|| CoreError::Denied("missing tool arguments".into()))?;
-        let arg: ToolArg = serde_json::from_str(arguments)
+        let arg = ToolArg::parse(arguments)
             .map_err(|error| CoreError::Denied(format!("invalid tool arguments: {error}")))?;
-        if arg.mode.is_some() && !declared.mode {
-            return Err(CoreError::Denied(format!("{tool} does not accept mode")));
-        }
-        if arg.fork.is_some() && !declared.fork {
-            return Err(CoreError::Denied(format!("{tool} does not accept fork")));
-        }
-        let suspended = arg.approval.unwrap_or_default();
-        if suspended && !declared.approval {
-            return Err(CoreError::Denied(format!(
-                "{tool} does not accept approval"
-            )));
-        }
-        let fork = arg.fork.unwrap_or_default();
-        let detached = arg.mode.unwrap_or_default().is_background();
+        arg.options.validate(declared.capabilities)?;
         let address = declared
             .id
             .declared_name()
             .ok_or_else(|| CoreError::Denied(format!("invalid tool address: {tool}")))?;
-        let spawn = if declared.id.host_source == MODEL_SOURCE {
-            Spawn::ModelRun(ModelRun {
-                tool: address.clone(),
+        let target = if declared.id.host_source == MODEL_SOURCE {
+            SpawnTarget::Model {
                 call_id: Some(call_id.to_owned()),
                 input: content_input(arg.params)?,
-                fork,
-                detached,
-            })
+            }
         } else {
-            Spawn::ToolCall(ToolCall {
-                tool: address,
+            SpawnTarget::Tool {
                 call_id: call_id.to_owned(),
-                call_params: Some(arg.params),
-                fork,
-                detached,
-                suspended,
-            })
+                params: Some(arg.params),
+            }
         };
-        Ok(Step::Spawn(spawn))
+        Ok(Step::Spawn(Spawn {
+            tool: address,
+            options: arg.options,
+            target,
+        }))
     }
 }
 
@@ -300,14 +295,15 @@ fn content_input(params: Value) -> Result<Vec<Content>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Context, Contexts, CoreError, Result, Router, Spawn, Step, Tool, ToolHost, ToolId,
+        Context, Contexts, CoreError, Router, SpawnTarget, Step, Tool, ToolCapabilities, ToolHost,
+        ToolId,
     };
     use crate::handler::Command;
     use crate::jobs::TaskContext;
-    use crate::tools::CallCtx;
+    use crate::tools::{CallCtx, ToolChunk, ToolDelta, ToolRequest, ToolStream};
     use crate::tree::event::Event;
     use ai::{AdapterType, Content, Message, Model, Role, Tools};
-    use async_trait::async_trait;
+    use async_stream::try_stream;
     use schemars::schema_for;
     use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
@@ -335,15 +331,12 @@ mod tests {
                     tool_name: "echo".into(),
                     description: String::new(),
                     input: Some(schema_for!(String)),
-                    mode: false,
-                    fork: false,
-                    approval: false,
+                    capabilities: ToolCapabilities::NONE,
                 }]),
             }
         }
     }
 
-    #[async_trait]
     impl ToolHost for Host {
         fn source(&self) -> &str {
             self.source
@@ -353,25 +346,33 @@ mod tests {
             self.tools.lock().unwrap().clone()
         }
 
-        async fn call(
-            &self,
-            source: &str,
-            server_name: &str,
-            tool: &str,
-            arguments: Value,
-            ctx: CallCtx,
-        ) -> Result<Value> {
-            assert_eq!((ctx.call_id.as_str(), ctx.node), ("c", 2));
-            let remaining = ctx.deadline.saturating_duration_since(Instant::now());
-            assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(10));
-            Ok(json!([
-                self.source,
-                source,
-                server_name,
-                tool,
-                arguments,
-                ctx.cancel.is_cancelled()
-            ]))
+        fn timeout(&self, request: &ToolRequest) -> Duration {
+            if request.arguments == "burst" {
+                Duration::from_millis(25)
+            } else {
+                Duration::from_secs(10)
+            }
+        }
+
+        fn call(&self, request: ToolRequest, ctx: CallCtx) -> ToolStream<'_> {
+            Box::pin(try_stream! {
+                assert_eq!((ctx.call_id.as_str(), ctx.node), ("c", 2));
+                let remaining = ctx.deadline.saturating_duration_since(Instant::now());
+                assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(10));
+                if request.arguments == "history" {
+                    yield ToolChunk::Finish(json!(ctx.contexts.as_ref().map(|contexts| contexts.messages())));
+                    return;
+                }
+                if request.arguments == "burst" {
+                    yield ToolChunk::Delta(ToolDelta::Text {text:"你".repeat(25000)});
+                }
+                if request.arguments != "empty" {
+                    yield ToolChunk::Finish(json!([
+                        self.source, request.source, request.server_name,
+                        request.tool_name, request.arguments, ctx.cancel.is_cancelled()
+                    ]));
+                }
+            })
         }
     }
 
@@ -457,9 +458,9 @@ mod tests {
     #[tokio::test]
     async fn jobs_for_the_same_local_tool_name_call_the_requested_host() {
         let mut router = Router::new();
-        for source in ["files", "notes"] {
-            router.tool_host(Arc::new(Host::new(source))).unwrap();
-        }
+        let hosts: Vec<Arc<dyn ToolHost>> =
+            vec![Arc::new(Host::new("files")), Arc::new(Host::new("notes"))];
+        router.tool_hosts(hosts).expect("register both hosts");
         let router = Arc::new(router);
         for source in ["notes", "files"] {
             let name = format!("{source}_m_demo_m_echoes_m_echo");
@@ -472,7 +473,7 @@ mod tests {
                 panic!("expected tool call");
             };
             let job = router
-                .build(&mut spawn, Arc::new(Contexts::default()), &ctx)
+                .build(&mut spawn, Arc::new(Contexts::default()))
                 .unwrap();
             let (tx, mut rx) = mpsc::channel(4);
             job.run(ctx, tx).await;
@@ -531,7 +532,7 @@ mod tests {
             let name = spawn.tool().to_owned();
             let task = task_context();
             let job = router
-                .build(&mut spawn, Arc::new(Contexts::default()), &task)
+                .build(&mut spawn, Arc::new(Contexts::default()))
                 .unwrap();
             task.cancel.cancel();
             let (tx, mut rx) = mpsc::channel(1);
@@ -616,7 +617,7 @@ mod tests {
         let file = Content::new_file("ZG9j", None);
         let arguments = json!({
             "params": [image, Content::new_text("first"), audio, Content::new_text("second"), file],
-            "mode": "background", "fork": true
+            "options": {"mode": "background", "fork": true}
         });
         let plan = router.prepare_tools().plan(&Message::new(
             Role::Assistant,
@@ -632,7 +633,7 @@ mod tests {
             Step::Deny {
                 call_id: unknown, ..
             },
-            Step::Spawn(Spawn::ModelRun(run)),
+            Step::Spawn(run),
             Step::Deny { call_id: empty, .. },
         ] = plan.steps.as_slice()
         else {
@@ -640,13 +641,52 @@ mod tests {
         };
         assert_eq!(unknown, "unknown");
         assert_eq!(empty, "empty");
-        assert_eq!(run.call_id.as_deref(), Some("child"));
+        let SpawnTarget::Model { input, .. } = &run.target else {
+            panic!("expected model")
+        };
+        assert_eq!(run.call_id(), Some("child"));
         assert_eq!(run.tool, tool);
-        assert!(run.detached && run.fork);
+        assert!(run.is_detached() && run.options.fork);
         assert_eq!(
-            json!(run.input),
+            json!(input),
             json!([image, Content::new_text("first\n\nsecond"), audio, file])
         );
+    }
+
+    #[tokio::test]
+    async fn only_forked_calls_receive_the_inherited_snapshot() {
+        let host = Arc::new(Host::new("local"));
+        host.tools.lock().unwrap()[0].capabilities = ToolCapabilities::MODEL;
+        let mut router = Router::new();
+        router.tool_host(host).expect("register host");
+        let router = Arc::new(router);
+        let mut contexts = Contexts::default();
+        let message = Message::new(Role::User, vec![Content::new_text("earlier")]);
+        contexts.push(Context::message(1, message.clone()));
+        for (fork, snapshot, expected) in [
+            (true, contexts.clone(), json!([message])),
+            (true, Contexts::default(), json!([])),
+            (false, contexts, Value::Null),
+        ] {
+            let args = json!({"params":"history","options":{"fork":fork}});
+            let Step::Spawn(mut spawn) = router
+                .prepare_tools()
+                .decide("c", "local_m_demo_m_echoes_m_echo", Some(&args.to_string()))
+                .expect("plan")
+            else {
+                panic!("expected call")
+            };
+            let job = router.build(&mut spawn, Arc::new(snapshot)).expect("build");
+            let (tx, mut rx) = mpsc::channel(4);
+            job.run(task_context(), tx).await;
+            let Some(Command::Event(Event::Completed { result, .. })) = rx.recv().await else {
+                panic!("result")
+            };
+            assert_eq!(
+                result,
+                Message::new(Role::Tool, vec![Content::new_tool_result("c", expected)])
+            );
+        }
     }
 
     #[test]
@@ -662,54 +702,84 @@ mod tests {
             ("c", None),
             ("c", Some("{")),
             ("c", Some("{}")),
+            ("c", Some(r#"["hello",{}]"#)),
+            ("c", Some(r#"{"params":"hello","options":[]}"#)),
             ("c", Some(r#"{"params":"hello","extra":1}"#)),
-            ("c", Some(r#"{"params":"hello","mode":"background"}"#)),
-            ("c", Some(r#"{"params":"hello","fork":true}"#)),
-            ("c", Some(r#"{"params":"hello","approval":true}"#)),
+            ("c", Some(r#"{"params":"hello","fork":false}"#)),
+            (
+                "c",
+                Some(r#"{"params":"hello","options":{"unknown":true}}"#),
+            ),
+            ("c", Some(r#"{"params":"hello","options":{"fork":null}}"#)),
+            (
+                "c",
+                Some(r#"{"params":"hello","options":{"mode":"invalid"}}"#),
+            ),
+            (
+                "c",
+                Some(r#"{"params":"hello","options":{"mode":"background"}}"#),
+            ),
+            ("c", Some(r#"{"params":"hello","options":{"fork":true}}"#)),
+            (
+                "c",
+                Some(r#"{"params":"hello","options":{"approval":true}}"#),
+            ),
         ] {
             assert!(
                 matches!(before.decide(id, tool, invalid), Err(CoreError::Denied(_))),
                 "{id:?} {invalid:?}"
             );
         }
+        for options in [
+            json!({}),
+            json!({"mode":"sync","approval":false,"fork":false}),
+        ] {
+            let arguments = json!({"params":"hello","options":options}).to_string();
+            before
+                .decide("c", tool, Some(&arguments))
+                .expect("explicit defaults");
+        }
         {
             let mut tools = host.tools.lock().unwrap();
             let declaration = &mut tools[0];
-            declaration.fork = true;
-            declaration.mode = true;
-            declaration.approval = true;
+            declaration.capabilities = ToolCapabilities::MODEL;
         }
         let after = router.prepare_tools();
         assert!(
             before
-                .decide("c", tool, Some(r#"{"params":"hello","approval":true}"#))
+                .decide(
+                    "c",
+                    tool,
+                    Some(r#"{"params":"hello","options":{"approval":true}}"#)
+                )
                 .is_err()
         );
         for (arguments, flags) in [
             (args, (false, false, false)),
-            (r#"{"params":"hello","fork":true}"#, (true, false, false)),
             (
-                r#"{"params":"hello","mode":"background"}"#,
+                r#"{"params":"hello","options":{"fork":true}}"#,
+                (true, false, false),
+            ),
+            (
+                r#"{"params":"hello","options":{"mode":"background"}}"#,
                 (false, true, false),
             ),
             (
-                r#"{"params":"hello","approval":true}"#,
+                r#"{"params":"hello","options":{"approval":true}}"#,
                 (false, false, true),
             ),
         ] {
-            let Step::Spawn(Spawn::ToolCall(call)) =
-                after.decide("c", tool, Some(arguments)).unwrap()
-            else {
+            let Step::Spawn(call) = after.decide("c", tool, Some(arguments)).unwrap() else {
                 panic!("expected an external tool call for {arguments}");
             };
             assert_eq!(
-                (call.fork, call.detached, call.suspended),
+                (call.options.fork, call.is_detached(), call.options.approval),
                 flags,
                 "{arguments}"
             );
             assert_eq!(call.tool, tool);
-            assert_eq!(call.call_id, "c");
-            assert_eq!(call.call_params, Some(json!("hello")));
+            assert_eq!(call.call_id(), Some("c"));
+            assert!(matches!(call.target,SpawnTarget::Tool{params:Some(ref v),..} if v == "hello"));
         }
     }
 
@@ -739,12 +809,54 @@ mod tests {
         assert!(contexts.push(request));
         let mut spawn = spawn.clone();
         router
-            .build(&mut spawn, Arc::new(Contexts::default()), &task_context())
+            .build(&mut spawn, Arc::new(Contexts::default()))
             .expect("consume params");
         assert!(matches!(
-            router.build(&mut spawn, Arc::new(contexts), &task_context()),
+            router.build(&mut spawn, Arc::new(contexts)),
             Err(CoreError::Denied(reason)) if reason.contains("missing params")
         ));
+    }
+
+    #[tokio::test]
+    async fn full_batches_flush_before_the_tool_deadline() {
+        let mut router = Router::new();
+        router
+            .tool_host(Arc::new(Host::new("local")))
+            .expect("register");
+        let router = Arc::new(router);
+        let Step::Spawn(mut spawn) = router
+            .prepare_tools()
+            .decide(
+                "c",
+                "local_m_demo_m_echoes_m_echo",
+                Some(r#"{"params":"burst"}"#),
+            )
+            .expect("call")
+        else {
+            panic!("expected call")
+        };
+        let job = router
+            .build(&mut spawn, Arc::new(Contexts::default()))
+            .expect("build");
+        let (tx, mut rx) = mpsc::channel(4);
+        job.run(task_context(), tx).await;
+        let mut text = String::new();
+        loop {
+            match rx.recv().await {
+                Some(Command::Event(Event::ToolDelta { delta, .. })) => {
+                    for part in delta {
+                        let ToolDelta::Text { text: part } = part else {
+                            panic!("expected text")
+                        };
+                        assert!(part.len() <= 64 * 1024);
+                        text.push_str(&part);
+                    }
+                }
+                Some(Command::Event(Event::Completed { .. })) => break,
+                _ => panic!("expected completed call"),
+            }
+        }
+        assert_eq!(text, "你".repeat(25000));
     }
 
     #[tokio::test]
@@ -761,22 +873,32 @@ mod tests {
         let plan = router
             .prepare_tools()
             .plan(&Message::new(Role::Assistant, vec![request]));
-        let [Step::Spawn(Spawn::ToolCall(call))] = plan.steps.as_slice() else {
+        let [Step::Spawn(call)] = plan.steps.as_slice() else {
             panic!("unexpected plan: {:?}", plan.steps);
         };
-        let task = task_context();
         let build = |params: &Value| {
             let mut input = call.clone();
-            input.call_params = Some(params.clone());
+            let SpawnTarget::Tool { params: stored, .. } = &mut input.target else {
+                panic!("tool")
+            };
+            *stored = Some(params.clone());
             router
-                .build(
-                    &mut Spawn::ToolCall(input),
-                    Arc::new(Contexts::default()),
-                    &task,
-                )
+                .build(&mut input, Arc::new(Contexts::default()))
                 .unwrap()
         };
-        let rejected = build(call.call_params.as_ref().expect("params"));
+        let (empty_tx, mut empty_rx) = mpsc::channel(1);
+        build(&json!("empty")).run(task_context(), empty_tx).await;
+        assert!(
+            matches!(empty_rx.recv().await, Some(Command::Event(Event::Failed { error, .. })) if error.contains("without a result"))
+        );
+        let SpawnTarget::Tool {
+            params: Some(params),
+            ..
+        } = &call.target
+        else {
+            panic!("params")
+        };
+        let rejected = build(params);
         let malformed = build(&json!(42));
         let accepted = build(&json!(42));
         let removed = build(&json!(42));

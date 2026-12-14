@@ -1,6 +1,7 @@
 use super::{JobId, NodeId, Plan};
 use crate::block::BlockDelta;
 use crate::context::{Context, ModelId};
+use crate::tools::ToolDelta;
 use ai::Message;
 
 #[derive(Debug)]
@@ -45,6 +46,12 @@ pub enum Event {
         node: NodeId,
         job: Option<JobId>,
         error: String,
+    },
+    ToolDelta {
+        node: NodeId,
+        job: JobId,
+        call_id: String,
+        delta: Vec<ToolDelta>,
     },
     Delta {
         node: NodeId,

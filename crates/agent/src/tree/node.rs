@@ -1,5 +1,6 @@
 use super::{JobId, NodeId, Phase};
 use crate::context::{Context, Contexts, ModelId};
+use crate::tools::CallOptions;
 use ai::{Content, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -28,76 +29,53 @@ impl Step {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Spawn {
-    ModelRun(ModelRun),
-    ToolCall(ToolCall),
+pub struct Spawn {
+    pub tool: String,
+    pub options: CallOptions,
+    #[serde(flatten)]
+    pub target: SpawnTarget,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct ModelRun {
-    pub tool: String,
-    /// The model call may be carried by a tool_call
-    pub call_id: Option<String>,
-    pub input: Vec<Content>,
-    pub fork: bool,
-    pub detached: bool,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct ToolCall {
-    pub tool: String,
-    pub call_id: String,
-    pub call_params: Option<Value>,
-    pub fork: bool,
-    pub detached: bool,
-    pub suspended: bool,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum SpawnTarget {
+    #[serde(rename = "model_run")]
+    Model {
+        call_id: Option<String>,
+        input: Vec<Content>,
+    },
+    #[serde(rename = "tool_call")]
+    Tool {
+        call_id: String,
+        #[serde(rename = "call_params")]
+        params: Option<Value>,
+    },
 }
 
 impl Spawn {
     pub fn tool(&self) -> &str {
-        match self {
-            Self::ModelRun(run) => &run.tool,
-            Self::ToolCall(call) => &call.tool,
-        }
+        &self.tool
     }
 
     pub fn call_id(&self) -> Option<&str> {
-        match self {
-            Self::ModelRun(run) => run.call_id.as_deref(),
-            Self::ToolCall(call) => Some(&call.call_id),
+        match &self.target {
+            SpawnTarget::Model { call_id, .. } => call_id.as_deref(),
+            SpawnTarget::Tool { call_id, .. } => Some(call_id),
         }
     }
 
     pub fn is_call(&self) -> bool {
-        matches!(self, Self::ToolCall(_))
-    }
-
-    pub fn is_suspended(&self) -> bool {
-        match self {
-            Self::ModelRun(_) => false,
-            Self::ToolCall(call) => call.suspended,
-        }
+        matches!(self.target, SpawnTarget::Tool { .. })
     }
 
     pub fn is_detached(&self) -> bool {
-        match self {
-            Self::ModelRun(run) => run.detached,
-            Self::ToolCall(call) => call.detached,
-        }
-    }
-
-    pub fn need_fork(&self) -> bool {
-        match self {
-            Self::ModelRun(run) => run.fork,
-            Self::ToolCall(call) => call.fork,
-        }
+        self.options.mode.is_background()
     }
 
     pub fn take_model_content(&mut self) -> Option<Vec<Content>> {
-        match self {
-            Self::ModelRun(run) => Some(mem::take(&mut run.input)),
-            Self::ToolCall(_) => None,
+        match &mut self.target {
+            SpawnTarget::Model { input, .. } => Some(mem::take(input)),
+            SpawnTarget::Tool { .. } => None,
         }
     }
 }
@@ -252,21 +230,31 @@ impl Node {
 
     pub(crate) fn set_tool(&mut self, tool: String) {
         match &mut self.spawn {
-            Some(Spawn::ModelRun(run)) => {
-                run.tool = tool;
-            }
-            Some(Spawn::ToolCall(_)) => (),
+            Some(spawn) if !spawn.is_call() => spawn.tool = tool,
+            Some(_) => (),
             None => {
-                self.spawn = Some(Spawn::ModelRun(ModelRun {
+                self.spawn = Some(Spawn {
                     tool,
-                    ..ModelRun::default()
-                }))
+                    options: CallOptions::default(),
+                    target: SpawnTarget::Model {
+                        call_id: None,
+                        input: Vec::new(),
+                    },
+                })
             }
         }
     }
 
     pub(crate) fn set_spawn(&mut self, spawn: Option<Spawn>) {
         self.spawn = spawn;
+    }
+
+    pub(crate) fn discard_initial_input(&mut self) {
+        if let Some(spawn) = &mut self.spawn {
+            spawn.take_model_content();
+        }
+        self.fork_upto = None;
+        self.contexts = Arc::default();
     }
 
     pub(crate) fn set_fork_upto(&mut self, upto: Option<String>) {

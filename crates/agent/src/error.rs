@@ -1,3 +1,4 @@
+use crate::tools::ToolError;
 use ai::{AdapterError, ProviderError};
 
 #[derive(Debug, thiserror::Error)]
@@ -7,6 +8,9 @@ pub enum CoreError {
 
     #[error("{}", provider_message(.0))]
     Provider(#[from] ProviderError),
+
+    #[error(transparent)]
+    Tool(#[from] ToolError),
 
     #[error("tool name conflict: {name}")]
     ToolNameConflict { name: String },
@@ -21,7 +25,7 @@ pub enum CoreError {
     Closed,
 }
 
-// Agent 的错误文本会写入会话日志，提供商返回的原文可能包含凭据
+// Raw provider errors may expose credentials in the session log
 fn provider_message(error: &ProviderError) -> String {
     match error {
         ProviderError::Status { code, .. } => format!("model provider returned HTTP {code}"),

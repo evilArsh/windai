@@ -2,12 +2,9 @@ use crate::error::{McpError, Result};
 use std::path::{Component, Path, PathBuf, is_separator};
 
 pub(crate) struct LaunchPlan {
-    /// 实际执行的程序
     pub program: PathBuf,
     pub args: Vec<String>,
-    /// 子进程的工作目录
     pub cwd: PathBuf,
-    /// 启动互斥键
     pub startup_key: String,
 }
 

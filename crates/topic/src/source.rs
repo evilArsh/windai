@@ -1,6 +1,6 @@
 use super::Result;
 use super::prompt::Resources;
-use super::tools::{fs::Fs, mcp::Mcp, skills::Skills};
+use super::tools;
 use agent::context::{Contexts, ModelId};
 use agent::handler::{PreparedPrompt, TaskSource};
 use agent::router::Router;
@@ -42,20 +42,17 @@ impl<T: Clone, K: Ord + Clone> Changes<T, K> {
     fn between(
         previous: &[T],
         next: &[T],
-        key: impl Fn(&T) -> K,
+        key: impl Fn(&T) -> &K,
         same: impl Fn(&T, &T) -> bool,
     ) -> Self {
-        let index = |items: &[T]| {
-            items
-                .iter()
-                .map(|v| (key(v), v.clone()))
-                .collect::<BTreeMap<_, _>>()
-        };
-        let mut old = index(previous);
+        fn index<'a, T, K: Ord>(items: &'a [T], key: &impl Fn(&T) -> &K) -> BTreeMap<&'a K, &'a T> {
+            items.iter().map(|v| (key(v), v)).collect()
+        }
+        let mut old = index(previous, &key);
         let mut added = vec![];
         let mut modified = vec![];
         for value in next {
-            match old.remove(&key(value)) {
+            match old.remove(key(value)) {
                 None => added.push(value.clone()),
                 Some(prior) if !same(&prior, value) => modified.push(value.clone()),
                 _ => (),
@@ -64,7 +61,7 @@ impl<T: Clone, K: Ord + Clone> Changes<T, K> {
         Self {
             added,
             modified,
-            removed: old.into_keys().collect(),
+            removed: old.into_keys().into_iter().map(|k| k.to_owned()).collect(),
         }
     }
 }
@@ -93,13 +90,13 @@ impl ResourceState {
             mods: Changes::between(
                 &old.mods,
                 &self.mods,
-                |m| m.name.clone(),
+                |m| &m.name,
                 |a, b| a == b && !modified.mods.contains(&a.name),
             ),
             models: Changes::between(
                 &old.models,
                 &self.models,
-                |m| m.id.clone(),
+                |m| &m.id,
                 |a, b| a == b && !modified.models.contains(&a.id),
             ),
         }
@@ -160,7 +157,7 @@ impl Catalog {
                 if next.same_resources(old) {
                     continue;
                 }
-                // 密钥或规则的变化不出现在公开字段中，仍需通知前端
+                // API keys and rules can change without affecting the public model fields
                 let prior: BTreeMap<_, _> = old.models.iter().map(|m| (&m.name, m)).collect();
                 for model in &next.models {
                     if prior.get(&model.name).is_some_and(|old| *old != model) {
@@ -197,14 +194,21 @@ pub struct Cache {
     pub state: ResourceState,
     resources: Resources,
     router: Arc<Router>,
+    cwd: Arc<str>,
 }
 
 impl Cache {
     pub fn prepare(&self, history: &Contexts) -> Option<PreparedPrompt> {
-        self.resources.prepare(&self.view, history)
+        self.resources.prepare(&self.view, history, &self.cwd)
     }
 
-    fn new(hosts: &Router, catalog: &Catalog, enabled: &BTreeSet<String>, revision: u64) -> Self {
+    fn new(
+        hosts: &Router,
+        catalog: &Catalog,
+        enabled: &BTreeSet<String>,
+        cwd: Arc<str>,
+        revision: u64,
+    ) -> Self {
         let view = Arc::new(catalog.view.selected(enabled));
         let resources = Resources::new(&view, Some((&catalog.view, &catalog.resources)));
         let effective_mods: BTreeSet<_> = enabled
@@ -245,6 +249,7 @@ impl Cache {
             state,
             resources,
             router: Arc::new(router),
+            cwd,
         }
     }
 }
@@ -254,7 +259,7 @@ impl Source {
         catalog: &Catalog,
         enabled: &BTreeSet<String>,
         registry: &RegistryHandle,
-        workspace: &Path,
+        work_directory: &Path,
     ) -> Result<Self> {
         let reader = Reader::default();
         let current = reader.clone();
@@ -264,12 +269,15 @@ impl Source {
                 .server(&id.source, &id.name)
                 .is_some_and(|server| server.config == *config)
         });
-        let mut hosts = Router::new();
-        hosts
-            .tool_host(Arc::new(Fs::new(workspace)))?
-            .tool_host(Arc::new(Skills::new(reader.clone())))?
-            .tool_host(Arc::new(Mcp(registry)))?;
-        let cache = Arc::new(Cache::new(&hosts, catalog, enabled, 1));
+        let mut hosts = Router::with_defaults()?;
+        hosts.tool_hosts(tools::hosts(reader.clone(), registry))?;
+        let cache = Arc::new(Cache::new(
+            &hosts,
+            catalog,
+            enabled,
+            work_directory.to_string_lossy().into(),
+            1,
+        ));
         *reader.0.write().unwrap_or_else(|e| e.into_inner()) = cache.view.clone();
         Ok(Self {
             hosts,
@@ -283,11 +291,13 @@ impl Source {
     }
 
     pub fn rebuild(&self, catalog: &Catalog, enabled: &BTreeSet<String>) -> Arc<Cache> {
+        let previous = self.current();
         Arc::new(Cache::new(
             &self.hosts,
             catalog,
             enabled,
-            self.current().state.revision + 1,
+            previous.cwd.clone(),
+            previous.state.revision + 1,
         ))
     }
 

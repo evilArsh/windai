@@ -1,3 +1,5 @@
+extern crate self as agent;
+
 pub mod block;
 pub mod context;
 pub mod error;
@@ -9,5 +11,3 @@ pub mod tree;
 
 mod jobs;
 mod rule;
-
-// todo: task skeleton: stream_task once_task poll_task

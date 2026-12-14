@@ -10,32 +10,31 @@ mod error;
 mod registry;
 mod runner;
 
-pub use connector::{CallOutcome, ToolDescriptor};
+pub use connector::{CallEvent, CallOutcome, ToolDescriptor};
 pub use error::{McpError, Result};
 pub use registry::{BoundTool, McpEvent, RegistryHandle, ServiceState};
 
-/// 一个 MCP 服务的连接参数
+/// Connection settings for an MCP server
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum McpConfig {
-    /// 子进程通过标准输入输出通信
+    /// Communicate with a child process over stdin and stdout
     Stdio {
-        /// 含路径分隔符时必须是绝对路径
+        /// The command must be an absolute path if it contains a path separator
         command: String,
         #[serde(default)]
         args: Vec<String>,
         #[serde(default)]
         env: BTreeMap<String, String>,
-        /// 子进程的工作目录，必须为绝对路径
+        /// Absolute path to the child process's working directory
         cwd: PathBuf,
     },
-    /// 通过 Streamable HTTP 连接远端服务
+    /// Connect to a remote MCP server over Streamable HTTP
     StreamableHttp { url: String },
 }
 
 pub const BUILTIN_SOURCE: &str = "_builtin";
 
-/// 来源和服务名共同标识一个 MCP 注册项。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct ServerId {
     pub source: String,
@@ -51,7 +50,7 @@ impl ServerId {
     }
 }
 
-/// 一个具名的 MCP 服务声明
+/// A named MCP server and its connection settings
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct McpDefinition {
@@ -64,7 +63,7 @@ pub struct McpDefinition {
 
 #[derive(Clone)]
 pub struct McpOptions {
-    /// 启动时建立连接与读取工具清单的上限
+    /// Applies separately to the handshake and each tool listing
     pub connect_timeout: Duration,
 }
 

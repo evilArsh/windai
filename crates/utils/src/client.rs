@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use url::{ParseError, Url};
 
-/// 单次读取的空闲上限，不限整段生成的时长
+/// Idle timeout per read, reset after each successful read
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
 static HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
@@ -47,7 +47,6 @@ pub fn endpoint_url(base_url: &str, path: &str) -> Result<String, ParseError> {
     Ok(Url::parse(&format!("{base}{path}"))?.to_string())
 }
 
-/// 非 2xx 响应的状态码与响应体
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the endpoint answered {code}: {body}")]
 pub struct StatusError {
