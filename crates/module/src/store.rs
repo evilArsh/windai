@@ -1,49 +1,23 @@
+use super::error::Result;
+use super::manifest::MOD_MANIFEST;
+use super::package::Package;
+use super::prompt::PromptMeta;
+use super::skills::SkillsMeta;
 use super::{models, prompt, scan, skills};
-use crate::error::Result;
-use crate::manifest::MOD_MANIFEST;
-use crate::package::Package;
-use crate::prompt::PromptMeta;
-use crate::skills::SkillsMeta;
-use crate::stamp::FileStamp;
 use ai::Model;
 use mcp::McpDefinition;
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::ptr;
 use std::sync::{Arc, Mutex, RwLock};
 use utils::dirs::AppDirs;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResourceKind {
-    Instructions,
-    Skill,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResourceEntry {
-    pub source: String,
-    pub version: u32,
-    pub kind: ResourceKind,
-    /// Filename including extension for instructions, frontmatter `name` for skills
-    pub id: String,
-    /// Canonical absolute path
-    pub path: String,
-    pub stamp: FileStamp,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug)]
 pub struct ModInfo {
     pub name: String,
     pub version: u32,
     pub description: Option<String>,
     pub default_enabled: bool,
-    pub instructions: usize,
-    pub skills: usize,
-    pub models: usize,
-    pub mcp: usize,
 }
 
 #[derive(Debug)]
@@ -64,37 +38,16 @@ impl Loaded {
             && self.package.mcp().is_ok_and(|servers| servers == self.mcp)
     }
 
-    pub fn same_resources(&self, other: &Self) -> bool {
-        ptr::eq(self, other)
-            || (self.info() == other.info()
-                && self
-                    .prompts
-                    .iter()
-                    .zip(&other.prompts)
-                    .all(|(a, b)| a.path == b.path && a.id == b.id && a.content == b.content)
-                && self
-                    .skills
-                    .iter()
-                    .zip(&other.skills)
-                    .all(|(a, b)| a.path == b.path && a.stamp.digest == b.stamp.digest)
-                && self.models == other.models
-                && self.mcp == other.mcp)
-    }
-
     pub fn default_enabled(&self) -> bool {
         self.package.manifest.default_enabled
     }
 
-    pub fn info(&self) -> ModInfo {
+    fn info(&self) -> ModInfo {
         ModInfo {
             name: self.package.name().to_owned(),
-            version: self.package.version(),
+            version: self.package.manifest.version,
             description: self.package.manifest.description.clone(),
             default_enabled: self.default_enabled(),
-            instructions: self.prompts.len(),
-            skills: self.skills.len(),
-            models: self.models.len(),
-            mcp: self.mcp.len(),
         }
     }
 }
@@ -103,7 +56,6 @@ type Catalog = BTreeMap<String, Arc<Loaded>>;
 
 #[derive(Debug, Default)]
 pub struct View {
-    pub revision: u64,
     catalog: Catalog,
     installed: bool,
 }
@@ -120,7 +72,6 @@ impl View {
             .collect();
         Self {
             catalog,
-            revision: self.revision,
             installed: self.installed,
         }
     }
@@ -174,10 +125,6 @@ impl ModuleStore {
         self.view.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn revision(&self) -> u64 {
-        self.snapshot().revision
-    }
-
     pub fn dirs(&self) -> &AppDirs {
         &self.dirs
     }
@@ -190,47 +137,18 @@ impl ModuleStore {
             .collect()
     }
 
-    pub fn resources(&self, mods: &BTreeSet<String>) -> Vec<ResourceEntry> {
-        let view = self.snapshot();
-        let catalog = &view.catalog;
-        let mut entries = Vec::new();
-        for (source, loaded) in catalog.iter().filter(|(name, _)| mods.contains(*name)) {
-            let version = loaded.package.version();
-            for prompt in &loaded.prompts {
-                entries.push(ResourceEntry {
-                    source: source.clone(),
-                    version,
-                    kind: ResourceKind::Instructions,
-                    id: prompt.id.clone(),
-                    path: prompt.path.clone(),
-                    stamp: prompt.stamp.clone(),
-                });
-            }
-            for skill in &loaded.skills {
-                entries.push(ResourceEntry {
-                    source: source.clone(),
-                    version,
-                    kind: ResourceKind::Skill,
-                    id: skill.name.clone(),
-                    path: skill.path.clone(),
-                    stamp: skill.stamp.clone(),
-                });
-            }
-        }
-        entries
-    }
-
     pub fn load(&self, dir: impl AsRef<Path>) -> Result<ModInfo> {
         let _guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let old = self.snapshot();
         let path = dir.as_ref();
         let mut inputs = scan::Inputs::default();
-        inputs.track(&path.join(MOD_MANIFEST))?;
-        let loaded = scan_mod(path, open_package(path)?, inputs)?;
+        let package = Package::open(path, &mut inputs)?
+            .ok_or_else(|| scan::error(&path.join(MOD_MANIFEST), "missing manifest"))?;
+        let loaded = scan_mod(path, package, inputs)?;
         let info = loaded.info();
         let mut catalog = old.catalog.clone();
         catalog.insert(info.name.clone(), loaded);
-        self.publish(&old, catalog, old.installed);
+        self.publish(catalog, old.installed);
         Ok(info)
     }
 
@@ -239,7 +157,7 @@ impl ModuleStore {
         let old = self.snapshot();
         let mut catalog = old.catalog.clone();
         catalog.remove(name);
-        self.publish(&old, catalog, old.installed);
+        self.publish(catalog, old.installed);
         Ok(())
     }
 
@@ -257,14 +175,6 @@ impl ModuleStore {
                 .map(|item| (&item.installation, item))
                 .collect();
             for path in scan::entries(&root)? {
-                let mut inputs = scan::Inputs::default();
-                if !fs::metadata(&path)
-                    .map_err(|e| scan::error(&path, e))?
-                    .is_dir()
-                    || inputs.track(&path.join(MOD_MANIFEST))?.is_none()
-                {
-                    continue;
-                }
                 let previous = by_path.get(&path).copied();
                 if let Some(loaded) = previous.filter(|item| item.unchanged()) {
                     let name = loaded.package.name();
@@ -272,8 +182,16 @@ impl ModuleStore {
                     catalog.insert(name.to_owned(), loaded.clone());
                     continue;
                 }
-                let result = match open_package(&path) {
-                    Ok(package) => {
+                let mut inputs = scan::Inputs::default();
+                if !fs::metadata(&path)
+                    .map_err(|e| scan::error(&path, e))?
+                    .is_dir()
+                {
+                    continue;
+                }
+                let result = match Package::open(&path, &mut inputs) {
+                    Ok(None) => continue,
+                    Ok(Some(package)) => {
                         declare(&mut declared, package.name(), &path)?;
                         scan_mod(&path, package, inputs)
                     }
@@ -293,16 +211,12 @@ impl ModuleStore {
                 catalog.insert(loaded.package.name().to_owned(), loaded);
             }
         }
-        self.publish(&old, catalog, installed);
+        self.publish(catalog, installed);
         Ok(())
     }
 
-    fn publish(&self, old: &View, catalog: Catalog, installed: bool) {
-        let next = Arc::new(View {
-            revision: old.revision + 1,
-            catalog,
-            installed,
-        });
+    fn publish(&self, catalog: Catalog, installed: bool) {
+        let next = Arc::new(View { catalog, installed });
         *self.view.write().unwrap_or_else(|e| e.into_inner()) = next;
     }
 }
@@ -317,10 +231,6 @@ fn declare(declared: &mut BTreeMap<String, PathBuf>, name: &str, path: &Path) ->
         ));
     }
     Ok(())
-}
-
-fn open_package(dir: &Path) -> Result<Package> {
-    Package::open(dir).map_err(|e| scan::error(&dir.join(MOD_MANIFEST), e))
 }
 
 fn scan_mod(dir: &Path, package: Package, mut inputs: scan::Inputs) -> Result<Arc<Loaded>> {

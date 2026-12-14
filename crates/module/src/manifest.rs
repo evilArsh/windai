@@ -1,6 +1,6 @@
-use crate::error::{ModError, Result};
+use super::error::{ModError, Result};
 use serde::{
-    Deserialize, Deserializer, Serialize,
+    Deserialize, Deserializer,
     de::{self, MapAccess, Visitor},
 };
 use std::collections::BTreeMap;
@@ -10,10 +10,10 @@ use url::Url;
 use utils::name::{is_lower_name, is_symbol};
 
 pub const MOD_MANIFEST: &str = "mod.json";
-pub const MOD_MCP_DIR: &str = "./mcp";
-pub const MOD_SKILLS_DIR: &str = "./skills";
-pub const MOD_PROMPTS_DIR: &str = "./prompts";
-pub const MOD_MODELS_DIR: &str = "./models";
+const MOD_MCP_DIR: &str = "./mcp";
+const MOD_SKILLS_DIR: &str = "./skills";
+const MOD_PROMPTS_DIR: &str = "./prompts";
+const MOD_MODELS_DIR: &str = "./models";
 pub const MOD_PROMPT_EXTS: [&str; 3] = ["md", "txt", "html"];
 
 const NAME_MIN: usize = 2;
@@ -26,20 +26,18 @@ const COMMAND_HINT: &str = "must not contain a `..` path component";
 const MAX_DESCRIPTION_LEN: usize = 500;
 const MIN_URL_LEN: usize = 8;
 /// The manifest read from `mod.json`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     /// Unique mod name, matching `^[a-z][a-z0-9_-]{1,39}$`.
-    #[schemars(regex(pattern = "^[a-z][a-z0-9_-]{1,39}$"), length(min = 2, max = 40))]
     pub name: String,
     /// Monotonically increasing version, at least 1.
-    #[schemars(range(min = 1))]
     pub version: u32,
     /// Enable this mod by default in new topics
     #[serde(default)]
     pub default_enabled: bool,
     /// Human readable description, at most 500 characters.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub description: Option<String>,
     /// Sub-root holding skills, relative to the mod directory.
     #[serde(default = "default_skills")]
@@ -54,16 +52,12 @@ pub struct Manifest {
     #[serde(default = "default_models")]
     pub models: SubRoot,
     /// MCP servers started for this mod.
-    #[serde(
-        default,
-        deserialize_with = "servers",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
+    #[serde(default, deserialize_with = "servers")]
     pub mcp_servers: BTreeMap<String, McpServer>,
 }
 
 /// A relative path inside the mod directory. Absolute paths and `..` are rejected.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize)]
 #[serde(try_from = "String")]
 pub struct SubRoot(String);
 
@@ -92,20 +86,20 @@ impl TryFrom<String> for SubRoot {
 }
 
 /// One MCP server declared in `mod.json`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServer {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub description: Option<String>,
     /// Command line whose first word is the program; a word starting with `./` is a file under
     /// `<mcp>/<server name>/`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub command: Option<String>,
     /// Extra arguments appended after the words of `command`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub args: Vec<String>,
     /// Absolute URL of a streamable http server.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub url: Option<String>,
 }
 
@@ -135,11 +129,11 @@ fn servers<'de, D: Deserializer<'de>>(
     deserializer.deserialize_map(Unique)
 }
 
-impl Manifest {
-    pub fn valid_name(name: &str) -> bool {
-        (NAME_MIN..=NAME_MAX).contains(&name.len()) && is_lower_name(name)
-    }
+pub fn valid_name(name: &str) -> bool {
+    (NAME_MIN..=NAME_MAX).contains(&name.len()) && is_lower_name(name)
+}
 
+impl Manifest {
     pub fn parse(raw: &str) -> Result<Self> {
         let manifest: Manifest = serde_json::from_str(raw)
             .map_err(|error| ModError::ManifestShape(error.to_string()))?;
@@ -147,8 +141,8 @@ impl Manifest {
         Ok(manifest)
     }
 
-    pub fn validate(&self) -> Result<()> {
-        check(Self::valid_name(&self.name), "name", NAME_HINT)?;
+    fn validate(&self) -> Result<()> {
+        check(valid_name(&self.name), "name", NAME_HINT)?;
         check(
             self.version >= 1,
             "version",
@@ -239,8 +233,7 @@ fn path_word_ok(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Manifest, McpServer};
-    use crate::error::ModError;
+    use super::{Manifest, McpServer, ModError};
     use std::collections::BTreeMap;
 
     fn manifest(raw: &str) -> Manifest {

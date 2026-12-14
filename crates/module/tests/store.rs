@@ -1,9 +1,8 @@
-use module::{ModuleStore, ResourceKind};
-use std::collections::BTreeSet;
+use module::ModuleStore;
 use std::fs;
 use std::path::Path;
 use std::ptr;
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::Arc;
 use tempfile::TempDir;
 use utils::dirs::AppDirs;
 
@@ -24,10 +23,6 @@ fn install(root: &Path, name: &str, version: u32, prompt: &str) {
     .expect("write the skill");
 }
 
-fn enabled(names: &[&str]) -> BTreeSet<String> {
-    names.iter().map(|name| (*name).to_string()).collect()
-}
-
 fn store(tmp: &TempDir) -> ModuleStore {
     ModuleStore::open(AppDirs::under(tmp.path())).expect("open the store")
 }
@@ -42,47 +37,8 @@ fn opening_scans_the_mods_root() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].name, "demo");
     assert_eq!(list[0].version, 3);
-    assert_eq!(list[0].instructions, 1);
-    assert_eq!(list[0].skills, 1);
 
-    let resources = store.resources(&enabled(&["demo"]));
-    assert_eq!(resources.len(), 2);
-    assert_eq!(resources[0].kind, ResourceKind::Instructions);
-    assert_eq!(resources[0].id, "guide.md");
-    assert_eq!(resources[0].version, 3);
-    assert_eq!(resources[0].source, "demo");
-    assert_eq!(resources[1].kind, ResourceKind::Skill);
-    assert_eq!(resources[1].id, "alpha");
-}
-
-#[test]
-fn resources_are_filtered_by_the_enabled_set() {
-    let tmp = TempDir::new().expect("create a temp dir");
-    install(tmp.path(), "a1", 1, "a");
-    install(tmp.path(), "b1", 1, "b");
-
-    let store = store(&tmp);
-    assert_eq!(store.resources(&enabled(&["a1"])).len(), 2);
-    assert!(store.resources(&enabled(&[])).is_empty());
-}
-
-#[test]
-fn every_mutation_advances_the_revision_even_without_changes() {
-    let tmp = TempDir::new().expect("create a temp dir");
-    install(tmp.path(), "a1", 1, "a");
-    let store = store(&tmp);
-
-    let opened = store.revision();
-    store.rescan().expect("rescan");
-    assert!(store.revision() > opened);
-
-    let rescanned = store.revision();
-    store.rescan().expect("rescan");
-    assert!(store.revision() > rescanned);
-
-    let before_unload = store.revision();
-    store.unload("a1").expect("unload");
-    assert!(store.revision() > before_unload);
+    store.unload("demo").expect("unload");
     assert!(store.list().is_empty());
 }
 
@@ -116,29 +72,6 @@ fn rescan_drops_mods_loaded_from_outside_the_mods_root() {
 }
 
 #[test]
-fn a_version_bump_alone_keeps_every_stamp() {
-    let tmp = TempDir::new().expect("create a temp dir");
-    install(tmp.path(), "a1", 1, "same");
-    let store = store(&tmp);
-    let before = store.resources(&enabled(&["a1"]));
-
-    // 只改清单版本，不重写资源文件
-    fs::write(
-        tmp.path().join("mods").join("a1").join("mod.json"),
-        r#"{"name":"a1","version":2}"#,
-    )
-    .expect("rewrite the manifest");
-    store.rescan().expect("rescan");
-    let after = store.resources(&enabled(&["a1"]));
-
-    assert_eq!(before.len(), after.len());
-    for (before, after) in before.iter().zip(after.iter()) {
-        assert_eq!(before.stamp, after.stamp);
-        assert_eq!(after.version, 2);
-    }
-}
-
-#[test]
 fn scan_retains_only_failed_installations_and_rejects_duplicate_declarations() {
     let tmp = TempDir::new().expect("temp dir");
     let dirs = AppDirs::under(tmp.path());
@@ -149,7 +82,7 @@ fn scan_retains_only_failed_installations_and_rejects_duplicate_declarations() {
     install(tmp.path(), "good", 2, "new");
     install(tmp.path(), "bad", 2, "illegal\0");
     assert!(store.load(dirs.mod_root("bad")).is_err());
-    assert_eq!(store.revision(), original.revision);
+    assert!(Arc::ptr_eq(&store.snapshot(), &original));
     store.rescan().expect("partial update");
     let current = store.snapshot();
     let contents = |view: &module::View| {
@@ -166,10 +99,10 @@ fn scan_retains_only_failed_installations_and_rejects_duplicate_declarations() {
     assert!(
         error.contains("duplicate") && error.contains(&dirs.mod_root("good").display().to_string())
     );
-    assert_eq!(store.revision(), current.revision);
+    assert!(Arc::ptr_eq(&store.snapshot(), &current));
     fs::rename(dirs.mods_root(), tmp.path().join("offline")).expect("simulate unavailable root");
     assert!(store.rescan().is_err());
-    assert_eq!(store.revision(), current.revision);
+    assert!(Arc::ptr_eq(&store.snapshot(), &current));
 }
 
 #[test]
@@ -267,22 +200,51 @@ fn rescan_reuses_unchanged_mods_and_detects_nested_edits_and_new_files() {
 }
 
 #[test]
-fn touching_a_prompt_does_not_change_the_visible_resources() {
+fn rescan_detects_content_changes_even_if_size_and_modification_time_match() {
     let tmp = TempDir::new().expect("temp");
-    install(tmp.path(), "alpha", 1, "same");
+    install(tmp.path(), "demo", 1, "first");
+    let dir = tmp.path().join("mods").join("demo");
+    let models = dir.join("models");
+    fs::create_dir(&models).unwrap();
+    let provider = models.join("local.json");
+    fs::write(&provider, r#"{"adapter":"openai_completion","api_key":"key","base_url":"url","models":[{"name":"chat"}]}"#).unwrap();
     let store = store(&tmp);
-    let old = store.snapshot();
-    let path = tmp.path().join("mods/alpha/prompts/guide.md");
-    let file = fs::OpenOptions::new().write(true).open(path).expect("open");
-    file.set_modified(UNIX_EPOCH + Duration::from_secs(10))
-        .expect("touch");
-    store.rescan().expect("rescan");
-    let new = store.snapshot();
-    let a = old.get("alpha").expect("alpha");
-    let b = new.get("alpha").expect("alpha");
-    assert_ne!(
-        a.prompts[0].stamp.modified_ns,
-        b.prompts[0].stamp.modified_ns
-    );
-    assert!(a.same_resources(b));
+
+    for (path, before, after) in [
+        (dir.join("mod.json"), r#""version":1"#, r#""version":2"#),
+        (dir.join("prompts/guide.md"), "first", "other"),
+        (
+            dir.join("skills/alpha/SKILL.md"),
+            "does things",
+            "more things",
+        ),
+        (provider, "chat", "next"),
+    ] {
+        let old = store.snapshot();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let original = fs::read_to_string(&path).unwrap();
+        let changed = original.replace(before, after);
+        assert_ne!(original, changed);
+        assert_eq!(original.len(), changed.len());
+        fs::write(&path, changed).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        store.rescan().expect("rescan");
+        let new = store.snapshot();
+        assert!(
+            !ptr::eq(old.get("demo").unwrap(), new.get("demo").unwrap()),
+            "{}",
+            path.display()
+        );
+    }
+    let view = store.snapshot();
+    let loaded = view.get("demo").unwrap();
+    assert_eq!(store.list()[0].version, 2);
+    assert_eq!(loaded.prompts[0].content, "other");
+    assert_eq!(loaded.skills[0].description, "more things");
+    assert_eq!(loaded.models[0].name, "next");
 }

@@ -1,11 +1,10 @@
 use super::coordinator::Coordinator;
-use super::events::{Scope, Subscription};
 use super::storage::TopicFile;
 use super::topic::Topic;
 use super::{Result, TopicError, TopicHandle};
-use mcp::{McpOptions, RegistryHandle};
-use module::{ModInfo, ModuleStore, View};
-use std::collections::{BTreeMap, BTreeSet};
+use mcp::McpOptions;
+use module::{ModInfo, ModuleStore};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
@@ -27,22 +26,8 @@ impl Allocator {
         })
     }
 
-    pub fn registry(&self) -> &RegistryHandle {
-        &self.resources.registry
-    }
-    pub fn snapshot(&self) -> Arc<View> {
-        self.resources.store.snapshot()
-    }
     pub fn list(&self) -> Vec<ModInfo> {
         self.resources.store.list()
-    }
-
-    pub fn subscribe(&self) -> Subscription {
-        self.resources
-            .events
-            .lock()
-            .unwrap()
-            .subscribe(Scope::Global, None)
     }
 
     pub fn load(&mut self, path: impl AsRef<Path>) -> Result<ModInfo> {
@@ -60,27 +45,15 @@ impl Allocator {
         id: &str,
         work_directory: impl AsRef<Path>,
     ) -> Result<TopicHandle> {
+        self.ensure_closed(id).await?;
         let enabled = self
+            .resources
+            .store
             .snapshot()
             .modules()
             .filter(|(_, loaded)| loaded.default_enabled())
             .map(|(name, _)| name.to_owned())
             .collect();
-        self.create_topic_with_mods(id, work_directory, enabled)
-            .await
-    }
-
-    pub async fn create_topic_with_mods(
-        &mut self,
-        id: &str,
-        work_directory: impl AsRef<Path>,
-        enabled: BTreeSet<String>,
-    ) -> Result<TopicHandle> {
-        self.ensure_closed(id).await?;
-        let view = self.snapshot();
-        if let Some(name) = enabled.iter().find(|name| view.get(name).is_none()) {
-            return Err(TopicError::UnknownMod(name.clone()));
-        }
         let file = TopicFile::create(
             self.resources.store.dirs(),
             id.into(),
@@ -107,11 +80,10 @@ impl Allocator {
     }
 
     fn start(&mut self, file: TopicFile) -> Result<TopicHandle> {
+        let id = file.id.clone();
         let (topic, handle) = Topic::new(self.resources.clone(), file, self.cancel.child_token())?;
-        self.topics.insert(
-            handle.state().id().into(),
-            (handle.clone(), tokio::spawn(topic.run())),
-        );
+        self.topics
+            .insert(id, (handle.clone(), tokio::spawn(topic.run())));
         Ok(handle)
     }
 

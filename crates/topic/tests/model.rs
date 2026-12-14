@@ -123,7 +123,6 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
     fs::write(prompts.join("style.md"), "A1").expect("first");
     fs::write(tmp.path().join("example.txt"), "workspace-text").expect("workspace");
     let mut app = Allocator::open(dirs.clone(), Default::default()).expect("allocator");
-    assert_eq!(app.snapshot().models().count(), 2);
     let work = tmp.path().join("A2");
     fs::create_dir(&work).expect("topic directory");
     let topic = app.create_topic("work", &work).await.expect("topic");
@@ -139,7 +138,10 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
             .expect("prompt")
             .contains(">A1</instructions>")
     );
-    let cwd = format!("<cwd>{}</cwd>", topic.state().work_directory().display());
+    let cwd = format!(
+        "<cwd>{}</cwd>",
+        work.canonicalize().expect("canonical directory").display()
+    );
     assert!(
         initial["messages"][0]["content"]
             .as_str()
@@ -158,29 +160,9 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
     )
     .await;
     let approval = event(&mut events, |e| matches!(e.data, Kind::Approve { .. })).await;
-    let mut pending = topic
-        .subscribe_session("draft")
-        .await
-        .expect("live session");
-    let state = serde_json::to_value(pending.recv().await.expect("first frame")).expect("wire");
-    let node = &state["event"]["state"]["topics"]["work"]["sessions"]["draft"]["nodes"]
-        [approval.node.to_string()];
-    assert_eq!(node["phase"], "suspended");
-    assert_eq!(node["approval"]["call_id"], "read");
-    assert_eq!(node["parent"], 1);
-    drop(pending);
     agent.enqueue(None, task("queued")).await.expect("queue");
     model(&dirs, &listener, "one", "rotated-key", 0.3);
     app.rescan().expect("rotate");
-    assert!(
-        topic
-            .session_snapshot("draft")
-            .await
-            .expect("preview")
-            .nodes[&1]
-            .preview
-            .is_none()
-    );
     fs::write(prompts.join("style.md"), "A2").expect("second");
     app.rescan().expect("change");
     agent.approve(approval.node, "read").await.expect("approve");
@@ -292,62 +274,12 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
         e.node == 1 && matches!(e.data, Kind::Phase { to: Phase::Done })
     })
     .await;
-    let mut live = topic.subscribe_session("draft").await.expect("live");
-    let live = serde_json::to_value(live.recv().await.expect("live snapshot")).expect("wire");
-    topic.close_session("draft").await.expect("close");
-    let replay = topic.session_snapshot("draft").await.expect("replay");
-    assert!(replay.nodes.values().all(|node| node.preview.is_none()));
-    assert!(matches!(
-        replay.nodes[&4].contexts.entries()[7].data,
-        Kind::Message {
-            updates: Some(_),
-            ..
-        }
-    ));
     app.close_topic("work").await.expect("stop");
     let topic = app.open_topic("work").await.expect("recover topic");
-    let mut page = topic.subscribe_session("draft").await.expect("history");
-    let snapshot = serde_json::to_value(page.recv().await.expect("snapshot")).expect("wire");
-    let topic_state = &snapshot["event"]["state"]["topics"]["work"];
-    assert_eq!(
-        topic_state["models_used"],
-        json!([{"source":"one","name":"chat"},{"source":"two","name":"chat"}])
-    );
-    let records = topic_state["sessions"]["draft"]["records"]
-        .as_array()
-        .expect("records");
-    let selected: Vec<_> = records
-        .iter()
-        .filter(|r| r["kind"] == "select")
-        .map(|r| json!([r["node"], r["model"]]))
-        .collect();
-    assert_eq!(
-        selected,
-        [
-            json!([1,{"source":"one","name":"chat"}]),
-            json!([1,{"source":"two","name":"chat"}]),
-            json!([4,{"source":"two","name":"chat"}]),
-            json!([5,{"source":"two","name":"chat"}]),
-        ]
-    );
-    assert_eq!(
-        topic_state["sessions"]["draft"]["nodes"]["1"]["model"],
-        json!({"source":"two","name":"chat"})
-    );
-    let ids = |state: &Value| {
-        state["event"]["state"]["topics"]["work"]["sessions"]["draft"]["records"]
-            .as_array()
-            .expect("records")
-            .iter()
-            .map(|entry| entry["id"].clone())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        ids(&live),
-        ids(&snapshot),
-        "selection and child creation must replay in publication order"
-    );
-    let public = snapshot.to_string();
+    let restored = topic.open_session("draft").await.expect("restore session");
+    let nodes = restored.snapshot().await.expect("history");
+    let root = nodes.iter().find(|node| node.id() == 1).expect("root");
+    assert_eq!(root.model().expect("model").source, "two");
     let log = fs::read_to_string(dirs.session_file("work", "draft")).expect("read log");
     for secret in [
         "original-key",
@@ -357,7 +289,6 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
         "temperature",
     ] {
         assert!(!log.contains(secret));
-        assert!(!public.contains(secret));
     }
     app.shutdown().await;
 }
@@ -374,7 +305,7 @@ async fn provider_failures_do_not_expose_response_bodies_in_events_or_history() 
     let mut app = Allocator::open(dirs.clone(), Default::default()).expect("allocator");
     let topic = app.create_topic("work", tmp.path()).await.expect("topic");
     let agent = topic.open_session("draft").await.expect("agent");
-    let mut stream = topic.subscribe_session("draft").await.expect("subscribe");
+    let mut stream = agent.subscribe();
     agent.enqueue(None, task("first")).await.expect("task");
     let (mut socket, _) = request(&listener, "private-key").await;
     let body = "provider echoed private-key";
@@ -388,9 +319,13 @@ async fn provider_failures_do_not_expose_response_bodies_in_events_or_history() 
         .expect("response");
     timeout(WAIT, async {
         loop {
-            let entry = serde_json::to_value(stream.recv().await.expect("live")).expect("wire");
-            assert!(!entry.to_string().contains("private-key"));
-            if entry["event"]["event"]["context"]["to"] == "done" {
+            let entry = stream.recv().await.expect("live");
+            assert!(
+                !serde_json::to_string(&entry)
+                    .expect("context")
+                    .contains("private-key")
+            );
+            if matches!(entry.data, Kind::Phase { to: Phase::Done }) {
                 break;
             }
         }
@@ -401,70 +336,6 @@ async fn provider_failures_do_not_expose_response_bodies_in_events_or_history() 
     let history = fs::read_to_string(dirs.session_file("work", "draft")).expect("log");
     assert!(history.contains("401"));
     assert!(!history.contains("private-key"));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn exec_output_is_live_only_and_resubscription_follows_the_job() {
-    client::get().expect("HTTP client");
-    let tmp = TempDir::new().expect("temp");
-    let dirs = AppDirs::under(tmp.path());
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("listen");
-    model(&dirs, &listener, "one", "local", 0.1);
-    let mut app = Allocator::open(dirs.clone(), Default::default()).expect("allocator");
-    let topic = app.create_topic("work", tmp.path()).await.expect("topic");
-    let agent = topic.open_session("live").await.expect("session");
-    let mut events = agent.subscribe();
-    agent.enqueue(None, task("run")).await.expect("task");
-    let (socket, _) = request(&listener, "local").await;
-    let args = json!({"params": {
-        "command": "/bin/sh",
-        "cwd": tmp.path(),
-        "args": ["-c", "printf 'tick\\r' >&2; while [ ! -e release ]; do sleep 0.03; done; printf done"]
-    }});
-    reply(
-        socket,
-        vec![call("live-id", "fs_m__builtin_m_fs_m_exec", args)],
-    )
-    .await;
-    let tick = event(
-        &mut events,
-        |e| matches!(&e.data, Kind::ToolDelta{call_id,..} if call_id=="live-id"),
-    )
-    .await;
-    let mut sub = topic.subscribe_session("live").await.expect("live");
-    let state = serde_json::to_value(sub.recv().await.expect("snapshot")).expect("wire");
-    let session = &state["event"]["state"]["topics"]["work"]["sessions"]["live"];
-    let output = &session["nodes"][tick.node.to_string()]["tool_output"];
-    assert_eq!(output["call_id"], "live-id");
-    assert_eq!(output["stderr"], "tick\r");
-    assert!(!session["records"].to_string().contains("tool_delta"));
-    fs::write(tmp.path().join("release"), "").expect("release");
-    let (socket, next) = request(&listener, "local").await;
-    assert!(!next.to_string().contains("tool_delta"));
-    assert!(
-        next["messages"][3]["content"]
-            .as_str()
-            .expect("result")
-            .contains("done")
-    );
-    reply(socket, vec![]).await;
-    event(&mut events, |e| {
-        e.node == 1 && matches!(e.data, Kind::Phase { to: Phase::Done })
-    })
-    .await;
-    let mut sub = topic.subscribe_session("live").await.expect("finished");
-    let state = serde_json::to_value(sub.recv().await.expect("final snapshot")).expect("wire");
-    assert!(
-        state["event"]["state"]["topics"]["work"]["sessions"]["live"]["nodes"]
-            [tick.node.to_string()]["tool_output"]
-            .is_null()
-    );
-    app.shutdown().await;
-    let history = fs::read_to_string(dirs.session_file("work", "live")).expect("log");
-    assert!(!history.contains("tool_delta"));
 }
 
 #[tokio::test]

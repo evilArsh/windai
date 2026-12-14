@@ -1,5 +1,5 @@
 use super::{Result, TopicError, error::io};
-use module::Manifest;
+use module::valid_name;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
@@ -78,10 +78,7 @@ impl TopicFile {
             source,
         })?;
         if file.version != TOPIC_VERSION
-            || file
-                .enabled_mods
-                .iter()
-                .any(|name| !Manifest::valid_name(name))
+            || file.enabled_mods.iter().any(|name| !valid_name(name))
             || file.id != id
             || !file.work_directory.is_absolute()
         {
@@ -105,27 +102,6 @@ impl TopicFile {
         }
         Ok(file)
     }
-}
-
-pub fn list(dir: &Path) -> Result<Vec<String>> {
-    let mut ids = Vec::new();
-    for entry in fs::read_dir(dir).map_err(|e| io(dir, e))? {
-        let entry = entry.map_err(|e| io(dir, e))?;
-        if let Some(name) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.strip_suffix(".jsonl"))
-            && validate_id(name).is_ok()
-            && entry
-                .file_type()
-                .map_err(|e| io(&entry.path(), e))?
-                .is_file()
-        {
-            ids.push(name.to_owned());
-        }
-    }
-    ids.sort();
-    Ok(ids)
 }
 
 pub fn session_path(dirs: &AppDirs, topic: &str, id: &str) -> Result<PathBuf> {

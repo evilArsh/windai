@@ -1,19 +1,14 @@
-use super::{FileStamp, Result, scan};
-use serde::Serialize;
-use std::collections::HashMap;
+use super::{Result, scan};
 use std::fs;
 use std::path::Path;
-use yaml_rust2::Yaml;
-use yaml_rust2::YamlLoader;
-use yaml_rust2::yaml::Hash;
+use yaml_rust2::{Yaml, YamlLoader};
 
 const SKILL_FILE: &str = "SKILL.md";
 const NAME_MAX: usize = 64;
 const DESCRIPTION_MAX: usize = 1024;
-const COMPATIBILITY_MAX: usize = 500;
 
 /// Metadata of one skill, read from the frontmatter of its `SKILL.md`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug)]
 pub struct SkillsMeta {
     /// Absolute path of `SKILL.md`.
     pub path: String,
@@ -21,32 +16,6 @@ pub struct SkillsMeta {
     pub name: String,
     /// At most 1024 characters.
     pub description: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub license: Option<String>,
-    /// At most 500 characters.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub compatibility: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<HashMap<String, String>>,
-    #[serde(rename = "allowed-tools", skip_serializing_if = "Option::is_none")]
-    pub allowed_tools: Option<String>,
-    #[serde(skip_serializing)]
-    #[schemars(skip)]
-    pub stamp: FileStamp,
-}
-
-#[derive(Debug, thiserror::Error)]
-enum SkillsError {
-    #[error("SKILL.md not found")]
-    SkillFileNotFound,
-    #[error("frontmatter block not found or malformed")]
-    FrontmatterNotFound,
-    #[error("missing required field `{0}`")]
-    MissingField(String),
-    #[error("invalid YAML frontmatter: {0}")]
-    Yaml(String),
-    #[error("io error: {0}")]
-    Io(String),
 }
 
 pub(crate) fn scan(root: &Path, inputs: &mut scan::Inputs) -> Result<Vec<SkillsMeta>> {
@@ -65,12 +34,12 @@ pub(crate) fn scan(root: &Path, inputs: &mut scan::Inputs) -> Result<Vec<SkillsM
 }
 
 fn walk(dir: &Path, skills: &mut Vec<SkillsMeta>, inputs: &mut scan::Inputs) -> Result<()> {
-    if inputs.track(dir)?.is_none() {
+    if !inputs.directory(dir)? {
         return Ok(());
     }
     let file = dir.join(SKILL_FILE);
-    if inputs.track(&file)?.is_some() {
-        let meta = from_dir(dir).map_err(|e| scan::error(&file, e))?;
+    if let Some(text) = inputs.read(&file)? {
+        let meta = parse(&file, &text)?;
         for text in [&meta.path, &meta.name, &meta.description] {
             scan::xml(&file, text)?;
         }
@@ -88,96 +57,50 @@ fn walk(dir: &Path, skills: &mut Vec<SkillsMeta>, inputs: &mut scan::Inputs) -> 
     Ok(())
 }
 
-fn from_dir(dir: &Path) -> std::result::Result<SkillsMeta, SkillsError> {
-    let skill_file = dir.join(SKILL_FILE);
-    if !skill_file.is_file() {
-        return Err(SkillsError::SkillFileNotFound);
-    }
-    let metadata = fs::metadata(&skill_file).map_err(|error| SkillsError::Io(error.to_string()))?;
-    let bytes = fs::read(&skill_file).map_err(|error| SkillsError::Io(error.to_string()))?;
-    let stamp = FileStamp::of_bytes(&bytes, &metadata);
-    let content = String::from_utf8(bytes).map_err(|error| SkillsError::Io(error.to_string()))?;
-    let frontmatter = extract_frontmatter(&content)?;
-    let mut meta = parse_frontmatter(&frontmatter)?;
-    meta.stamp = stamp;
-    meta.path = fs::canonicalize(&skill_file)
-        .map_err(|error| SkillsError::Io(error.to_string()))?
-        .into_os_string()
-        .into_string()
-        .map_err(|_| SkillsError::Io("invalid UTF-8 path".into()))?;
-    Ok(meta)
-}
-
-fn parse_frontmatter(frontmatter: &str) -> std::result::Result<SkillsMeta, SkillsError> {
-    let docs = YamlLoader::load_from_str(frontmatter)
-        .map_err(|error| SkillsError::Yaml(error.to_string()))?;
-    let doc = docs
+fn parse(path: &Path, content: &str) -> Result<SkillsMeta> {
+    let frontmatter = extract_frontmatter(content)
+        .ok_or_else(|| scan::error(path, "frontmatter block not found or malformed"))?;
+    let docs = YamlLoader::load_from_str(&frontmatter)
+        .map_err(|e| scan::error(path, format!("invalid YAML frontmatter: {e}")))?;
+    let fields = docs
         .first()
-        .ok_or_else(|| SkillsError::Yaml("empty YAML document".to_string()))?;
-    let hash = doc
-        .as_hash()
-        .ok_or_else(|| SkillsError::Yaml("frontmatter is not a mapping".to_string()))?;
-
-    let name = get_str(hash, "name").unwrap_or_default();
-    let description = get_str(hash, "description").unwrap_or_default();
-    if name.is_empty() {
-        return Err(SkillsError::MissingField("name".to_string()));
-    }
-    if description.is_empty() {
-        return Err(SkillsError::MissingField("description".to_string()));
-    }
-
+        .and_then(Yaml::as_hash)
+        .ok_or_else(|| scan::error(path, "expected a YAML mapping in the frontmatter"))?;
+    let required = |key: &str, limit: usize| {
+        fields
+            .get(&Yaml::String(key.to_owned()))
+            .and_then(Yaml::as_str)
+            .filter(|text| !text.is_empty())
+            .map(|text| text.chars().take(limit).collect::<String>())
+            .ok_or_else(|| scan::error(path, format!("missing required field `{key}`")))
+    };
     Ok(SkillsMeta {
-        path: String::new(),
-        stamp: FileStamp::default(),
-        name: truncate(name, NAME_MAX),
-        description: truncate(description, DESCRIPTION_MAX),
-        license: get_str(hash, "license").map(str::to_string),
-        compatibility: get_str(hash, "compatibility")
-            .map(|value| truncate(value, COMPATIBILITY_MAX)),
-        metadata: get_metadata(hash),
-        allowed_tools: get_str(hash, "allowed-tools").map(str::to_string),
+        path: fs::canonicalize(path)
+            .map_err(|e| scan::error(path, e))?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| scan::error(path, "invalid UTF-8 path"))?,
+        name: required("name", NAME_MAX)?,
+        description: required("description", DESCRIPTION_MAX)?,
     })
 }
 
-fn get_str<'a>(hash: &'a Hash, key: &str) -> Option<&'a str> {
-    hash.get(&Yaml::String(key.to_string()))
-        .and_then(Yaml::as_str)
-}
-
-fn get_metadata(hash: &Hash) -> Option<HashMap<String, String>> {
-    let metadata = hash.get(&Yaml::String("metadata".to_string()))?.as_hash()?;
-    let map = metadata
-        .iter()
-        .filter_map(|(key, value)| Some((key.as_str()?.to_string(), value.as_str()?.to_string())))
-        .collect();
-    Some(map)
-}
-
-fn extract_frontmatter(content: &str) -> std::result::Result<String, SkillsError> {
+fn extract_frontmatter(content: &str) -> Option<String> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut lines = content.lines();
     if lines.next().map(str::trim_end) != Some("---") {
-        return Err(SkillsError::FrontmatterNotFound);
+        return None;
     }
 
     let mut frontmatter = String::new();
     for line in lines {
         if line.trim_end() == "---" {
-            return Ok(frontmatter);
+            return Some(frontmatter);
         }
         frontmatter.push_str(line);
         frontmatter.push('\n');
     }
-    Err(SkillsError::FrontmatterNotFound)
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() > max {
-        text.chars().take(max).collect()
-    } else {
-        text.to_string()
-    }
+    None
 }
 
 #[cfg(test)]
@@ -187,7 +110,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{DESCRIPTION_MAX, NAME_MAX, from_dir, scan};
+    use super::{DESCRIPTION_MAX, NAME_MAX, scan};
 
     fn skill_dir(tmp: &TempDir, name: &str, body: &str) -> std::path::PathBuf {
         let dir = tmp.path().join(name);
@@ -201,29 +124,19 @@ mod tests {
     }
 
     #[test]
-    fn every_frontmatter_field_is_kept() {
+    fn a_skill_exposes_its_name_description_and_path() {
         let tmp = TempDir::new().expect("create a temp dir");
         let dir = skill_dir(
             &tmp,
             "alpha",
-            &frontmatter(
-                "name: alpha\ndescription: does things\nlicense: MIT\ncompatibility: needs git\n\
-                 metadata:\n  owner: wind\nallowed-tools: read write\n",
-            ),
+            &frontmatter("name: alpha\ndescription: does things\n"),
         );
-        let meta = from_dir(&dir).expect("read the skill");
+        let meta = scan(&dir, &mut Default::default())
+            .expect("read the skill")
+            .pop()
+            .expect("one skill");
         assert_eq!(meta.name, "alpha");
         assert_eq!(meta.description, "does things");
-        assert_eq!(meta.license.as_deref(), Some("MIT"));
-        assert_eq!(meta.compatibility.as_deref(), Some("needs git"));
-        assert_eq!(meta.allowed_tools.as_deref(), Some("read write"));
-        assert_eq!(
-            meta.metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("owner"))
-                .map(String::as_str),
-            Some("wind")
-        );
         assert_eq!(
             meta.path,
             fs::canonicalize(dir.join("SKILL.md"))
@@ -236,17 +149,17 @@ mod tests {
     fn a_missing_name_or_description_is_an_error() {
         let tmp = TempDir::new().expect("create a temp dir");
         let no_name = skill_dir(&tmp, "one", &frontmatter("description: d\n"));
-        assert!(from_dir(&no_name).is_err());
+        assert!(scan(&no_name, &mut Default::default()).is_err());
 
         let no_description = skill_dir(&tmp, "two", &frontmatter("name: two\n"));
-        assert!(from_dir(&no_description).is_err());
+        assert!(scan(&no_description, &mut Default::default()).is_err());
     }
 
     #[test]
     fn a_document_without_frontmatter_is_an_error() {
         let tmp = TempDir::new().expect("create a temp dir");
         let dir = skill_dir(&tmp, "plain", "no frontmatter here\n");
-        assert!(from_dir(&dir).is_err());
+        assert!(scan(&dir, &mut Default::default()).is_err());
     }
 
     #[test]
@@ -259,7 +172,10 @@ mod tests {
             "long",
             &frontmatter(&format!("name: {name}\ndescription: {description}\n")),
         );
-        let meta = from_dir(&dir).expect("read the skill");
+        let meta = scan(&dir, &mut Default::default())
+            .expect("read the skill")
+            .pop()
+            .expect("one skill");
         assert_eq!(meta.name.chars().count(), NAME_MAX);
         assert_eq!(meta.description.chars().count(), DESCRIPTION_MAX);
     }

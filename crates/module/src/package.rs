@@ -1,50 +1,32 @@
-use super::{models, scan};
-use crate::error::{ModError, Result};
-use crate::manifest::{MOD_MANIFEST, Manifest, SubRoot};
-use crate::prompt::{self, PromptMeta};
-use crate::skills::{self, SkillsMeta};
-use ai::Model;
+use super::error::{ModError, Result};
+use super::manifest::{MOD_MANIFEST, Manifest, SubRoot};
+use super::scan;
 use mcp::{McpConfig, McpDefinition};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 /// An unpacked mod on disk
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Package {
     /// Canonical path to the mod directory
     pub root: PathBuf,
-    pub manifest_raw: String,
     pub manifest: Manifest,
 }
 
 impl Package {
-    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        let root = root.into();
-        let root = fs::canonicalize(&root).map_err(|error| ModError::Resource {
-            path: root.display().to_string(),
-            reason: error.to_string(),
-        })?;
-        let manifest_path = root.join(MOD_MANIFEST);
-        let manifest_raw =
-            fs::read_to_string(&manifest_path).map_err(|error| ModError::ManifestIo {
-                path: manifest_path.clone(),
-                error,
-            })?;
-        let manifest = Manifest::parse(&manifest_raw)?;
-        Ok(Self {
-            root,
-            manifest_raw,
-            manifest,
-        })
+    pub fn open(root: &Path, inputs: &mut scan::Inputs) -> Result<Option<Self>> {
+        let path = root.join(MOD_MANIFEST);
+        let Some(text) = inputs.read(&path)? else {
+            return Ok(None);
+        };
+        let manifest = Manifest::parse(&text).map_err(|error| scan::error(&path, error))?;
+        let root = fs::canonicalize(root).map_err(|error| scan::error(root, error))?;
+        Ok(Some(Self { root, manifest }))
     }
 
     pub fn name(&self) -> &str {
         &self.manifest.name
-    }
-
-    pub fn version(&self) -> u32 {
-        self.manifest.version
     }
 
     pub fn skills_dir(&self) -> PathBuf {
@@ -55,28 +37,12 @@ impl Package {
         self.relative(&self.manifest.prompts)
     }
 
-    pub fn mcp_dir(&self) -> PathBuf {
+    fn mcp_dir(&self) -> PathBuf {
         self.relative(&self.manifest.mcp)
     }
 
     pub fn models_dir(&self) -> PathBuf {
         self.relative(&self.manifest.models)
-    }
-
-    pub fn skills(&self) -> Result<Vec<SkillsMeta>> {
-        skills::scan(&self.skills_dir(), &mut Default::default())
-    }
-
-    pub fn prompts(&self) -> Result<Vec<PromptMeta>> {
-        prompt::scan(&self.prompts_dir(), &mut Default::default())
-    }
-
-    pub fn models(&self) -> Result<Vec<Model>> {
-        models::scan(
-            &self.models_dir(),
-            &self.manifest.name,
-            &mut Default::default(),
-        )
     }
 
     pub fn mcp(&self) -> Result<Vec<McpDefinition>> {
@@ -114,7 +80,7 @@ impl Package {
         let mut words = command.split_whitespace();
         let program = words
             .next()
-            .ok_or_else(|| self.resource(&dir, "the command must name a program"))?;
+            .ok_or_else(|| scan::error(&dir, "the command must name a program"))?;
         let program = self.command_word(&dir, program)?;
         let mut args = Vec::new();
         for word in words.chain(extra.iter().map(String::as_str)) {
@@ -135,12 +101,12 @@ impl Package {
         let path = dir.join(relative);
         let resolved = self.within(&path)?;
         if !resolved.is_file() {
-            return Err(self.resource(&path, "the command must be a file"));
+            return Err(scan::error(&path, "the command must be a file"));
         }
         resolved
             .to_str()
             .map(ToOwned::to_owned)
-            .ok_or_else(|| self.resource(&path, "the command path is not valid utf-8"))
+            .ok_or_else(|| scan::error(&path, "the command path is not valid utf-8"))
     }
 
     fn relative(&self, sub_root: &SubRoot) -> PathBuf {
@@ -154,9 +120,9 @@ impl Package {
     }
 
     fn within(&self, path: &Path) -> Result<PathBuf> {
-        let resolved = fs::canonicalize(path).map_err(|error| self.resource(path, error))?;
+        let resolved = fs::canonicalize(path).map_err(|error| scan::error(path, error))?;
         if !resolved.starts_with(&self.root) {
-            return Err(self.resource(
+            return Err(scan::error(
                 path,
                 format!(
                     "the resolved path {} leaves the mod directory",
@@ -166,11 +132,133 @@ impl Package {
         }
         Ok(resolved)
     }
+}
 
-    fn resource(&self, path: &Path, reason: impl ToString) -> ModError {
-        ModError::Resource {
-            path: path.display().to_string(),
-            reason: reason.to_string(),
+#[cfg(test)]
+mod tests {
+    use super::{McpConfig, ModError, Package};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
+
+    fn write(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().expect("get the parent")).expect("create the parent dir");
+        fs::write(path, content).expect("write the file");
+    }
+
+    fn package(raw: &str) -> (TempDir, Package) {
+        let tmp = TempDir::new().expect("create a temp dir");
+        write(&tmp.path().join("mod.json"), raw);
+        let package = Package::open(tmp.path(), &mut Default::default())
+            .expect("open the package")
+            .expect("manifest");
+        (tmp, package)
+    }
+
+    fn canonical(path: &Path) -> PathBuf {
+        fs::canonicalize(path).expect("canonicalize the path")
+    }
+
+    #[test]
+    fn the_sub_roots_default_to_the_standard_directories() {
+        let (tmp, package) = package(r#"{"name":"demo","version":1}"#);
+        let root = canonical(tmp.path());
+
+        assert_eq!(package.name(), "demo");
+        assert_eq!(package.skills_dir(), root.join("skills"));
+        assert_eq!(package.prompts_dir(), root.join("prompts"));
+        assert_eq!(package.mcp_dir(), root.join("mcp"));
+        assert!(package.skills_dir().is_absolute());
+    }
+
+    #[test]
+    fn declared_sub_roots_replace_the_defaults() {
+        let raw = r#"{
+            "name": "demo",
+            "version": 2,
+            "skills": "./shared/skills",
+            "prompts": "prompt",
+            "mcp": "./servers"
+        }"#;
+        let (tmp, package) = package(raw);
+        let root = canonical(tmp.path());
+
+        assert_eq!(package.skills_dir(), root.join("shared").join("skills"));
+        assert_eq!(package.prompts_dir(), root.join("prompt"));
+        assert_eq!(package.mcp_dir(), root.join("servers"));
+    }
+
+    #[test]
+    fn mcp_servers_are_resolved_against_the_mod_directory() {
+        let raw = r#"{
+            "name": "demo",
+            "version": 1,
+            "mcp_servers": {
+                "mcp_fetch": { "command": "node ./index.js" },
+                "mcp_sse": { "url": "https://example.com/sse" },
+                "mcp_time": { "command": "npx", "args": ["time"] }
+            }
+        }"#;
+        let (tmp, package) = package(raw);
+        let root = canonical(tmp.path());
+        let entry = root.join("mcp").join("mcp_fetch").join("index.js");
+        write(&entry, "");
+        let entry = canonical(&entry);
+
+        let servers = package.mcp().expect("read the mcp servers");
+        assert!(servers.iter().all(|server| server.source == "demo"));
+        let names: Vec<&str> = servers.iter().map(|server| server.name.as_str()).collect();
+        assert_eq!(names, ["mcp_fetch", "mcp_sse", "mcp_time"]);
+
+        assert_eq!(
+            servers[0].config,
+            McpConfig::Stdio {
+                command: "node".to_string(),
+                args: vec![entry.to_string_lossy().into_owned()],
+                env: Default::default(),
+                cwd: root.join("mcp").join("mcp_fetch"),
+            }
+        );
+        assert_eq!(
+            servers[1].config,
+            McpConfig::StreamableHttp {
+                url: "https://example.com/sse".to_string(),
+            }
+        );
+        assert_eq!(
+            servers[2].config,
+            McpConfig::Stdio {
+                command: "npx".to_string(),
+                args: vec!["time".to_string()],
+                env: Default::default(),
+                cwd: root.clone(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_missing_command_file_is_reported() {
+        let raw = r#"{
+            "name": "demo",
+            "version": 1,
+            "mcp_servers": { "mcp_fetch": { "command": "node ./index.js" } }
+        }"#;
+        let (tmp, package) = package(raw);
+        fs::create_dir_all(tmp.path().join("mcp").join("mcp_fetch")).expect("create the mcp dir");
+
+        assert!(matches!(package.mcp(), Err(ModError::Resource { .. })));
+    }
+
+    #[test]
+    fn a_sub_root_leaving_the_mod_directory_is_rejected() {
+        for sub_root in ["../skills", "/skills"] {
+            let raw = format!(r#"{{"name":"demo","version":1,"skills":"{sub_root}"}}"#);
+            let tmp = TempDir::new().expect("create a temp dir");
+            write(&tmp.path().join("mod.json"), &raw);
+            assert!(matches!(
+                Package::open(tmp.path(), &mut Default::default()),
+                Err(ModError::Resource { .. })
+            ));
         }
     }
 }

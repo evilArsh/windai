@@ -7,10 +7,7 @@ repository.workspace = true
 
 [dependencies]
 quick-xml = { workspace = true }
-nanoid = { workspace = true }
-chrono = { workspace = true }
 agent = { workspace = true }
-ai = { workspace = true }
 async-stream = { workspace = true }
 futures = { workspace = true }
 encoding_rs = { workspace = true }
@@ -27,6 +24,7 @@ tokio-util = { workspace = true }
 utils = { workspace = true }
 
 [dev-dependencies]
+ai = { workspace = true }
 tempfile = { workspace = true }
 rmcp = { workspace = true }
 

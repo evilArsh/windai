@@ -1,51 +1,30 @@
+use super::manifest::MOD_PROMPT_EXTS;
 use super::{Result, scan};
-use crate::manifest::MOD_PROMPT_EXTS;
-use crate::stamp::FileStamp;
 use std::ffi::OsStr;
-use std::fs;
-use std::io;
 use std::path::Path;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct PromptMeta {
     pub id: String,
-    /// Canonical path to the prompt file
-    pub path: String,
     pub content: String,
-    pub stamp: FileStamp,
 }
 
 pub(crate) fn scan(root: &Path, inputs: &mut scan::Inputs) -> Result<Vec<PromptMeta>> {
-    scan::files(root, inputs, is_prompt)?
-        .into_iter()
-        .map(|path| {
-            let meta = from_file(&path).map_err(|e| scan::error(&path, e))?;
-            scan::xml(&path, &meta.id)?;
-            scan::xml(&path, &meta.content)?;
-            Ok(meta)
-        })
-        .collect()
-}
-
-fn from_file(path: &Path) -> io::Result<PromptMeta> {
-    let metadata = fs::metadata(path)?;
-    let bytes = fs::read(path)?;
-    let stamp = FileStamp::of_bytes(&bytes, &metadata);
-    let content = String::from_utf8(bytes)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-    Ok(PromptMeta {
-        id: path
+    let mut prompts = Vec::new();
+    scan::files(root, inputs, is_prompt, |path, content| {
+        let id = path
             .file_name()
             .and_then(OsStr::to_str)
-            .ok_or_else(|| io::Error::other("invalid UTF-8 file name"))?
-            .to_owned(),
-        path: fs::canonicalize(path)?
-            .into_os_string()
-            .into_string()
-            .map_err(|_| io::Error::other("invalid UTF-8 path"))?,
-        content,
-        stamp,
-    })
+            .ok_or_else(|| scan::error(path, "invalid UTF-8 file name"))?;
+        scan::xml(path, id)?;
+        scan::xml(path, &content)?;
+        prompts.push(PromptMeta {
+            id: id.to_owned(),
+            content,
+        });
+        Ok(())
+    })?;
+    Ok(prompts)
 }
 
 fn is_prompt(path: &Path) -> bool {
@@ -73,7 +52,7 @@ mod tests {
     }
 
     #[test]
-    fn prompts_carry_their_content_and_absolute_file_path() {
+    fn prompts_are_ordered_by_file_name() {
         let tmp = TempDir::new().expect("create a temp dir");
         write(&tmp, "b.md", "second");
         write(&tmp, "a.txt", "first");
@@ -84,12 +63,7 @@ mod tests {
             .map(|prompt| prompt.content.as_str())
             .collect();
         assert_eq!(contents, ["first", "second"]);
-        assert_eq!(
-            prompts[0].path,
-            fs::canonicalize(tmp.path().join("a.txt"))
-                .expect("canonicalize the prompt file")
-                .to_string_lossy()
-        );
+        assert_eq!(prompts[0].id, "a.txt");
     }
 
     #[test]

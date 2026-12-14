@@ -1,11 +1,9 @@
-use super::scan;
-use crate::error::{ModError, Result};
+use super::{Result, scan};
 use ai::{AdapterType, Model};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs;
 use std::path::Path;
 use utils::name::is_name_char;
 
@@ -37,38 +35,35 @@ struct ProviderModel {
 }
 
 pub(crate) fn scan(root: &Path, mod_name: &str, inputs: &mut scan::Inputs) -> Result<Vec<Model>> {
-    let files = scan::files(root, inputs, |path| {
-        path.extension()
-            .and_then(OsStr::to_str)
-            .is_some_and(|ext| ext.eq_ignore_ascii_case(MODEL_EXT))
-    })?;
     let mut specs = Vec::new();
     let mut seen = HashSet::new();
-    for path in files {
-        for spec in from_file(&path, mod_name)? {
+    scan::files(root, inputs, is_model, |path, text| {
+        for spec in parse(path, mod_name, &text)? {
             if !seen.insert(spec.name.clone()) {
-                return Err(scan::error(&path, format!("duplicate model {}", spec.name)));
+                return Err(scan::error(path, format!("duplicate model {}", spec.name)));
             }
             specs.push(spec);
         }
-    }
+        Ok(())
+    })?;
     Ok(specs)
 }
 
-fn from_file(path: &Path, mod_name: &str) -> Result<Vec<Model>> {
-    let raw = fs::read_to_string(path).map_err(|error| ModError::Resource {
-        path: path.display().to_string(),
-        reason: error.to_string(),
-    })?;
-    let file: ProviderFile = serde_json::from_str(&raw).map_err(|error| ModError::Resource {
-        path: path.display().to_string(),
-        reason: format!("the provider file does not match its shape: {error}"),
+fn is_model(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(MODEL_EXT))
+}
+
+fn parse(path: &Path, mod_name: &str, raw: &str) -> Result<Vec<Model>> {
+    let file: ProviderFile = serde_json::from_str(raw).map_err(|error| {
+        scan::error(
+            path,
+            format!("the provider file does not match its shape: {error}"),
+        )
     })?;
     if file.base_url.is_empty() {
-        return Err(ModError::Resource {
-            path: path.display().to_string(),
-            reason: "base_url must not be empty".into(),
-        });
+        return Err(scan::error(path, "base_url must not be empty"));
     }
     let provider = path
         .file_stem()
