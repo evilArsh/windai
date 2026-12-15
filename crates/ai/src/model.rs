@@ -3,8 +3,6 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::fmt;
 
-const MASK: &str = "******";
-
 #[derive(Clone, Serialize, PartialEq)]
 pub struct Model {
     /// the source where this model from (.eg mod_a)
@@ -54,7 +52,6 @@ impl fmt::Debug for Model {
             .field("description", &self.description)
             .field("adapter", &self.adapter)
             .field("base_url", &self.base_url)
-            .field("api_key", &MASK)
             .field("endpoint", &self.endpoint)
             .field("config", &self.config)
             .field("rule_str", &self.rule_str)
@@ -64,10 +61,6 @@ impl fmt::Debug for Model {
 
 impl fmt::Display for Model {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} [{}] {} key={}",
-            self.name, self.adapter, self.base_url, MASK
-        )
+        write!(f, "{} [{}] {}", self.name, self.adapter, self.base_url,)
     }
 }
