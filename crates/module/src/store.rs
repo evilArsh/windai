@@ -6,13 +6,14 @@ use super::skills::SkillsMeta;
 use super::{models, prompt, scan, skills};
 use ai::Model;
 use mcp::McpDefinition;
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use utils::dirs::AppDirs;
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct ModInfo {
     pub name: String,
     pub version: u32,
@@ -42,7 +43,7 @@ impl Loaded {
         self.package.manifest.default_enabled
     }
 
-    fn info(&self) -> ModInfo {
+    pub fn info(&self) -> ModInfo {
         ModInfo {
             name: self.package.name().to_owned(),
             version: self.package.manifest.version,
