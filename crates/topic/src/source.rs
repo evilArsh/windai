@@ -7,16 +7,59 @@ use agent::handler::{PreparedPrompt, TaskSource};
 use agent::router::Router;
 use agent::tools::ToolId;
 use mcp::{BUILTIN_SOURCE, McpEvent, RegistryHandle};
-use module::View;
+use module::{Loaded, ModInfo, View};
 use serde::Serialize;
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct TopicSnapshot {
+    pub work_directory: PathBuf,
     pub enabled_mods: BTreeSet<String>,
+    pub mods: Vec<ModResources>,
     pub models: Vec<ModelInfo>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ModResources {
+    #[serde(flatten)]
+    pub info: ModInfo,
+    pub prompts: Vec<String>,
+    pub skills: Vec<ResourceInfo>,
+    pub mcp: Vec<ResourceInfo>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResourceInfo {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+impl From<&Loaded> for ModResources {
+    fn from(loaded: &Loaded) -> Self {
+        Self {
+            info: loaded.info(),
+            prompts: loaded.prompts.iter().map(|p| p.id.clone()).collect(),
+            skills: loaded
+                .skills
+                .iter()
+                .map(|s| ResourceInfo {
+                    name: s.name.clone(),
+                    description: Some(s.description.clone()),
+                })
+                .collect(),
+            mcp: loaded
+                .mcp
+                .iter()
+                .map(|s| ResourceInfo {
+                    name: s.name.clone(),
+                    description: s.description.clone(),
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -118,9 +161,8 @@ impl Source {
     }
 
     pub fn snapshot(&self, file: &TopicFile) -> TopicSnapshot {
-        let models = self
-            .reader
-            .snapshot()
+        let view = self.reader.snapshot();
+        let models = view
             .models()
             .map(|model| {
                 let id = ModelId::from(model);
@@ -134,7 +176,9 @@ impl Source {
             })
             .collect();
         TopicSnapshot {
+            work_directory: file.work_directory.clone(),
             enabled_mods: file.enabled_mods.clone(),
+            mods: view.modules().map(|(_, loaded)| loaded.into()).collect(),
             models,
         }
     }

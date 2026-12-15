@@ -6,6 +6,7 @@ members = [
     "crates/module",
     "crates/rule",
     "crates/topic",
+    "crates/tui",
     "crates/tools-macros",
     "crates/utils",
 ]

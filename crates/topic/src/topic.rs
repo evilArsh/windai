@@ -1,7 +1,7 @@
 use super::coordinator::{Coordinator, Selection};
 use super::events::forward_session;
 use super::source::{Source, TopicSnapshot};
-use super::storage::{self, TopicFile};
+use super::storage::{self, SessionInfo, TopicFile};
 use super::{Result, TopicError, TopicEvent};
 use agent::context::ModelId;
 use agent::handler::{Agent, AgentHandle, AgentOptions};
@@ -20,6 +20,7 @@ enum Command {
     Subscribe(Reply<broadcast::Receiver<TopicEvent>>),
     Snapshot(Reply<TopicSnapshot>),
     Select(Selection, Reply<()>),
+    ListSessions(Reply<Vec<SessionInfo>>),
     Open(String, Reply<AgentHandle>),
     Close(String, Reply<()>),
 }
@@ -71,6 +72,10 @@ impl TopicHandle {
 
     pub async fn open_session(&self, id: impl Into<String>) -> Result<AgentHandle> {
         self.request(|tx| Command::Open(id.into(), tx)).await
+    }
+
+    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
+        self.request(Command::ListSessions).await
     }
 
     pub async fn close_session(&self, id: impl Into<String>) -> Result<()> {
@@ -175,6 +180,12 @@ impl Topic {
                 }
                 Command::Select(selection, reply) => {
                     let _ = reply.send(self.resources.select(&self.id, selection).await);
+                }
+                Command::ListSessions(reply) => {
+                    let dir = self.resources.store.dirs().topic_dir(&self.id);
+                    spawn_blocking(move || {
+                        let _ = reply.send(storage::list_sessions(&dir));
+                    });
                 }
                 Command::Open(id, reply) => {
                     let _ = reply.send(self.open_session(id).await);

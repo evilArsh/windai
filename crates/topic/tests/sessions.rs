@@ -325,3 +325,92 @@ async fn a_lagging_topic_subscriber_does_not_block_agent_tasks() {
     assert!(agent.snapshot().await.unwrap()[0].phase().is_done());
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn session_catalog_is_local_and_does_not_start_agents_or_follow_invalid_entries() {
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let mut app = Allocator::open(dirs.clone(), Default::default()).unwrap();
+    let topic = app.create_topic("catalog", tmp.path()).await.unwrap();
+    let other = app.create_topic("other", tmp.path()).await.unwrap();
+    other.open_session("hidden").await.unwrap();
+    let dir = dirs.topic_dir("catalog");
+    fs::create_dir(dir.join("folder.jsonl")).unwrap();
+    fs::write(dir.join(".jsonl"), "").unwrap();
+    fs::write(dir.join("wrong.jsonl.bak"), "").unwrap();
+    let agent = topic.open_session("a.b").await.unwrap();
+    input(&agent, "  第一条消息\n下一行").await;
+    input(&agent, "later").await;
+    agent.snapshot().await.unwrap();
+    topic.close_session("a.b").await.unwrap();
+    let live = topic.open_session("active").await.unwrap();
+    let catalog = topic.list_sessions().await.unwrap();
+    assert_eq!(catalog.len(), 2);
+    assert!(catalog[0].modified_ms >= catalog[1].modified_ms);
+    let first = catalog.iter().find(|s| s.id == "a.b").unwrap();
+    assert_eq!(first.title.as_deref(), Some("第一条消息"));
+    assert!(
+        catalog
+            .iter()
+            .any(|s| s.id == "active" && s.title.is_none())
+    );
+    assert!(matches!(
+        topic.close_session("a.b").await,
+        Err(TopicError::MissingSession(_))
+    ));
+    assert!(!live.is_stopped());
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn mod_snapshot_only_includes_visible_metadata_and_refreshes_after_rescan() {
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let root = dirs.mod_root("demo");
+    install(&dirs.mod_root("other"), "other");
+    fs::create_dir_all(root.join("skills").join("inspect")).unwrap();
+    fs::create_dir_all(root.join("prompts")).unwrap();
+    fs::create_dir_all(root.join("models")).unwrap();
+    fs::write(root.join("mod.json"), json!({
+        "name":"demo", "description":"A mod", "default_enabled":true, "version":2,
+        "mcp_servers": {"local":{"url":"http://127.0.0.1:1/PRIVATE-URL","description":"service"}}
+    }).to_string()).unwrap();
+    fs::write(
+        root.join("skills").join("inspect").join("SKILL.md"),
+        "---\nname: inspect\ndescription: Inspect\n---\nPRIVATE-SKILL",
+    )
+    .unwrap();
+    fs::write(root.join("prompts").join("one.md"), "PRIVATE-PROMPT").unwrap();
+    fs::write(
+        root.join("models").join("provider.json"),
+        json!({
+            "adapter":"openai_completion","base_url":"http://127.0.0.1:1","api_key":"PRIVATE-KEY",
+            "models":[{"name":"chat","config":{"secret":"PRIVATE-CONFIG"}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut app = Allocator::open(dirs, Default::default()).unwrap();
+    let topic = app.create_topic("test", tmp.path()).await.unwrap();
+    let snapshot = topic.snapshot().await.unwrap();
+    assert_eq!(snapshot.work_directory, tmp.path().canonicalize().unwrap());
+    assert_eq!(snapshot.mods.len(), 1);
+    let resources = &snapshot.mods[0];
+    assert_eq!(resources.info.version, 2);
+    assert_eq!(resources.info.description.as_deref(), Some("A mod"));
+    assert_eq!(resources.skills[0].name, "inspect");
+    assert_eq!(resources.prompts, ["one.md"]);
+    assert_eq!(resources.mcp[0].description.as_deref(), Some("service"));
+    assert_eq!(snapshot.models[0].id.source, resources.info.name);
+    assert!(
+        !serde_json::to_string(&snapshot)
+            .unwrap()
+            .contains("PRIVATE-")
+    );
+    fs::write(root.join("prompts").join("two.md"), "second").unwrap();
+    app.rescan().await.unwrap();
+    assert_eq!(topic.snapshot().await.unwrap().mods[0].prompts.len(), 2);
+    topic.disable_mod("demo").await.unwrap();
+    assert!(topic.snapshot().await.unwrap().mods.is_empty());
+    app.shutdown().await;
+}
