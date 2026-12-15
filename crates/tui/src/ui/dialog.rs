@@ -1,0 +1,361 @@
+mod pages;
+mod resources;
+
+use super::Notice;
+use super::layout::{centered, fit, inset, session_label};
+use super::logs::LogView;
+use super::scroll::{List, Scroll};
+use super::sidebar::{name, status};
+use super::text::Document;
+use super::theme::{BG, GOLD, LINE, MINT, MUTED, PANEL, SKY, SURFACE, TEXT, fg};
+use super::transcript::{ToolItem, Transcript};
+use crate::backend::{Catalog, Current, Request, Resource};
+use crate::logging::History;
+use agent::tree::NodeId;
+use chrono::{DateTime, Local};
+use pages::TABS;
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear};
+use topic::SessionInfo;
+use unicode_width::UnicodeWidthStr;
+
+pub enum Dialog {
+    Node(NodeId),
+    Module(String),
+    Sessions(Vec<SessionInfo>),
+    Tools(Vec<ToolItem>),
+    Manage,
+    Logs(LogView),
+    Help,
+}
+
+pub struct Popup {
+    pub kind: Dialog,
+    pub area: Rect,
+    pub body: Rect,
+    pub tabs: Vec<Rect>,
+    pub list: List,
+    pub transcript: Transcript,
+    pub filter: String,
+    visible: Vec<usize>,
+    tab: usize,
+}
+
+impl Popup {
+    pub fn new(kind: Dialog) -> Self {
+        let mut transcript = Transcript::for_popup();
+        if matches!(kind, Dialog::Logs(_)) {
+            transcript.pane.scroll = Scroll::tail();
+        }
+        Self {
+            kind,
+            area: Rect::ZERO,
+            body: Rect::ZERO,
+            tabs: Vec::new(),
+            list: List::default(),
+            transcript,
+            filter: String::new(),
+            visible: Vec::new(),
+            tab: 0,
+        }
+    }
+
+    pub fn is_list(&self) -> bool {
+        matches!(
+            self.kind,
+            Dialog::Sessions(_) | Dialog::Tools(_) | Dialog::Manage
+        ) || self.models()
+    }
+
+    pub fn has_tabs(&self) -> bool {
+        !self.tab_labels().is_empty()
+    }
+
+    fn tab_labels(&self) -> &'static [&'static str] {
+        match self.kind {
+            Dialog::Manage => &["Mod", "模型"],
+            Dialog::Module(_) => &TABS,
+            _ => &[],
+        }
+    }
+
+    fn models(&self) -> bool {
+        self.has_tabs() && self.tab == 1
+    }
+
+    pub fn scroll(&mut self) -> &mut Scroll {
+        if self.is_list() {
+            &mut self.list.scroll
+        } else {
+            &mut self.transcript.pane.scroll
+        }
+    }
+
+    pub fn action(&self, catalog: &Catalog) -> Option<Request> {
+        let i = self.list.selected;
+        if self.models() {
+            let model = catalog.snapshot.models.get(*self.visible.get(i)?)?;
+            return Some(Request::Toggle(Resource::Model(model.id.clone())));
+        }
+        match &self.kind {
+            Dialog::Sessions(items) => Some(Request::Resume(
+                items.get(*self.visible.get(i)?)?.id.clone(),
+            )),
+            Dialog::Manage => Some(Request::Toggle(Resource::Mod(
+                catalog.installed.get(i)?.clone(),
+            ))),
+            _ => None,
+        }
+    }
+
+    pub fn change_tab(&mut self, by: isize) {
+        self.set_tab(
+            (self.tab as isize + by).rem_euclid(self.tab_labels().len() as isize) as usize,
+        );
+    }
+
+    pub fn set_tab(&mut self, index: usize) {
+        self.tab = index;
+        self.list = List::default();
+        self.visible.clear();
+        self.transcript = Transcript::for_popup();
+    }
+
+    fn draw_tabs(&mut self, frame: &mut Frame) {
+        self.tabs.clear();
+        let mut x = self.body.x;
+        let compact = self.body.width < 34;
+        for (i, label) in self.tab_labels().iter().enumerate() {
+            let style = if i == self.tab {
+                fg(BG).bg(MINT).bold()
+            } else {
+                fg(MUTED).bg(SURFACE)
+            };
+            let text = if compact {
+                label.to_string()
+            } else {
+                format!(" {label} ")
+            };
+            let rect = Rect::new(x, self.body.y, text.width() as u16, 1).intersection(self.body);
+            self.tabs.push(rect);
+            frame.render_widget(Span::styled(text, style), rect);
+            x = rect.right().saturating_add(1);
+        }
+        self.body.y += 2;
+        self.body.height = self.body.height.saturating_sub(2);
+    }
+
+    pub(super) fn feedback(&self, frame: &mut Frame, notice: &Notice) {
+        let bottom = if self.area.height >= 8 { 2 } else { 1 };
+        let area = Rect::new(
+            self.area.x + 1,
+            self.area.bottom().saturating_sub(bottom),
+            self.area.width.saturating_sub(2),
+            1,
+        );
+        let text = fit(&notice.text, area.width.into());
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Line::styled(text, fg(notice.color).bg(SURFACE).bold()).centered(),
+            area,
+        );
+    }
+
+    pub fn draw(
+        &mut self,
+        frame: &mut Frame,
+        current: &Current,
+        catalog: &Catalog,
+        details: bool,
+        logs: &History,
+    ) {
+        let screen = frame.area();
+        let (title, hint) = match &self.kind {
+            Dialog::Module(name) => (
+                format!("◇ {name}"),
+                if self.models() {
+                    "Tab 切换资源   Enter / 空格 勾选"
+                } else {
+                    "Tab 切换资源"
+                },
+            ),
+            Dialog::Sessions(_) => (
+                format!("切换会话   / {}", self.filter),
+                "输入搜索   ↑↓ 选择   Enter 打开",
+            ),
+            Dialog::Manage => ("管理 Mod 和模型".into(), "Tab 切换   Enter / 空格 勾选"),
+            Dialog::Tools(_) => ("工具结果".into(), "↑↓ 选择   Enter 展开或收起"),
+            Dialog::Logs(view) => (
+                view.title(logs, &self.transcript.pane),
+                "↑↓ 滚动   End 跟随   Ctrl+C 复制",
+            ),
+            Dialog::Help => ("使用帮助".into(), "↑↓ 滚动"),
+            Dialog::Node(id) => {
+                let Some(node) = current.view.node(*id) else {
+                    return;
+                };
+                let hint = if node.phase().is_suspended() {
+                    "Y 允许   N 拒绝"
+                } else {
+                    "/context 上下文   /cancel 中止"
+                };
+                (
+                    format!("#{id}  {}   {}", name(node), status(node.phase()).0),
+                    hint,
+                )
+            }
+        };
+        let list_height = |count: usize| (count.clamp(4, 32) as u16) + 4;
+        let (width, height) = match &self.kind {
+            Dialog::Node(_) | Dialog::Logs(_) => (110, 44),
+            Dialog::Module(_) => (78, 21),
+            Dialog::Sessions(items) => (90, list_height(items.len())),
+            Dialog::Tools(items) => (72, list_height(items.len())),
+            Dialog::Manage => {
+                let count = if self.models() {
+                    catalog.snapshot.models.len()
+                } else {
+                    catalog.installed.len()
+                };
+                (78, list_height(count) + 5)
+            }
+            Dialog::Help => (78, 28),
+        };
+        self.area = centered(
+            screen,
+            screen.width.saturating_sub(6).min(width),
+            screen.height.saturating_sub(4).min(height),
+        );
+        if self.area.width < 26 || self.area.height < 8 {
+            self.area = screen;
+        }
+        let title = fit(&title, self.area.width.saturating_sub(8).into());
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .style(fg(TEXT).bg(PANEL))
+            .border_style(fg(LINE))
+            .title(Span::styled(format!(" {title} "), fg(MINT).bold()))
+            .title(Line::styled(" × ", fg(MUTED)).right_aligned())
+            .title_bottom(Line::styled(format!(" {hint}   Esc 返回 "), fg(SKY)).centered());
+        frame.buffer_mut().set_style(screen, Style::new().dim());
+        frame.render_widget(Clear, self.area);
+        frame.render_widget(block, self.area);
+        self.body = inset(self.area, 2, if self.area.height >= 8 { 2 } else { 1 });
+        if self.has_tabs() {
+            self.draw_tabs(frame);
+        }
+        if self.models() {
+            self.draw_models(frame, catalog);
+            return;
+        }
+        let width = self.body.width.saturating_sub(1).max(1);
+        match &mut self.kind {
+            Dialog::Logs(view) => view.sync(&mut self.transcript.pane, width, logs),
+            Dialog::Sessions(items) => {
+                let filter = self.filter.to_lowercase();
+                self.visible = items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, session)| {
+                        filter.is_empty()
+                            || session.id.to_lowercase().contains(&filter)
+                            || session
+                                .title
+                                .as_ref()
+                                .is_some_and(|s| s.to_lowercase().contains(&filter))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                draw_list(frame, self.body, &mut self.list, self.visible.len(), |i| {
+                    let item = &items[self.visible[i]];
+                    let busy = current.busy.contains(&item.id);
+                    let (icon, color) = match (current.id == item.id, busy) {
+                        (true, true) => ("◆▶", MINT),
+                        (true, false) => ("◆ ", SKY),
+                        (false, true) => (" ▶", MINT),
+                        _ => ("  ", MUTED),
+                    };
+                    let stamp = DateTime::from_timestamp_millis(item.modified_ms)
+                        .map(|dt| dt.with_timezone(&Local).format("%m-%d %H:%M").to_string())
+                        .unwrap_or_default();
+                    let label = item.title.as_deref().unwrap_or(&item.id);
+                    let time = if width >= 34 {
+                        format!("{stamp}  ")
+                    } else {
+                        String::new()
+                    };
+                    let id = if width >= 46 && item.title.is_some() {
+                        format!("{}  ", session_label(&item.id))
+                    } else {
+                        String::new()
+                    };
+                    let room = usize::from(width).saturating_sub(4 + time.width() + id.width());
+                    Line::from(vec![
+                        Span::styled(format!("{icon} {time}"), fg(color)),
+                        Span::styled(id, fg(MUTED)),
+                        Span::styled(fit(label, room), fg(TEXT)),
+                    ])
+                });
+                return;
+            }
+            Dialog::Tools(items) => {
+                draw_list(frame, self.body, &mut self.list, items.len(), |i| {
+                    items[i].header(usize::from(width.saturating_sub(1)))
+                });
+                return;
+            }
+            Dialog::Manage => {
+                self.draw_mods(frame, catalog);
+                return;
+            }
+            Dialog::Node(id) => {
+                if let Some(node) = current.view.node(*id) {
+                    self.transcript
+                        .sync(self.body, node, current.view.live.get(id), details);
+                }
+            }
+            Dialog::Module(_) | Dialog::Help => {
+                let pane = &mut self.transcript.pane;
+                if pane.doc.width() != usize::from(width) || self.transcript.dirty {
+                    pane.doc = Document::new(width);
+                    self.transcript.dirty = false;
+                    pane.selection = None;
+                    if let Dialog::Module(name) = &self.kind {
+                        pages::module(&mut pane.doc, name, catalog, self.tab);
+                    } else {
+                        pages::help(&mut pane.doc);
+                    }
+                }
+            }
+        }
+        self.transcript.pane.draw(frame, self.body);
+    }
+}
+
+fn draw_list(
+    frame: &mut Frame,
+    area: Rect,
+    list: &mut List,
+    count: usize,
+    row: impl Fn(usize) -> Line<'static>,
+) {
+    list.update(count, area.height);
+    if count == 0 {
+        frame.render_widget(Span::styled("暂无匹配项", fg(GOLD)), area);
+    }
+    for (rect, i) in area.rows().zip(list.scroll.top..count) {
+        let mut line = row(i);
+        let style = if list.selected == i {
+            line.spans.insert(0, Span::styled("›", fg(MINT)));
+            Style::new().bg(SURFACE).bold()
+        } else {
+            line.spans.insert(0, Span::raw(" "));
+            Style::default()
+        };
+        frame.render_widget(line.style(style), rect);
+    }
+    list.scroll.draw(frame, area);
+}
