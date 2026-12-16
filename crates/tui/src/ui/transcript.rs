@@ -1,5 +1,7 @@
+mod reasoning;
 mod tools;
 
+use super::arguments::display_arguments;
 use super::scroll::Scroll;
 #[cfg(test)]
 use super::tests::MARKDOWN_PARSES;
@@ -8,12 +10,14 @@ use super::theme::{GOLD, IRIS, MINT, MUTED, Markdown, RED, SKY, TEXT, USER_BG, f
 use crate::backend::Stream;
 use agent::block::Block;
 use agent::context::{Context, Contexts, Kind, StopReason};
-use agent::tree::{Node, NodeId, SpawnTarget};
+use agent::tree::{Node, NodeId};
 use ai::{Content, Role};
 use chrono::{DateTime, Local};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
+use reasoning::Headings;
+pub use reasoning::Reasoning;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -23,6 +27,12 @@ use std::sync::Arc;
 pub use tools::ToolItem;
 use tools::Tools;
 use tui_markdown::{Options, from_str_with_options};
+
+#[derive(Clone, Copy)]
+pub struct DisplayOptions<'a> {
+    pub details: bool,
+    pub reasoning: &'a Reasoning,
+}
 
 #[derive(Default)]
 pub struct Pane {
@@ -68,6 +78,7 @@ pub struct Transcript {
     context_rows: Vec<Range<usize>>,
     history_bytes: usize,
     tools: Tools,
+    headings: Headings,
     full_results: bool,
     live: HashMap<i64, LiveBlock>,
     live_start: Option<usize>,
@@ -83,11 +94,19 @@ impl Transcript {
         }
     }
 
-    pub fn sync(&mut self, area: Rect, node: &Node, stream: Option<&Stream>, details: bool) {
+    pub fn sync(
+        &mut self,
+        area: Rect,
+        node: &Node,
+        stream: Option<&Stream>,
+        options: DisplayOptions<'_>,
+    ) {
+        let DisplayOptions { details, reasoning } = options;
+        let toggled = self.headings.revision != reasoning.revision;
         let width = area.width.saturating_sub(1).max(1);
         let switched = self.node != Some(node.id());
         let reflow = self.pane.doc.width() != usize::from(width);
-        if !self.dirty && !switched && !reflow && self.details == details {
+        if !self.dirty && !switched && !reflow && self.details == details && !toggled {
             return;
         }
         let contexts = node.share_contexts();
@@ -102,7 +121,7 @@ impl Transcript {
                     .iter()
                     .zip(entries)
                     .any(|(old, new)| old.id != new.id));
-        let rebuild = switched || reflow || self.details != details || changed;
+        let rebuild = switched || reflow || self.details != details || changed || toggled;
         let continued = !rebuild
             && entries.len() == self.context_rows.len()
             && stream.is_some()
@@ -148,7 +167,7 @@ impl Transcript {
         }
         if !continued {
             self.live_start = None;
-            self.sync_history(entries, details, rebuild, changed);
+            self.sync_history(node.id(), entries, options, rebuild, changed);
         }
         if stream.is_none() {
             self.live.clear();
@@ -156,8 +175,9 @@ impl Transcript {
         self.node = Some(node.id());
         self.contexts = contexts;
         self.details = details;
+        self.headings.revision = reasoning.revision;
         self.dirty = false;
-        self.render_tail(node, stream);
+        self.render_tail(node, stream, reasoning);
         let doc = &self.pane.doc;
         if let Some((start, selected)) = saved {
             let text = doc.text();
@@ -179,16 +199,26 @@ impl Transcript {
         self.context_rows.last().map_or(0, |rows| rows.end)
     }
 
-    fn sync_history(&mut self, entries: &[Context], details: bool, rebuild: bool, changed: bool) {
+    fn sync_history(
+        &mut self,
+        node: NodeId,
+        entries: &[Context],
+        options: DisplayOptions<'_>,
+        rebuild: bool,
+        changed: bool,
+    ) {
+        let DisplayOptions { details, reasoning } = options;
         let end = self.history_rows();
         let doc = &mut self.pane.doc;
         let mut cached = HashMap::new();
+        self.headings.clear_from(self.context_rows.len());
         let old = if rebuild && !self.context_rows.is_empty() {
-            for (entry, rows) in self
+            for (index, (entry, rows)) in self
                 .contexts
                 .entries()
                 .iter()
                 .zip(self.context_rows.drain(..))
+                .enumerate()
             {
                 let expandable = matches!(
                     entry.data,
@@ -200,8 +230,11 @@ impl Transcript {
                 );
                 if (self.details == details || !expandable)
                     && !(changed && entry.message_data().is_some_and(|m| m.role.is_tool()))
+                    && self.headings.reusable(index, reasoning, changed)
                 {
                     cached.insert(&entry.id, rows);
+                } else {
+                    self.headings.clear(index);
                 }
             }
             mem::replace(doc, Document::new(doc.width() as u16))
@@ -211,46 +244,48 @@ impl Transcript {
         };
         for context in &entries[self.context_rows.len()..] {
             let start = doc.len();
+            let before = &entries[..self.context_rows.len()];
             if let Some(rows) = cached.remove(&context.id) {
                 doc.append_rows(&old, rows);
             } else if let Some(tool) = self.tools.items.get(&self.context_rows.len()) {
                 tool.render(doc, context);
             } else {
-                render_message(doc, context, details, &self.live);
+                render_message(doc, context, details, &self.live, |part, row| {
+                    self.headings
+                        .register(reasoning, node, before, part, row - start)
+                });
             }
             self.context_rows.push(start..doc.len());
         }
         self.history_bytes = doc.text().len();
     }
 
-    fn render_tail(&mut self, node: &Node, stream: Option<&Stream>) {
+    fn render_tail(&mut self, node: &Node, stream: Option<&Stream>, reasoning: &Reasoning) {
         let doc = &mut self.pane.doc;
+        self.headings.clear_from(self.context_rows.len());
         if node.phase().is_suspended() {
             doc.push(Span::styled(
-                "◇ 等待审批    Y 允许    N 拒绝",
+                "◇ 等待审批    /approvals 查看",
                 fg(GOLD).bold(),
             ));
             if let Some(call) = node.spawn() {
                 doc.raw(call.tool(), fg(SKY));
-                match &call.target {
-                    SpawnTarget::Tool {
-                        params: Some(value),
-                        ..
-                    } => doc.raw(&pretty(value), fg(TEXT)),
-                    SpawnTarget::Model { input, .. } => {
-                        for content in input {
-                            render_part(doc, content, false);
-                        }
-                    }
-                    _ => (),
-                }
             }
         } else if let Some(live) = stream {
-            let mut offset = *self.live_start.get_or_insert(doc.len());
+            let start = *self.live_start.get_or_insert(doc.len());
+            let mut offset = start;
             self.live.retain(|id, _| live.blocks.contains_key(id));
             for (&id, block) in &live.blocks {
                 let cached = self.live.entry(id).or_default();
-                cached.sync(block, doc.width() as u16);
+                let expanded = matches!(block.content, Content::Reasoning { .. })
+                    && self.headings.register(
+                        reasoning,
+                        node.id(),
+                        self.contexts.entries(),
+                        id as usize,
+                        offset - start,
+                    );
+                cached.sync(block, doc.width() as u16, expanded);
                 doc.sync_rows(offset, &cached.doc);
                 offset += cached.doc.len();
             }
@@ -278,23 +313,38 @@ impl Transcript {
 #[derive(Default)]
 struct LiveBlock {
     source: Option<Arc<Block>>,
+    expanded: bool,
     doc: Document,
     lines: Vec<(Line<'static>, usize)>,
 }
 
 impl LiveBlock {
-    fn sync(&mut self, block: &Arc<Block>, width: u16) {
+    fn sync(&mut self, block: &Arc<Block>, width: u16, expanded: bool) {
         if self.doc.width() != usize::from(width) {
             self.doc = Document::new(width);
             self.lines.clear();
-        } else if self
-            .source
-            .as_ref()
-            .is_some_and(|old| Arc::ptr_eq(old, block) || old == block)
+        } else if self.expanded == expanded
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, block) || old == block)
         {
             return;
         }
+        let folded = !self.expanded
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|old| matches!(old.content, Content::Reasoning { .. }));
+        self.expanded = expanded;
         self.source = Some(Arc::clone(block));
+        if let Content::Reasoning { content, .. } = &block.content {
+            if expanded || !folded || self.doc.len() == 0 {
+                self.doc.truncate(0);
+                reasoning::render(&mut self.doc, content, expanded);
+            }
+            return;
+        }
         let Content::Text { content } = &block.content else {
             self.doc.truncate(0);
             self.lines.clear();
@@ -340,6 +390,7 @@ fn render_message(
     context: &Context,
     details: bool,
     live: &HashMap<i64, LiveBlock>,
+    mut expanded: impl FnMut(usize, usize) -> bool,
 ) {
     let Some(message) = context.message_data() else {
         return;
@@ -375,6 +426,8 @@ fn render_message(
     for (index, part) in message.content.iter().enumerate() {
         if index == 0 && updates && !details {
             doc.push(Span::styled("▸ 资源已更新    /context", fg(MUTED)));
+        } else if let Content::Reasoning { content, .. } = part {
+            reasoning::render(doc, content, expanded(index, doc.len()));
         } else if message.role.is_assistant()
             && let Some(cached) = live.get(&(index as i64))
             && cached
@@ -419,19 +472,15 @@ fn render_part(doc: &mut Document, part: &Content, markdown: bool) {
             }
         }
         Content::Text { content } => doc.raw(content, fg(TEXT)),
-        Content::Reasoning { content, .. } => {
-            doc.push(Span::styled("╭ 思考", fg(IRIS)));
-            doc.raw(content, fg(MUTED).italic());
-            doc.push(Span::styled("╰─", fg(IRIS)));
-        }
+        Content::Reasoning { content, .. } => reasoning::render(doc, content, false),
         Content::ToolCallReq {
             call_name,
             call_arguments,
             ..
         } => {
             doc.raw(&format!("↳ {call_name}"), fg(IRIS).bold());
-            if let Some(args) = call_arguments {
-                doc.raw(args, fg(MUTED));
+            if let Some(args) = call_arguments.as_deref().and_then(display_arguments) {
+                doc.raw(&args, fg(MUTED));
             }
         }
         Content::ToolCallRes { call_id, content } => {

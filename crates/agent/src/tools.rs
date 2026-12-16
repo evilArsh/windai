@@ -1,16 +1,24 @@
-mod host;
+pub mod nodes;
 mod options;
+pub use nodes::{AgentCaller, AgentTools};
 
+use ::tools::{Tool, ToolCapabilities, ToolHost};
 use ai::{Content, FunctionTool, Model, Tools};
-pub use host::*;
-pub use options::{CallOptions, Capability, Mode, ToolArg, ToolCapabilities};
+pub use options::{CallOptions, Mode, ToolArg};
 use schemars::Schema;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, LazyLock};
 use utils::name::is_name;
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SessionIdentity {
+    pub topic_id: String,
+    pub session_id: String,
+}
+
 pub fn hosts() -> Vec<Arc<dyn ToolHost>> {
-    Vec::new()
+    vec![Arc::new(AgentTools)]
 }
 
 pub(crate) const MODEL_SOURCE: &str = "agent";
@@ -32,7 +40,7 @@ fn unescape(part: &str) -> String {
     part.replace(DOT_ESCAPE, ".")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct ToolId {
     pub host_source: String,
     pub source: String,
@@ -54,7 +62,7 @@ impl ToolId {
         }
     }
 
-    pub(crate) fn from_full_name(name: &str) -> Option<Self> {
+    pub fn from_full_name(name: &str) -> Option<Self> {
         let parts: Vec<&str> = name.split(SEPARATOR).collect();
         let [host_source, source, server_name, tool_name] = parts.as_slice() else {
             return None;
@@ -81,10 +89,6 @@ impl ToolId {
 
     pub(crate) fn prefix(&self) -> String {
         self.parts()[..3].join(SEPARATOR)
-    }
-
-    pub(crate) fn full_name(&self) -> String {
-        self.parts().join(SEPARATOR)
     }
 
     pub fn valid(&self) -> bool {

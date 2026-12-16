@@ -65,7 +65,7 @@ struct Registry {
 struct Slot {
     target: Option<Target>,
     current: Option<Published>,
-    failed: bool,
+    failure: Option<&'static str>,
     commands: mpsc::UnboundedSender<Command>,
     task: JoinHandle<()>,
 }
@@ -181,17 +181,17 @@ impl RegistryHandle {
             Slot {
                 target: None,
                 current: None,
-                failed: false,
+                failure: None,
                 commands,
                 task: tokio::spawn(worker.run()),
             }
         });
-        if slot.target.as_ref() == Some(&target) && !slot.failed {
+        if slot.target.as_ref() == Some(&target) && slot.failure.is_none() {
             return Ok(false);
         }
         slot.current = None;
         slot.target = Some(target);
-        slot.failed = false;
+        slot.failure = None;
         slot.commands
             .send(command)
             .map_err(|_| McpError::ShuttingDown)?;
@@ -215,6 +215,49 @@ impl RegistryHandle {
         }
     }
 
+    pub fn services(&self) -> Vec<McpEvent> {
+        let entries: Vec<_> = self
+            .read()
+            .iter()
+            .filter_map(|(id, slot)| {
+                Some((
+                    id.clone(),
+                    slot.target.clone()?,
+                    slot.current.clone(),
+                    slot.failure,
+                ))
+            })
+            .collect();
+        let mut events: Vec<_> = entries
+            .into_iter()
+            .filter_map(|(id, target, current, failure)| {
+                if !self.visible(&id, &target) {
+                    return None;
+                }
+                let state = if let Some(stage) = failure {
+                    ServiceState::Failed { stage }
+                } else if let Some(current) = current {
+                    let mut tools: Vec<_> = current.tools.iter().map(|t| t.name.clone()).collect();
+                    tools.sort();
+                    if current.connection.ready() {
+                        ServiceState::Ready { tools }
+                    } else {
+                        ServiceState::Stopped
+                    }
+                } else {
+                    ServiceState::Starting
+                };
+                Some(McpEvent {
+                    source: id.source.clone(),
+                    server: id.name.clone(),
+                    state,
+                })
+            })
+            .collect();
+        events.sort_by(|a, b| (&a.source, &a.server).cmp(&(&b.source, &b.server)));
+        events
+    }
+
     pub fn list_tools(&self) -> Vec<BoundTool> {
         let entries: Vec<_> = self
             .read()
@@ -233,6 +276,9 @@ impl RegistryHandle {
                 }));
             }
         }
+        tools.sort_by(|a, b| {
+            (&a.source, &a.server, &a.tool.name).cmp(&(&b.source, &b.server, &b.tool.name))
+        });
         tools
     }
 
@@ -390,7 +436,7 @@ impl Worker {
     async fn fail(&mut self, stage: &'static str) {
         if self.update(|slot| {
             slot.current = None;
-            slot.failed = true;
+            slot.failure = Some(stage);
         }) {
             self.emit(ServiceState::Failed { stage });
         }

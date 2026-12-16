@@ -1,9 +1,9 @@
 use super::{Backend, Update};
 use agent::context::ModelId;
-use std::collections::BTreeSet;
+use module::{ModInfo, ResourceInfo, ResourceKind};
 use topic::{Result, TopicSnapshot};
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Resource {
     Mod(String),
     Model(ModelId),
@@ -24,13 +24,59 @@ pub struct Catalog {
     pub installed: Vec<String>,
 }
 
+pub struct ModResources<'a> {
+    pub info: &'a ModInfo,
+    pub prompts: Vec<&'a str>,
+    pub skills: Vec<&'a ResourceInfo>,
+    pub mcp: Vec<&'a ResourceInfo>,
+}
+
 impl Catalog {
+    pub fn module(&self, name: &str) -> Option<ModResources<'_>> {
+        let info = self.snapshot.mods.iter().find(|m| m.name == name)?;
+        let mut resources = ModResources {
+            info,
+            prompts: Vec::new(),
+            skills: Vec::new(),
+            mcp: Vec::new(),
+        };
+        for item in self.snapshot.resources.iter().filter(|r| r.source == name) {
+            match item.kind {
+                ResourceKind::Prompt => resources.prompts.push(&item.name),
+                ResourceKind::Skill => resources.skills.push(item),
+                ResourceKind::Mcp => resources.mcp.push(item),
+            }
+        }
+        Some(resources)
+    }
+
+    pub fn usable_llms(&self) -> usize {
+        self.snapshot
+            .models
+            .iter()
+            .filter(|m| m.is_llm && m.enabled && m.available)
+            .count()
+    }
+
     pub fn usable_models(&self) -> usize {
         self.snapshot
             .models
             .iter()
             .filter(|m| m.enabled && m.available)
             .count()
+    }
+
+    pub fn removes_last_llm(&self, item: &Resource) -> bool {
+        self.usable_llms() > 0
+            && self
+                .snapshot
+                .models
+                .iter()
+                .filter(|m| m.is_llm && m.enabled && m.available)
+                .all(|m| match item {
+                    Resource::Mod(name) => &m.id.source == name,
+                    Resource::Model(id) => &m.id == id,
+                })
     }
 
     pub fn selected(&self, item: &Resource) -> bool {
@@ -47,9 +93,11 @@ impl Catalog {
 
 impl Backend {
     pub(super) async fn catalog(&self, change: Option<Resource>) -> Result<Update> {
+        let snapshot = self.topic.snapshot().await?;
+        let installed = snapshot.installed.iter().map(|m| m.name.clone()).collect();
         let catalog = Catalog {
-            snapshot: self.topic.snapshot().await?,
-            installed: self.allocator.list().into_iter().map(|m| m.name).collect(),
+            snapshot,
+            installed,
         };
         tracing::debug!(
             installed = catalog.installed.len(),
@@ -71,32 +119,14 @@ impl Backend {
         Ok(Update::Resources(catalog, change))
     }
 
-    async fn toggle_selection(&self, item: &Resource) -> Result<()> {
-        let snapshot = self.topic.snapshot().await?;
-        match item {
-            Resource::Mod(name) if snapshot.enabled_mods.contains(name) => {
-                self.topic.disable_mod(name).await
-            }
-            Resource::Mod(name) => self.topic.enable_mod(name).await,
-            Resource::Model(id) => {
-                // set_models replaces the selection across all visible Mods
-                let mut enabled: BTreeSet<_> = snapshot
-                    .models
-                    .into_iter()
-                    .filter(|model| model.enabled)
-                    .map(|model| model.id)
-                    .collect();
-                if !enabled.remove(id) {
-                    enabled.insert(id.clone());
-                }
-                self.topic.set_models(enabled).await
-            }
-        }
-    }
-
-    pub(super) async fn toggle(&self, item: Resource) -> Update {
+    pub(super) async fn set_enabled(&self, item: Resource, enabled: bool) -> Update {
         let label = item.label();
-        let result = match self.toggle_selection(&item).await {
+        let change = match &item {
+            Resource::Mod(name) if enabled => self.topic.enable_mod(name).await,
+            Resource::Mod(name) => self.topic.disable_mod(name).await,
+            Resource::Model(id) => self.topic.set_model_enabled(id.clone(), enabled).await,
+        };
+        let result = match change {
             Ok(()) => self.catalog(Some(item)).await,
             Err(error) => Err(error),
         };
@@ -111,6 +141,7 @@ impl Backend {
 mod tests {
     use super::*;
     use crate::backend::Request;
+    use module::ModFiles;
     use serde_json::json;
     use std::fs;
     use std::num::NonZeroUsize;
@@ -126,7 +157,10 @@ mod tests {
 
     async fn toggle(app: &mut Backend, item: Resource, expected: bool) -> Catalog {
         let label = item.label();
-        let result = app.request(Request::Toggle(item)).await.unwrap();
+        let result = app
+            .request(Request::SetEnabled(item, expected))
+            .await
+            .unwrap();
         let Update::Resources(catalog, Some(changed)) = result else {
             panic!()
         };
@@ -171,7 +205,10 @@ mod tests {
             toggle(&mut app, model("two"), false).await.usable_models(),
             0
         );
-        let Update::Notice(error) = app.request(Request::Toggle(model("one"))).await.unwrap()
+        let Update::Notice(error) = app
+            .request(Request::SetEnabled(model("one"), true))
+            .await
+            .unwrap()
         else {
             panic!()
         };
@@ -192,5 +229,131 @@ mod tests {
         assert!(catalog.selected(&model("one")));
         assert!(!catalog.selected(&model("two")));
         reopened.allocator.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn disabling_a_mod_persists_only_for_the_current_topic() {
+        let tmp = TempDir::new().unwrap();
+        let dirs = AppDirs::under(tmp.path().join("data"));
+        let root = dirs.mod_root("demo");
+        fs::create_dir_all(&root).unwrap();
+        let manifest = root.join("mod.json");
+        let content = json!({"name":"demo","version":1,"default_enabled":true}).to_string();
+        fs::write(&manifest, &content).unwrap();
+        let open = || Backend::open(dirs.clone(), tmp.path(), NonZeroUsize::MIN);
+        let mut app = open().await.unwrap();
+        let other = app
+            .allocator
+            .create_topic("other", tmp.path())
+            .await
+            .unwrap();
+        let item = || Resource::Mod("demo".into());
+        toggle(&mut app, item(), false).await;
+        let Update::Resources(catalog, None) = app.request(Request::Reload).await.unwrap() else {
+            panic!()
+        };
+        assert!(!catalog.selected(&item()));
+        assert!(catalog.snapshot.mods.is_empty());
+        assert!(
+            other
+                .snapshot()
+                .await
+                .unwrap()
+                .enabled_mods
+                .contains("demo")
+        );
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), content);
+        app.allocator.shutdown().await;
+        let mut reopened = open().await.unwrap();
+        assert!(
+            !reopened
+                .topic
+                .snapshot()
+                .await
+                .unwrap()
+                .enabled_mods
+                .contains("demo")
+        );
+        toggle(&mut reopened, item(), true).await;
+        reopened.allocator.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn idle_ui_receives_external_install_update_and_topic_selection_changes() {
+        use std::time::Duration;
+        use tokio::sync::mpsc;
+        use topic::ModName;
+        async fn wait(rx: &mut mpsc::Receiver<Update>, predicate: impl Fn(&Catalog) -> bool) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match rx.recv().await.unwrap() {
+                        Update::Resources(catalog, None) if predicate(&catalog) => break,
+                        Update::Notice(text) => panic!("{text}"),
+                        _ => (),
+                    }
+                }
+            })
+            .await
+            .expect("catalog did not refresh");
+        }
+        let tmp = TempDir::new().unwrap();
+        let dirs = AppDirs::under(tmp.path().join("data"));
+        let backend = Backend::open(dirs.clone(), tmp.path(), NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        let topic = backend.topic.clone();
+        let modules = backend.allocator.modules();
+        let (tx, requests) = mpsc::channel(4);
+        let (updates, mut rx) = mpsc::channel(8);
+        let task = tokio::spawn(backend.run(requests, updates));
+        wait(&mut rx, |c| c.installed.is_empty()).await;
+        let name = || ModName {
+            name: "demo".into(),
+        };
+        modules
+            .install(ModFiles {
+                name: name().name,
+                revision: None,
+                files: [
+                    ("mod.json".into(), json!({"name":"demo","version":1}).to_string()),
+                    ("models/example.json".into(), json!({
+                        "adapter":"openai_completion","base_url":"https://example.invalid","api_key":"",
+                        "models":[{"name":"chat"}]
+                    }).to_string()),
+                ].into(),
+            })
+            .await
+            .unwrap();
+        wait(&mut rx, |c| {
+            c.installed == ["demo"] && c.snapshot.mods.is_empty()
+        })
+        .await;
+        topic.enable_mod("demo").await.unwrap();
+        wait(&mut rx, |c| {
+            c.selected(&model("demo")) && c.usable_llms() == 0
+        })
+        .await;
+        let mut draft = modules.read_mod(name()).await.unwrap();
+        let file = "models/example.json";
+        let mut provider: serde_json::Value = serde_json::from_str(&draft.files[file]).unwrap();
+        provider["api_key"] = json!("sample");
+        draft.files = [(file.to_owned(), provider.to_string())].into();
+        modules.update(draft).await.unwrap();
+        wait(&mut rx, |c| c.usable_llms() == 1).await;
+        let Resource::Model(id) = model("demo") else {
+            unreachable!()
+        };
+        topic.set_model_enabled(id, false).await.unwrap();
+        wait(&mut rx, |c| {
+            !c.selected(&model("demo")) && c.snapshot.mods.len() == 1
+        })
+        .await;
+        topic.disable_mod("demo").await.unwrap();
+        wait(&mut rx, |c| c.snapshot.mods.is_empty()).await;
+        fs::write(dirs.mod_root("demo").join("mod.json"), "{").unwrap();
+        modules.rescan().await.unwrap();
+        wait(&mut rx, |c| c.snapshot.diagnostics.len() == 1).await;
+        drop(tx);
+        task.await.unwrap();
     }
 }

@@ -1,3 +1,7 @@
+mod approvals;
+mod management;
+mod reasoning;
+
 use super::command::Command;
 use super::dialog::Dialog;
 use super::layout::Focus;
@@ -6,10 +10,11 @@ use super::{Action, App};
 use crate::backend::{Catalog, Current, Request, Resource, Stream, Update, View};
 use crate::logging::Entry;
 use agent::block::Block;
-use agent::context::ModelId;
+use agent::context::{Context, ModelId};
+use agent::log::fold;
 use agent::tree::event;
 use agent::tree::{Plan, Spawn, SpawnTarget, Step, Tree};
-use ai::{Content, Message, Role};
+use ai::{Content, Message, Role, Usage};
 use chrono::NaiveTime;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -126,9 +131,137 @@ fn present(app: &mut App, tree: &Tree, partial: Option<(i64, &str)>) {
     }
     app.update(Update::Current(Current {
         id: "demo".into(),
+        approvals: view
+            .nodes
+            .iter()
+            .filter_map(|n| view.approval("test", "demo", n).map(Arc::new))
+            .collect(),
         view,
         ..Current::default()
     }));
+}
+
+#[test]
+fn usage_bar_switches_between_net_and_window_without_counting_inherited_messages() {
+    let id = |source: &str| ModelId {
+        source: source.into(),
+        name: "chat".into(),
+    };
+    let catalog = |window: Option<&str>| {
+        let mut catalog = Catalog::default();
+        for (source, capacity) in [("other", Some("1m")), ("root", window), ("ocr", None)] {
+            catalog.snapshot.models.push(ModelInfo {
+                unavailable_reason: None,
+                id: id(source),
+                enabled: true,
+                available: true,
+                description: String::new(),
+                is_llm: source != "ocr",
+                context_window: capacity.map(str::to_owned),
+            });
+        }
+        catalog
+    };
+    let user = |node| {
+        Context::message(
+            node,
+            Message::new(Role::User, vec![Content::new_text("task")]),
+        )
+    };
+    let reply = |question: &Context, input, reads, output| {
+        let mut answer = Message::new(Role::Assistant, vec![Content::new_text("answer")]);
+        answer.meta.usage = Some(Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cached_input_tokens: Some(reads),
+            cache_write_tokens: Some(100),
+        });
+        let mut entry = Context::message(question.node, answer);
+        if let agent::context::Kind::Message { model, .. } = &mut entry.data {
+            *model = Some(agent::context::ModelRun {
+                id: id(match question.node {
+                    1 => "root",
+                    4 => "ocr",
+                    _ => "other",
+                }),
+                is_llm: question.node != 4,
+            });
+        }
+        entry.parent_id = Some(question.id.clone());
+        entry
+    };
+    let first = user(1);
+    let next = user(1);
+    let mut log = vec![
+        Context::spawn(1, None, None),
+        Context::select(1, id("root")),
+        first.clone(),
+        reply(&first, 8000, 0, 500),
+        next.clone(),
+        reply(&next, 10000, 8000, 1000),
+    ];
+    for (node, model) in [(2, "other"), (3, "other"), (4, "ocr")] {
+        let question = user(node);
+        log.extend([
+            Context::spawn(node, Some(1), None),
+            Context::select(node, id(model)),
+            Context::fork(node, 1, &next.id),
+            question.clone(),
+            reply(&question, 4000, 3000, 300),
+        ]);
+    }
+    let mut app = App::default();
+    app.update(Update::Resources(catalog(None), None));
+    app.update(Update::Current(Current {
+        id: "test".into(),
+        view: View {
+            nodes: Arc::new(fold(log)),
+            ..View::default()
+        },
+        ..Current::default()
+    }));
+    let frame = draw(&mut app, 100, 28);
+    let hit = app.screen.usage;
+    assert_eq!(hit.y + 1, app.screen.input_box.y);
+    let bar = line(&frame, hit.y);
+    assert!(bar.contains("实际消耗 11500"), "{bar}");
+    assert!(!bar.contains(['↑', '↓', '%', 'Σ']));
+    mouse(&mut app, DOWN, hit.x, hit.y);
+    draw(&mut app, 100, 28);
+    let text = app.popup.as_ref().unwrap().transcript.pane.doc.text();
+    for value in [
+        "总量  19500",
+        "缓存命中率  44.4%",
+        "未缓存输入  10000",
+        "缓存读取  8000",
+        "输出  1500",
+        "输入 8000    输出 600",
+    ] {
+        assert!(text.contains(value), "{value} missing from {text}");
+    }
+    key(&mut app, KeyCode::Esc);
+    app.update(Update::Resources(catalog(Some("100Kb")), None));
+    let frame = draw(&mut app, 100, 28);
+    let bar = line(&frame, app.screen.usage.y);
+    assert!(bar.contains("↑10k ↓1k │ 11%/100k │ Σ 19.5k"), "{bar}");
+    let narrow = draw(&mut app, 20, 10);
+    assert!(line(&narrow, app.screen.usage.y).contains("Σ 19.5k"));
+    command(&mut app, "/usage");
+    draw(&mut app, 100, 28);
+    assert!(
+        app.popup
+            .as_ref()
+            .unwrap()
+            .transcript
+            .pane
+            .doc
+            .text()
+            .contains("上下文剩余约 89000 / 100000")
+    );
+    app.update(Update::Current(Current::default()));
+    draw(&mut app, 100, 28);
+    assert!(app.screen.usage.is_empty());
+    assert!(app.popup.is_none());
 }
 
 #[test]
@@ -230,7 +363,8 @@ fn help_lists_the_same_commands_as_the_menu_and_explains_stopping() {
         assert!(text.contains(command.description(false).1));
     }
     assert!(text.contains("2 秒") && text.contains("强制退出"));
-    assert!(text.contains("/approve") && text.contains("/deny"));
+    assert!(text.contains("/approvals") && text.contains("Esc 稍后"));
+    assert!(!text.contains("/deny") && !text.contains("/approve "));
 }
 
 #[test]
@@ -1239,8 +1373,11 @@ fn management_and_mod_tabs_toggle_the_right_resource_and_show_feedback_in_place(
             }
             catalog.snapshot.enabled_mods.insert(source.into());
             catalog.snapshot.models.push(ModelInfo {
+                unavailable_reason: None,
                 id: id(source),
                 description: format!("Description {source}"),
+                context_window: None,
+                is_llm: true,
                 enabled: source == "one" || second,
                 available: source != "two",
             });
@@ -1251,10 +1388,14 @@ fn management_and_mod_tabs_toggle_the_right_resource_and_show_feedback_in_place(
     app.update(Update::Resources(catalog(true, true), None));
     key(&mut app, KeyCode::F(2));
     draw(&mut app, 98, 24);
-    let action = key(&mut app, KeyCode::Char(' '));
+    assert_eq!(key(&mut app, KeyCode::Char(' ')), Action::None);
+    assert!(app.management.is_some());
+    assert_eq!(key(&mut app, KeyCode::Enter), Action::None);
+    key(&mut app, KeyCode::Left);
+    let action = key(&mut app, KeyCode::Enter);
     assert_eq!(
         action,
-        Action::Request(Request::Toggle(Resource::Mod("one".into())))
+        Action::Request(Request::SetEnabled(Resource::Mod("one".into()), false))
     );
     assert!(app.notice.is_none());
     app.update(Update::Resources(
@@ -1265,7 +1406,10 @@ fn management_and_mod_tabs_toggle_the_right_resource_and_show_feedback_in_place(
     let popup = app.popup.as_ref().unwrap();
     assert!(line(&frame, popup.area.bottom() - 2).contains("已停用 Mod one"));
     let area = popup.body;
-    assert_eq!(mouse(&mut app, DOWN, area.x + 2, area.y), action);
+    assert_eq!(
+        mouse(&mut app, DOWN, area.x + 2, area.y),
+        Action::Request(Request::SetEnabled(Resource::Mod("one".into()), true))
+    );
     app.update(Update::Resources(
         catalog(true, true),
         Some(Resource::Mod("one".into())),
@@ -1282,7 +1426,7 @@ fn management_and_mod_tabs_toggle_the_right_resource_and_show_feedback_in_place(
     key(&mut app, KeyCode::Down);
     assert_eq!(
         key(&mut app, KeyCode::Enter),
-        Action::Request(Request::Toggle(Resource::Model(id("two"))))
+        Action::Request(Request::SetEnabled(Resource::Model(id("two")), false))
     );
     app.update(Update::Resources(
         catalog(true, false),
@@ -1300,7 +1444,7 @@ fn management_and_mod_tabs_toggle_the_right_resource_and_show_feedback_in_place(
     assert!(line(&frame, area.y).contains("chat"));
     assert_eq!(
         mouse(&mut app, DOWN, area.x + 3, area.y),
-        Action::Request(Request::Toggle(Resource::Model(id("two"))))
+        Action::Request(Request::SetEnabled(Resource::Model(id("two")), true))
     );
     app.update(Update::Resources(
         catalog(true, true),
@@ -1415,20 +1559,14 @@ fn denying_a_fork_can_remove_the_entire_inherited_prefix_while_the_popup_is_open
         }),
     });
     present(&mut app, &tree, None);
-    command(&mut app, "/approvals");
-    assert!(matches!(
-        app.popup.as_ref().map(|p| &p.kind),
-        Some(Dialog::Node(2))
-    ));
-    let decision = |allow| {
-        Action::Request(Request::Decide {
-            node: 2,
-            call_id: "call".into(),
-            allow,
-        })
-    };
-    assert_eq!(command(&mut app, "/approve"), decision(true));
-    assert_eq!(command(&mut app, "/deny"), decision(false));
+    assert!(app.approvals.visible());
+    assert_eq!(key(&mut app, KeyCode::Enter), Action::None);
+    assert_eq!(key(&mut app, KeyCode::Char('y')), Action::None);
+    assert_eq!(key(&mut app, KeyCode::Char('n')), Action::None);
+    assert_eq!(key(&mut app, KeyCode::Esc), Action::None);
+    present(&mut app, &tree, None);
+    assert!(!app.approvals.visible());
+    app.open(Dialog::Node(2));
     draw(&mut app, 110, 24);
     assert!(
         app.popup
@@ -1440,11 +1578,13 @@ fn denying_a_fork_can_remove_the_entire_inherited_prefix_while_the_popup_is_open
             .text()
             .contains("继承结果")
     );
+    command(&mut app, "/approvals");
+    assert!(app.approvals.visible());
+    assert_eq!(key(&mut app, KeyCode::Right), Action::None);
     assert_eq!(
-        key(&mut app, KeyCode::Char('n')),
+        key(&mut app, KeyCode::Enter),
         Action::Request(Request::Decide {
-            node: 2,
-            call_id: "call".into(),
+            id: app.current.approvals[0].id.clone(),
             allow: false
         })
     );

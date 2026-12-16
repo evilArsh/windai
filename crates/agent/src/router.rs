@@ -1,12 +1,15 @@
+mod catalog;
 mod names;
+pub use catalog::{Catalog, CatalogEntry, CatalogQuery};
 
 use self::names::ToolNames;
 use super::error::{CoreError, Result};
 use super::jobs::{Job, model::ModelJob, toolcall::ToolCallJob};
 use super::tree::{Plan, Spawn, SpawnTarget, Step};
-use crate::context::{Context, Contexts};
+use crate::context::{Context, Contexts, ModelRun};
 use crate::rule::{context_of, rules_of};
-use crate::tools::{self, MODEL_SOURCE, Tool, ToolArg, ToolCapabilities, ToolHost, ToolId};
+use crate::tools::{self, MODEL_SOURCE, ToolArg, ToolId};
+use ::tools::{Tool, ToolCapabilities, ToolHost};
 use ai::{Content, Message, Model, Tools};
 use rand::seq::IteratorRandom;
 use rule::{EvalContext, RuleSet};
@@ -82,7 +85,7 @@ impl Router {
             return Err(CoreError::Denied(format!("invalid model address: {id:?}")));
         }
         let registered = RegisteredModel {
-            rules: rules_of(&model).map(Arc::new),
+            rules: rules_of(&model)?.map(Arc::new),
             context: Arc::new(context_of(&model)),
             model,
         };
@@ -128,7 +131,15 @@ impl Router {
             declare(id.clone(), tools::tool_of(model.model()));
         }
         for (host_source, host) in &self.tool_host {
-            for tool in host.list_tools() {
+            let mut tools = host.list_tools();
+            tools.sort_by(|left, right| {
+                (&left.source, &left.server_name, &left.tool_name).cmp(&(
+                    &right.source,
+                    &right.server_name,
+                    &right.tool_name,
+                ))
+            });
+            for tool in tools {
                 let id = ToolId::new(
                     host_source,
                     &tool.source,
@@ -139,6 +150,12 @@ impl Router {
             }
         }
         request
+    }
+
+    pub(crate) fn model_run(&self, tool: &str) -> Option<ModelRun> {
+        self.models
+            .get(&ToolId::from_full_name(tool)?)
+            .map(|registered| registered.model().into())
     }
 
     pub fn available(&self, tool: &str) -> bool {
@@ -295,13 +312,13 @@ fn content_input(params: Value) -> Result<Vec<Content>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Context, Contexts, CoreError, Router, SpawnTarget, Step, Tool, ToolCapabilities, ToolHost,
-        ToolId,
+        CatalogQuery, Context, Contexts, CoreError, Router, SpawnTarget, Step, Tool,
+        ToolCapabilities, ToolHost, ToolId,
     };
     use crate::handler::Command;
     use crate::jobs::TaskContext;
-    use crate::tools::{CallCtx, ToolChunk, ToolDelta, ToolRequest, ToolStream};
     use crate::tree::event::Event;
+    use ::tools::{CallCtx, ToolChunk, ToolDelta, ToolRequest, ToolStream};
     use ai::{AdapterType, Content, Message, Model, Role, Tools};
     use async_stream::try_stream;
     use schemars::schema_for;
@@ -360,7 +377,7 @@ mod tests {
                 let remaining = ctx.deadline.saturating_duration_since(Instant::now());
                 assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(10));
                 if request.arguments == "history" {
-                    yield ToolChunk::Finish(json!(ctx.contexts.as_ref().map(|contexts| contexts.messages())));
+                    yield ToolChunk::Finish(json!(ctx.extensions.get::<Contexts>().map(|contexts| contexts.messages())));
                     return;
                 }
                 if request.arguments == "burst" {
@@ -452,6 +469,7 @@ mod tests {
             node: 2,
             job: 1,
             cancel: CancellationToken::new(),
+            extensions: Default::default(),
         }
     }
 
@@ -551,6 +569,35 @@ mod tests {
     }
 
     #[test]
+    fn declaration_order_and_aliases_are_independent_of_host_enumeration() {
+        let host = Arc::new(Host::new("mcp"));
+        let mut router = Router::new();
+        router.tool_host(host.clone()).unwrap();
+        let mut tools = host.tools.lock().unwrap();
+        let mut second = tools[0].clone();
+        second.source = "very-long-source".repeat(4);
+        second.tool_name = "lookup".into();
+        tools.push(second);
+        drop(tools);
+        let declarations = serde_json::to_value(router.tools()).unwrap();
+        host.tools.lock().unwrap().reverse();
+        assert_eq!(declarations, serde_json::to_value(router.tools()).unwrap());
+        let catalog = router.catalog(&CatalogQuery {
+            host_source: Some("mcp".into()),
+            tool_name: Some("lookup".into()),
+            include_schema: true,
+            ..Default::default()
+        });
+        assert_eq!(catalog.hosts, ["mcp"]);
+        assert_eq!(catalog.tools.len(), 1);
+        assert_eq!(catalog.tools[0].id.tool_name, "lookup");
+        assert_eq!(
+            catalog.tools[0].parameters.as_ref().unwrap()["properties"]["params"]["type"],
+            "string"
+        );
+    }
+
+    #[test]
     fn overlapping_model_requests_resolve_only_the_tools_each_request_offered() {
         let host = Arc::new(Host::new("mcp"));
         host.tools.lock().unwrap()[0].source = "s".repeat(55);
@@ -570,12 +617,14 @@ mod tests {
         };
         assert_eq!(
             spawn.tool(),
-            ToolId::new("mcp", &"s".repeat(55), "echoes", "echo").full_name()
+            ToolId::new("mcp", &"s".repeat(55), "echoes", "echo")
+                .declared_name()
+                .unwrap()
         );
     }
 
     #[test]
-    fn registered_rules_read_their_models_context_and_invalid_rules_are_skipped() {
+    fn registered_rules_read_their_models_context_and_invalid_rules_block_registration() {
         let mut router = Router::new();
         for name in ["chat", "summary"] {
             let mut model = model(name, AdapterType::OpenAICompletion);
@@ -585,7 +634,9 @@ mod tests {
         }
         let mut invalid = model("baseline", AdapterType::OpenAICompletion);
         invalid.rule_str = Some(r#"[{"kind":"unknown_operation"}]"#.into());
-        router.model(invalid).unwrap();
+        assert!(
+            matches!(router.model(invalid), Err(CoreError::Denied(error)) if error.contains("demo/baseline"))
+        );
 
         for name in ["summary", "chat"] {
             let registered = &router.models[&ToolId::new("agent", "demo", "model", name)];
@@ -597,12 +648,7 @@ mod tests {
                 .unwrap();
             assert_eq!(body["model"], json!(name));
         }
-        assert!(router.available("agent_m_demo_m_model_m_baseline"));
-        assert!(
-            router.models[&ToolId::new("agent", "demo", "model", "baseline")]
-                .rules()
-                .is_none()
-        );
+        assert!(!router.available("agent_m_demo_m_model_m_baseline"));
     }
 
     #[test]

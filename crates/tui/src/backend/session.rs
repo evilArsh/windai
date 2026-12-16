@@ -1,12 +1,29 @@
 use agent::block::{Block, BlockDelta};
-use agent::context::{Context, Kind};
+use agent::context::{Context, Kind, ModelId};
 use agent::handler::AgentHandle;
-use agent::tools::ToolDelta;
-use agent::tree::{Node, NodeId, Phase};
+use agent::tree::{Node, NodeId, Spawn, is_busy};
+use ai::Content;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
+use tools::ToolDelta;
 use topic::Result;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ApprovalId {
+    pub topic: String,
+    pub session: String,
+    pub node: NodeId,
+    pub call_id: String,
+}
+
+pub struct Approval {
+    pub id: ApprovalId,
+    pub path: Vec<NodeId>,
+    pub model: Option<ModelId>,
+    pub spawn: Spawn,
+    pub at: i64,
+}
 
 #[derive(Clone, Default)]
 pub struct Stream {
@@ -62,6 +79,45 @@ pub struct View {
 }
 
 impl View {
+    pub fn approval(&self, topic: &str, session: &str, node: &Node) -> Option<Approval> {
+        if !node.phase().is_suspended() {
+            return None;
+        }
+        let spawn = node.spawn()?;
+        let call_id = spawn.call_id()?;
+        let caller = node.parent().and_then(|id| self.node(id));
+        let request = caller.and_then(|parent| {
+            parent.contexts().entries().iter().rev().find(|entry| {
+                entry.node == parent.id()
+                    && entry.message_data().is_some_and(|message| {
+                        message.role.is_assistant() && message.content.iter().any(|part| {
+                        matches!(part, Content::ToolCallReq { call_id: id, .. } if id == call_id)
+                    })
+                    })
+            })
+        });
+        let mut path: Vec<_> = std::iter::successors(caller, |n| self.node(n.parent()?))
+            .map(Node::id)
+            .collect();
+        path.reverse();
+        Some(Approval {
+            id: ApprovalId {
+                topic: topic.into(),
+                session: session.into(),
+                node: node.id(),
+                call_id: call_id.into(),
+            },
+            path,
+            model: request
+                .and_then(Context::model_run)
+                .map(|run| &run.id)
+                .or_else(|| caller.and_then(Node::model))
+                .cloned(),
+            spawn: spawn.clone(),
+            at: request.map_or(0, |entry| entry.at),
+        })
+    }
+
     pub fn root(&self) -> Option<&Node> {
         self.nodes.iter().find(|n| n.parent().is_none())
     }
@@ -74,33 +130,32 @@ impl View {
     }
 
     pub fn busy(&self) -> bool {
-        self.nodes.iter().any(|n| {
-            matches!(
-                n.phase(),
-                Phase::Running | Phase::Awaiting | Phase::Suspended
-            )
-        })
+        is_busy(&self.nodes)
     }
 }
 
 pub struct Session {
     pub handle: AgentHandle,
     pub view: View,
+    pub approvals: BTreeMap<NodeId, Arc<Approval>>,
+    topic: String,
+    id: String,
     events: Receiver<Context>,
 }
 
 impl Session {
-    pub async fn open(handle: AgentHandle) -> Result<Self> {
+    pub async fn open(topic: &str, id: &str, handle: AgentHandle) -> Result<Self> {
         let events = handle.subscribe();
-        let nodes = Arc::new(handle.snapshot().await?);
-        Ok(Self {
+        let mut session = Self {
             handle,
             events,
-            view: View {
-                nodes,
-                ..View::default()
-            },
-        })
+            approvals: BTreeMap::new(),
+            topic: topic.into(),
+            id: id.into(),
+            view: View::default(),
+        };
+        session.refresh(true).await?;
+        Ok(session)
     }
 
     pub async fn refresh(&mut self, mut snapshot: bool) -> Result<bool> {
@@ -137,6 +192,18 @@ impl Session {
                     .any(|n| n.id() == *id && n.phase().is_running())
             });
             self.view.nodes = Arc::new(nodes);
+            self.approvals.retain(|id, _| {
+                self.view
+                    .node(*id)
+                    .is_some_and(|n| n.phase().is_suspended())
+            });
+            for node in self.view.nodes.iter().filter(|n| n.phase().is_suspended()) {
+                if !self.approvals.contains_key(&node.id())
+                    && let Some(approval) = self.view.approval(&self.topic, &self.id, node)
+                {
+                    self.approvals.insert(node.id(), Arc::new(approval));
+                }
+            }
         }
         Ok(true)
     }

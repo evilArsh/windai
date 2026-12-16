@@ -201,3 +201,33 @@ async fn a_released_service_can_start_again_without_residual_tools() {
     assert!(registry.list_tools().is_empty());
     registry.shutdown().await;
 }
+
+#[tokio::test]
+async fn services_report_the_failure_stage_only_for_visible_servers() {
+    let registry = init(McpOptions::default());
+    let visible = registry.filtered(|id, _| id.source == SOURCE);
+    let hidden = registry.filtered(|_, _| false);
+    let mut events = registry.subscribe();
+    let mut missing = definition(SOURCE);
+    if let McpConfig::Stdio { command, .. } = &mut missing.config {
+        *command = "/this-command-does-not-exist/windai-test".to_owned();
+    }
+    assert!(registry.acquire(missing));
+    assert!(hidden.services().is_empty());
+    let event = timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if matches!(event.state, mcp::ServiceState::Failed { .. }) {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(event.state, mcp::ServiceState::Failed { stage: "start" });
+    assert_eq!(visible.services(), [event]);
+    assert!(hidden.services().is_empty());
+    registry.release(SOURCE, SERVER);
+    assert!(visible.services().is_empty());
+    registry.shutdown().await;
+}

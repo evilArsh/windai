@@ -1,5 +1,5 @@
 use crate::block::BlockDelta;
-use crate::tools::{CallOptions, ToolDelta};
+use crate::tools::CallOptions;
 use crate::tree::{NodeId, Phase, Spawn};
 use ai::{Content, Message, Model, Role};
 use serde::{Deserialize, Serialize};
@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::mem;
 use std::sync::OnceLock;
+use tools::ToolDelta;
 
 pub type PromptSources = BTreeMap<String, [u8; 32]>;
 pub type PromptChanges = BTreeMap<String, Option<[u8; 32]>>;
@@ -15,6 +16,21 @@ pub type PromptChanges = BTreeMap<String, Option<[u8; 32]>>;
 pub struct ModelId {
     pub source: String,
     pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRun {
+    pub id: ModelId,
+    pub is_llm: bool,
+}
+
+impl From<&Model> for ModelRun {
+    fn from(model: &Model) -> Self {
+        Self {
+            id: model.into(),
+            is_llm: model.adapter.is_llm(),
+        }
+    }
 }
 
 impl From<&Model> for ModelId {
@@ -60,6 +76,10 @@ pub enum Kind {
         stop_reason: StopReason,
         #[serde(skip_serializing_if = "Option::is_none")]
         updates: Option<PromptChanges>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<ModelRun>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt_parts: Option<usize>,
     },
     /// System prompt retained in the request history
     Prompt {
@@ -111,6 +131,8 @@ impl Kind {
 pub enum StopReason {
     #[default]
     End,
+    Failed,
+    Denied,
     Aborted,
 }
 
@@ -171,6 +193,8 @@ impl Context {
                     data,
                     stop_reason,
                     updates: None,
+                    model: None,
+                    prompt_parts: None,
                 },
             )
         }
@@ -288,6 +312,13 @@ impl Context {
             Kind::Message { data, .. }
             | Kind::Prompt { data, .. }
             | Kind::PromptUpdate { data } => Some(data),
+            _ => None,
+        }
+    }
+
+    pub fn model_run(&self) -> Option<&ModelRun> {
+        match &self.data {
+            Kind::Message { model, .. } => model.as_ref(),
             _ => None,
         }
     }

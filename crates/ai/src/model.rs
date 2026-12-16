@@ -16,6 +16,7 @@ pub struct Model {
     pub api_key: String,
     /// An absent or empty path selects the adapter's default endpoint
     pub endpoint: Option<String>,
+    pub context_window: Option<String>,
     pub config: Option<Map<String, Value>>,
     /// JSON array of operations that rewrite the request body
     pub rule_str: Option<String>,
@@ -38,6 +39,7 @@ impl Model {
             base_url: base_url.into(),
             api_key: api_key.into(),
             endpoint: None,
+            context_window: None,
             config: None,
             rule_str: None,
         }
@@ -53,6 +55,7 @@ impl fmt::Debug for Model {
             .field("adapter", &self.adapter)
             .field("base_url", &self.base_url)
             .field("endpoint", &self.endpoint)
+            .field("context_window", &self.context_window)
             .field("config", &self.config)
             .field("rule_str", &self.rule_str)
             .finish()

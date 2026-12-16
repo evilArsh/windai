@@ -1,29 +1,40 @@
 use crate::source::Reader;
-use agent::tools::{Result, tool_host};
-use serde_json::{Value, json};
+use serde::Serialize;
+use tools::{tool, tool_router};
 
 pub struct Skills(pub Reader);
 
-#[tool_host(source = "skills")]
+#[derive(Serialize)]
+struct SkillList {
+    skills: Vec<SkillInfo>,
+}
+
+#[derive(Serialize)]
+struct SkillInfo {
+    source: String,
+    name: String,
+    description: String,
+    path: String,
+}
+
+#[tool_router(host, source = "skills")]
 impl Skills {
     /// List skills available in this topic.
     #[tool]
-    async fn list(&self) -> Result<Value> {
-        let skills: Vec<Value> = self
+    fn list(&self) -> SkillList {
+        let skills = self
             .0
             .snapshot()
             .modules()
             .flat_map(|(source, module)| {
-                module.skills.iter().map(move |skill| {
-                    json!({
-                        "source": source,
-                        "name": skill.name,
-                        "description": skill.description,
-                        "path": skill.path,
-                    })
+                module.skills.iter().map(move |skill| SkillInfo {
+                    source: source.to_owned(),
+                    name: skill.name.clone(),
+                    description: skill.description.clone(),
+                    path: skill.path.clone(),
                 })
             })
             .collect();
-        Ok(json!({ "skills": skills }))
+        SkillList { skills }
     }
 }

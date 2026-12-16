@@ -1,21 +1,28 @@
 mod cache;
+mod edit;
 mod resources;
 mod session;
 
+use agent::context::Kind;
+use agent::log::Log;
 use agent::tree::NodeId;
 use ai::{Content, Message, Role};
 use cache::Cache;
 use chrono::Local;
+pub use edit::{EditReply, EditRequest};
 pub use resources::{Catalog, Resource};
-pub use session::{Stream, View};
+pub use session::{Approval, ApprovalId, Stream, View};
 use sha2::{Digest, Sha256};
 use std::io::ErrorKind;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::task::spawn_blocking;
 use tokio::time::{MissedTickBehavior, interval};
-use topic::{Allocator, Result, SessionInfo, TopicError, TopicHandle};
+use topic::{Allocator, Result, SessionInfo, TopicError, TopicEvent, TopicHandle};
 use utils::dirs::{AppDirs, canonical_directory};
 
 #[derive(Debug, PartialEq)]
@@ -25,21 +32,55 @@ pub enum Request {
     List,
     Send(String),
     Reload,
-    Toggle(Resource),
-    Decide {
-        node: NodeId,
-        call_id: String,
-        allow: bool,
-    },
+    SetEnabled(Resource, bool),
+    Edit(Box<EditRequest>),
+    Decide { id: ApprovalId, allow: bool },
     CancelTask,
     Cancel(NodeId),
+}
+
+pub struct SessionRow {
+    pub id: String,
+    pub title: Option<String>,
+    pub modified_ms: i64,
+}
+
+impl From<SessionInfo> for SessionRow {
+    fn from(info: SessionInfo) -> Self {
+        let mut root = None;
+        let mut title = None;
+        for entry in Log::iter(&info.path) {
+            match entry.data {
+                Kind::Spawn { parent: None, .. } => root = Some(entry.node),
+                Kind::Message { data, prompt_parts, .. }
+                    if Some(entry.node) == root && data.role.is_user() =>
+                {
+                    title = data.content.iter()
+                        .skip(prompt_parts.unwrap_or_default())
+                        .find_map(|part| match part {
+                            Content::Text { content } => content.trim().lines().next(),
+                            _ => None,
+                        })
+                        .map(|line| line.chars().take(80).collect());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Self {
+            id: info.id,
+            title,
+            modified_ms: info.modified_ms,
+        }
+    }
 }
 
 pub enum Update {
     Current(Current),
     Resources(Catalog, Option<Resource>),
-    Sessions(Vec<SessionInfo>),
+    Sessions(Vec<SessionRow>),
     Notice(String),
+    Edited(std::result::Result<EditReply, String>),
 }
 
 #[derive(Default)]
@@ -47,6 +88,7 @@ pub struct Current {
     pub id: String,
     pub view: View,
     pub busy: Vec<String>,
+    pub approvals: Vec<Arc<Approval>>,
 }
 
 pub struct Backend {
@@ -70,7 +112,7 @@ impl Backend {
             source,
         })?;
         let hash = Sha256::digest(work.as_os_str().as_encoded_bytes());
-        let id = format!("workspace-{hash:x}");
+        let id = nanoid::nanoid!(21, &nanoid::alphabet::SAFE, |size| hash[..size].to_vec());
         tracing::info!(mods = %dirs.mods_root().display(), workspace = %work.display(), "Opening workspace");
         let mut allocator = Allocator::open(dirs.clone(), Default::default())?;
         let topic = match allocator.open_topic(&id).await {
@@ -97,7 +139,14 @@ impl Backend {
 
     fn current(&self) -> Update {
         let cache = &self.cache;
+        let mut approvals: Vec<_> = cache
+            .sessions
+            .values()
+            .flat_map(|s| s.approvals.values().cloned())
+            .collect();
+        approvals.sort_by_key(|item| item.at);
         Update::Current(Current {
+            approvals,
             id: cache.current.clone(),
             view: cache
                 .sessions
@@ -125,13 +174,24 @@ impl Backend {
                 tracing::debug!(session = %self.cache.current, "Resumed session");
                 return Ok(self.current());
             }
-            Request::List => return Ok(Update::Sessions(self.topic.list_sessions().await?)),
+            Request::List => {
+                let sessions = self.topic.list_sessions().await?;
+                let rows = spawn_blocking(move || sessions.into_iter().map(SessionRow::from).collect()).await?;
+                return Ok(Update::Sessions(rows));
+            }
             Request::Reload => {
                 tracing::info!("Reloading Mods");
                 self.allocator.rescan().await?;
                 return self.catalog(None).await;
             }
-            Request::Toggle(item) => return Ok(self.toggle(item).await),
+            Request::Edit(operation) => {
+                let reply = operation
+                    .run(self.allocator.modules(), &self.topic)
+                    .await
+                    .map_err(|e| e.to_string());
+                return Ok(Update::Edited(reply));
+            }
+            Request::SetEnabled(item, enabled) => return Ok(self.set_enabled(item, enabled).await),
             Request::Send(text) => {
                 tracing::trace!(session = %self.cache.current, "Enqueuing task");
                 self.cache
@@ -144,38 +204,19 @@ impl Backend {
                     .enqueue(None, message)
                     .await?;
             }
-            Request::Decide {
-                node,
-                call_id,
-                allow,
-            } => {
-                let handle = &self.cache.current_mut()?.handle;
-                if allow {
-                    handle.approve(node, call_id).await?;
-                } else {
-                    handle.deny(node, call_id, "denied by user").await?;
-                }
+            Request::Decide { id, allow } => {
+                self.cache.decide(&self.topic, id, allow).await?;
+                return Ok(self.current());
             }
             Request::CancelTask => {
                 let Some(session) = self.cache.sessions.get(&self.cache.current) else {
                     return Ok(self.current());
                 };
-                for node in session
-                    .view
-                    .nodes
-                    .iter()
-                    .filter(|n| !n.phase().is_terminal())
-                {
-                    if node
-                        .parent()
-                        .and_then(|id| session.view.node(id))
-                        .is_none_or(|parent| parent.phase().is_terminal())
-                    {
-                        session.handle.cancel(node.id()).await?;
-                    }
-                }
+                session.handle.cancel_task().await?;
             }
-            Request::Cancel(node) => self.cache.current_mut()?.handle.cancel(node).await?,
+            Request::Cancel(node) => {
+                self.cache.current_mut()?.handle.cancel(node).await?;
+            }
         }
         self.cache.sync(&self.topic).await?;
         Ok(self.current())
@@ -195,6 +236,18 @@ impl Backend {
                 Update::Notice(e.to_string())
             }))
         };
+        let mut changes = self.allocator.subscribe_catalog();
+        let mut events = match self.topic.subscribe().await {
+            Ok(events) => events,
+            Err(error) => {
+                let _ = notify(Err(error)).await;
+                return;
+            }
+        };
+        if let Err(error) = self.cache.resync(&self.topic).await {
+            let _ = notify(Err(error)).await;
+            return;
+        }
         if notify(self.catalog(None).await).await.is_err()
             || notify(Ok(self.current())).await.is_err()
         {
@@ -205,6 +258,27 @@ impl Backend {
                 request = requests.recv() => match request {
                     Some(request) => self.request(request).await,
                     None => break,
+                },
+                revision = changes.changed() => {
+                    if revision.is_err() { break; }
+                    self.catalog(None).await
+                }
+                event = events.recv() => match event {
+                    Ok(TopicEvent::ResourcesChanged) => self.catalog(None).await,
+                    Ok(TopicEvent::SessionClosed { session_id }) => {
+                        if !self.cache.forget(&session_id) { continue; }
+                        Ok(self.current())
+                    }
+                    Ok(TopicEvent::Agent { session_id, context }) if matches!(context.data, Kind::Approve { .. }) => {
+                        self.cache.observe(&self.topic, &session_id).await.map(|_| self.current())
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        let synced = self.cache.resync(&self.topic).await.map(|_| self.current());
+                        if notify(synced).await.is_err() { break; }
+                        self.catalog(None).await
+                    }
+                    Err(RecvError::Closed) => break,
+                    _ => continue,
                 },
                 _ = ticks.tick(), if self.cache.idle_count() < self.cache.sessions.len() => {
                     match self.cache.refresh(&self.topic).await {
@@ -244,6 +318,9 @@ mod tests {
         let dirs = AppDirs::under(tmp.path().join("data"));
         let open = |root| Backend::open(dirs.clone(), root, NonZeroUsize::new(2).unwrap());
         let mut app = open(tmp.path()).await.unwrap();
+        let topic_id = app.topic.id().to_owned();
+        assert_eq!(topic_id.len(), 21);
+        assert!(topic_id.chars().all(|c| nanoid::alphabet::SAFE.contains(&c)));
         app.request(Request::New).await.unwrap();
         assert!(app.topic.list_sessions().await.unwrap().is_empty());
         let first = app.cache.current.clone();
@@ -272,6 +349,7 @@ mod tests {
         );
         app.allocator.shutdown().await;
         let mut reopened = open(tmp.path()).await.unwrap();
+        assert_eq!(reopened.topic.id(), topic_id);
         let Update::Sessions(list) = reopened.request(Request::List).await.unwrap() else {
             panic!()
         };
@@ -283,6 +361,7 @@ mod tests {
         let other = tmp.path().join("other");
         fs::create_dir(&other).unwrap();
         let other = open(&other).await.unwrap();
+        assert_ne!(other.topic.id(), topic_id);
         assert!(other.topic.list_sessions().await.unwrap().is_empty());
         other.allocator.shutdown().await;
     }
@@ -409,17 +488,20 @@ mod tests {
             let (updates, mut rx) = mpsc::channel(16);
             let worker = tokio::spawn(backend.run(requests, updates));
             let id = until(&mut rx, |_| true).await.id;
-            let toggle = |source: &str| {
-                Request::Toggle(Resource::Model(ModelId {
-                    source: source.into(),
-                    name: "chat".into(),
-                }))
+            let select = |source: &str, enabled| {
+                Request::SetEnabled(
+                    Resource::Model(ModelId {
+                        source: source.into(),
+                        name: "chat".into(),
+                    }),
+                    enabled,
+                )
             };
-            tx.send(toggle("two")).await.unwrap();
+            tx.send(select("two", false)).await.unwrap();
             for (source, selected, other) in [("one", &one, &two), ("two", &two, &one)] {
                 if source == "two" {
-                    tx.send(toggle("one")).await.unwrap();
-                    tx.send(toggle("two")).await.unwrap();
+                    tx.send(select("one", false)).await.unwrap();
+                    tx.send(select("two", true)).await.unwrap();
                 }
                 tx.send(Request::Send(format!("ask {source}")))
                     .await
@@ -458,6 +540,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approvals_for_sessions_opened_outside_the_ui_stay_isolated() {
+        use agent::context::Kind;
+        use ai::{Message, Role};
+        use topic::TopicHandle;
+
+        async fn suspend(topic: &TopicHandle, listener: &TcpListener, id: &str) {
+            let handle = topic.open_session(id).await.unwrap();
+            let mut events = handle.subscribe();
+            let input = Message::new(Role::User, vec![Content::new_text("delegate")]);
+            handle.enqueue(None, input).await.unwrap();
+            let mut socket = next_request(listener).await;
+            let args = json!({"options":{"approval":true}, "params":[Content::new_text("task")]});
+            chunk(
+                &mut socket,
+                json!({"tool_calls":[{"index":0,"id":"shared","type":"function","function":{
+                "name":"agent_m_demo_m_model_m_chat","arguments":args.to_string()}}]}),
+            )
+            .await;
+            socket.shutdown().await.unwrap();
+            while !matches!(events.recv().await.unwrap().data, Kind::Approve { .. }) {}
+        }
+
+        timeout(Duration::from_secs(10), async {
+            let tmp = TempDir::new().unwrap();
+            let dirs = AppDirs::under(tmp.path());
+            let listener = streaming_provider(&dirs, "demo").await;
+            let backend = Backend::open(dirs, tmp.path(), NonZeroUsize::MIN)
+                .await
+                .unwrap();
+            let topic = backend.topic.clone();
+            let foreground = backend.cache.current.clone();
+            suspend(&topic, &listener, "first").await;
+            let (tx, requests) = mpsc::channel(16);
+            let (updates, mut rx) = mpsc::channel(16);
+            let worker = tokio::spawn(backend.run(requests, updates));
+            let state = until(&mut rx, |s| s.approvals.len() == 1).await;
+            let first = state.approvals[0].id.clone();
+            assert_eq!(first.session, "first");
+            assert_eq!(first.topic, topic.id());
+            suspend(&topic, &listener, "second").await;
+            let state = until(&mut rx, |s| s.approvals.len() == 2).await;
+            let second = state
+                .approvals
+                .iter()
+                .find(|p| p.id.session == "second")
+                .unwrap()
+                .id
+                .clone();
+            assert_eq!((second.node, &second.call_id), (first.node, &first.call_id));
+            tx.send(Request::Decide {
+                id: second,
+                allow: false,
+            })
+            .await
+            .unwrap();
+            let state = until(&mut rx, |s| s.approvals.len() == 1).await;
+            assert_eq!(state.approvals[0].id, first);
+            assert_eq!(state.id, foreground);
+            let mut continuation = next_request(&listener).await;
+            chunk(&mut continuation, json!({"content":"denied"})).await;
+            continuation.shutdown().await.unwrap();
+            topic.close_session("first").await.unwrap();
+            let state = until(&mut rx, |s| s.approvals.is_empty()).await;
+            assert_eq!(state.id, foreground);
+            tx.send(Request::Decide {
+                id: first,
+                allow: true,
+            })
+            .await
+            .unwrap();
+            drop(tx);
+            worker.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn active_background_child_survives_switches_and_returns_to_the_idle_budget() {
         timeout(Duration::from_secs(15), async {
             let tmp = TempDir::new().unwrap();
@@ -471,6 +631,9 @@ mod tests {
             let (updates, mut rx) = mpsc::channel(16);
             let worker = tokio::spawn(backend.run(requests, updates));
             let mut root = next_request(&listener).await;
+            tx.send(Request::New).await.unwrap();
+            let new = until(&mut rx, |s| s.id != id).await;
+            assert!(new.view.root().is_none());
             let args = json!({"options":{"mode":"background","approval":true},"params":[Content::new_text("child")]});
             chunk(&mut root, json!({"tool_calls":[{"index":0,"id":"nested","type":"function","function":{
                 "name":"agent_m_demo_m_model_m_chat","arguments":args.to_string()}}]})).await;
@@ -478,16 +641,18 @@ mod tests {
             let mut continuation = next_request(&listener).await;
             chunk(&mut continuation, json!({"content":"parent done"})).await;
             continuation.shutdown().await.unwrap();
-            let state = until(&mut rx, |s| s.view.root().is_some_and(|r| r.phase().is_done())
-                && s.view.node(2).is_some_and(|n| n.phase().is_suspended())).await;
+            let state = until(&mut rx, |s| !s.approvals.is_empty()).await;
             assert_eq!(state.busy, std::slice::from_ref(&id));
-            tx.send(Request::New).await.unwrap();
-            let new = until(&mut rx, |s| s.id != id).await;
-            assert_eq!(new.busy, std::slice::from_ref(&id));
-            assert!(new.view.root().is_none());
+            assert_eq!(state.id, new.id);
+            let target = state.approvals[0].id.clone();
+            assert_eq!(target.session, id);
+            assert_eq!(target.node, 2);
+            assert_eq!(target.call_id, "nested");
             assert!(!first.is_stopped());
+            tx.send(Request::Decide { id: target, allow: true }).await.unwrap();
+            let approved = until(&mut rx, |s| s.approvals.is_empty()).await;
+            assert_eq!(approved.id, new.id);
             tx.send(Request::Resume(id.clone())).await.unwrap();
-            tx.send(Request::Decide {node:2, call_id:"nested".into(), allow:true}).await.unwrap();
             let mut child = next_request(&listener).await;
             chunk(&mut child, json!({"content":"第"})).await;
             chunk(&mut child, json!({"content":"一段"})).await;

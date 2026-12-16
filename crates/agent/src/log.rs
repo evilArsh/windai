@@ -72,36 +72,31 @@ impl Log {
     }
 
     pub fn read(path: &Path) -> Vec<Context> {
-        let mut records = Vec::new();
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) => {
-                if error.kind() != ErrorKind::NotFound {
-                    log::warn!("[log] cannot read {}: {error}", path.display());
-                }
-                return records;
-            }
-        };
+        Self::iter(path).collect()
+    }
 
-        for (index, line) in BufReader::new(file).split(b'\n').enumerate() {
-            let line = match line {
-                Ok(line) => line,
+    pub fn iter(path: &Path) -> impl Iterator<Item = Context> + use<> {
+        let file = File::open(path).inspect_err(|error| {
+            if error.kind() != ErrorKind::NotFound {
+                log::warn!("[log] cannot read {}: {error}", path.display());
+            }
+        });
+        file.into_iter()
+            .flat_map(|file| BufReader::new(file).split(b'\n'))
+            .enumerate()
+            .map_while(|(index, line)| match line {
+                Ok(line) => Some((index + 1, line)),
                 Err(error) => {
                     log::warn!("[log] broken line {}: {error}", index + 1);
-                    break;
+                    None
                 }
-            };
-            if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            match serde_json::from_slice(&line) {
-                Ok(context) => records.push(context),
-                Err(error) => {
-                    log::warn!("[log] broken line {}: {error}", index + 1);
-                }
-            }
-        }
-        records
+            })
+            .filter(|(_, line)| !line.iter().all(u8::is_ascii_whitespace))
+            .filter_map(|(number, line)| {
+                serde_json::from_slice(&line)
+                    .inspect_err(|error| log::warn!("[log] broken line {number}: {error}"))
+                    .ok()
+            })
     }
 
     fn ends_with_newline(path: &Path) -> std::io::Result<bool> {

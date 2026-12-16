@@ -7,7 +7,7 @@ use crate::jobs::Lines;
 use crate::router::{RegisteredModel, Router};
 use crate::rule::apply_rules_to_body;
 use crate::tree::event::Event;
-use ai::{Chunk, Message, ProviderError, Role, Tools, adapter_of, once, once_stream};
+use ai::{Chunk, Message, ProviderError, Role, Tools, Usage, adapter_of, once, once_stream};
 use async_stream::try_stream;
 use futures::stream::{BoxStream, Stream, StreamExt, iter};
 use serde_json::Value;
@@ -21,6 +21,7 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
 enum ModelEvent {
     Block(Vec<BlockDelta>),
+    Usage(Usage),
     Finish(Message),
 }
 
@@ -121,6 +122,9 @@ impl ModelJob {
                     () = ctx.cancel.cancelled() => break Ok(()),
                     chunk = chunks.next() => match chunk {
                         Some(Ok(Chunk::Delta(delta))) => {
+                            if let Some(usage) = delta.meta.usage {
+                                yield ModelEvent::Usage(usage);
+                            }
                             pending.extend(absorber.absorb_delta(delta));
                         }
                         Some(Ok(Chunk::Full(message))) => {
@@ -168,6 +172,11 @@ impl Job for ModelJob {
                         }))
                         .await;
                     return;
+                }
+                Ok(ModelEvent::Usage(usage)) => {
+                    let _ = event_tx
+                        .send(Command::Event(Event::Usage { node, job, usage }))
+                        .await;
                 }
                 Ok(ModelEvent::Block(delta)) => {
                     let _ = event_tx

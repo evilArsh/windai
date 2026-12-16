@@ -8,6 +8,9 @@ pub enum ModError {
 
     #[error("cannot use {path}: {reason}")]
     Resource { path: String, reason: String },
+
+    #[error("invalid model rule in {path}: {reason}")]
+    Rule { path: String, reason: String },
 }
 
 pub type Result<T> = std::result::Result<T, ModError>;

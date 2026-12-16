@@ -17,7 +17,6 @@ schemars = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
 libc = { workspace = true }
-process-wrap = { workspace = true }
 yaml-rust2 = { workspace = true }
 
 [dev-dependencies]

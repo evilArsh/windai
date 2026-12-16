@@ -20,7 +20,7 @@ const HELP: &str = "Windai · 终端会话
   -h, --help        显示帮助
 
 当前目录为工作空间。WIND_ROOT_DIR 指定数据目录，默认使用 ~/.windai。
-输入 / 查看指令和快捷键，/help 查看帮助，/mods 管理 Mod 和模型，/logs 查看运行日志。";
+输入 / 查看指令和快捷键，/help 查看帮助，/init 配置语言模型，/mods 管理 Mod 和模型，/logs 查看运行日志。";
 
 fn cache_limit(
     mut args: impl Iterator<Item = String>,

@@ -2,17 +2,25 @@ pub mod event;
 mod node;
 pub mod phase;
 mod reduce;
+mod report;
+mod usage;
 
 use crate::context::Context;
 use crate::handler::TaskSource;
-pub use node::{Node, Pending, Plan, Spawn, SpawnTarget, Step};
+pub use node::{Node, Outcome, Pending, Plan, Spawn, SpawnTarget, Step};
 pub use phase::Phase;
+pub use report::{NodeStatus, TaskResult, TaskSnapshot, WaitingFor};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::broadcast;
+pub use usage::TokenUsage;
 
 pub type NodeId = i64;
 pub type JobId = i64;
+
+pub fn is_busy(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| node.phase().is_busy())
+}
 
 pub struct Tree {
     pub(crate) source: Option<Arc<dyn TaskSource>>,
@@ -20,7 +28,7 @@ pub struct Tree {
     root: Option<NodeId>,
     node_seq: NodeId,
     job_seq: JobId,
-    /// Number of non-terminal nodes
+    /// Number of active nodes
     active: usize,
     /// Sender of every log entry
     events: broadcast::Sender<Context>,
@@ -65,7 +73,7 @@ impl Tree {
             self.active,
             self.nodes
                 .values()
-                .filter(|node| !node.phase().is_terminal())
+                .filter(|node| node.phase().is_busy())
                 .count(),
             "active node count drifted"
         );
@@ -120,12 +128,12 @@ impl Tree {
             }
             None => return,
         };
-        match (before.is_terminal(), phase.is_terminal()) {
-            (false, true) => {
+        match (before.is_busy(), phase.is_busy()) {
+            (true, false) => {
                 debug_assert!(self.active > 0, "active node count underflow");
                 self.active -= 1;
             }
-            (true, false) => self.active += 1,
+            (false, true) => self.active += 1,
             _ => (),
         }
         self.publish(&Context::phase(node, phase));
@@ -168,7 +176,7 @@ impl Tree {
             }
         }
         self.nodes.insert(node_id, node);
-        if !phase.is_terminal() {
+        if phase.is_busy() {
             self.active += 1;
         }
         match parent {
@@ -199,7 +207,7 @@ impl Tree {
         tree.active = tree
             .nodes
             .values()
-            .filter(|node| !node.phase().is_terminal())
+            .filter(|node| node.phase().is_busy())
             .count();
         tree
     }

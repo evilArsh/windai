@@ -21,6 +21,7 @@ pub fn ds_llm_flow_router() -> Router {
             source: "test".into(),
             name: env("TEST_MODEL"),
             description: "DeepSeek LLM capability, support 1m contexts".into(),
+            context_window: Some("1m".into()),
             adapter: adapter("TEST_ADAPTER"),
             base_url: env("TEST_BASE_URL"),
             api_key: env("TEST_KEY"),
@@ -43,6 +44,7 @@ pub fn ds_llm_flow_router() -> Router {
             description: "DeepSeek OCR capability, support image, pdf, microsoft word, excel"
                 .into(),
             adapter: adapter("TEST_OCR_ADAPTER"),
+            context_window: None,
             base_url: env("TEST_OCR_BASE_URL"),
             api_key: env("TEST_OCR_KEY"),
             endpoint: Some(env("TEST_OCR_ENDPOINT")),

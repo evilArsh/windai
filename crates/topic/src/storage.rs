@@ -1,11 +1,10 @@
 use super::{Result, TopicError, error::io};
-use agent::context::{Context, ModelId};
-use ai::Content;
+use agent::context::ModelId;
 use module::valid_name;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use utils::dirs::{AppDirs, atomic_write, canonical_directory};
@@ -27,10 +26,12 @@ const TOPIC_VERSION: u32 = 2;
 pub struct SessionInfo {
     pub id: String,
     pub modified_ms: i64,
-    pub title: Option<String>,
+    pub open: bool,
+    #[serde(skip)]
+    pub path: PathBuf,
 }
 
-pub fn list_sessions(dir: &Path) -> Result<Vec<SessionInfo>> {
+pub fn list_sessions(dir: &Path, open: &[String]) -> Result<Vec<SessionInfo>> {
     let mut sessions = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| io(dir, e))? {
         let entry = entry.map_err(|e| io(dir, e))?;
@@ -60,7 +61,8 @@ pub fn list_sessions(dir: &Path) -> Result<Vec<SessionInfo>> {
         sessions.push(SessionInfo {
             id: id.to_owned(),
             modified_ms: i64::try_from(modified_ms).unwrap_or(i64::MAX),
-            title: session_title(&path),
+            open: open.binary_search_by(|name| name.as_str().cmp(id)).is_ok(),
+            path,
         });
     }
     sessions.sort_by(|a, b| {
@@ -69,30 +71,6 @@ pub fn list_sessions(dir: &Path) -> Result<Vec<SessionInfo>> {
             .then_with(|| a.id.cmp(&b.id))
     });
     Ok(sessions)
-}
-
-fn session_title(path: &Path) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
-    let reader = BufReader::new(file.take(64 * 1024));
-    for line in reader.split(b'\n').map_while(std::result::Result::ok) {
-        let Ok(entry) = serde_json::from_slice::<Context>(&line) else {
-            continue;
-        };
-        if let Some(message) = entry
-            .message_data()
-            .filter(|m| m.role.is_user() && entry.is_message())
-        {
-            return message.content.iter().rev().find_map(|item| match item {
-                Content::Text { content } => content
-                    .lines()
-                    .map(str::trim)
-                    .find(|s| !s.is_empty())
-                    .map(|s| s.chars().take(80).collect()),
-                _ => None,
-            });
-        }
-    }
-    None
 }
 
 pub fn validate_id(id: &str) -> Result<()> {

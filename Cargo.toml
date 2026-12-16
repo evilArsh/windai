@@ -7,6 +7,7 @@ members = [
     "crates/rule",
     "crates/topic",
     "crates/tui",
+    "crates/tools",
     "crates/tools-macros",
     "crates/utils",
 ]
@@ -25,6 +26,7 @@ ai = { path = "crates/ai" }
 mcp = { path = "crates/mcp" }
 module = { path = "crates/module" }
 rule = { path = "crates/rule" }
+tools = { path = "crates/tools" }
 tools-macros = { path = "crates/tools-macros" }
 topic = { path = "crates/topic" }
 utils = { path = "crates/utils" }
@@ -54,11 +56,10 @@ rand = "0.10"
 log = "0.4"
 env_logger = "0.11"
 libc = { version = "0.2" }
-process-wrap = { version = "10.0", features = ["tokio1"] }
 url = "2"
 chrono = "0.4"
 utoipa = { version = "5" }
-rmcp = { version = "3.12", features = [
+rmcp = { version = "3.14", features = [
     "client",
     "transport-io",
     "transport-async-rw",

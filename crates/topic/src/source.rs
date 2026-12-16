@@ -1,13 +1,15 @@
 use super::prompt::Resources;
+use super::runtime::{Runtime, RuntimeInfo};
 use super::storage::TopicFile;
 use super::tools;
+use super::{Modules, TopicHandle};
 use super::{Result, TopicEvent};
 use agent::context::{Contexts, ModelId};
 use agent::handler::{PreparedPrompt, TaskSource};
 use agent::router::Router;
 use agent::tools::ToolId;
 use mcp::{BUILTIN_SOURCE, McpEvent, RegistryHandle};
-use module::{Loaded, ModInfo, View};
+use module::{Loaded, ModInfo, ResourceInfo, View};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -16,50 +18,14 @@ use tokio::sync::broadcast;
 
 #[derive(Debug, Default, Serialize)]
 pub struct TopicSnapshot {
+    pub id: String,
+    pub installed: Vec<ModInfo>,
+    pub diagnostics: Vec<module::ModDiagnostic>,
     pub work_directory: PathBuf,
     pub enabled_mods: BTreeSet<String>,
-    pub mods: Vec<ModResources>,
+    pub mods: Vec<ModInfo>,
+    pub resources: Vec<ResourceInfo>,
     pub models: Vec<ModelInfo>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ModResources {
-    #[serde(flatten)]
-    pub info: ModInfo,
-    pub prompts: Vec<String>,
-    pub skills: Vec<ResourceInfo>,
-    pub mcp: Vec<ResourceInfo>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ResourceInfo {
-    pub name: String,
-    pub description: Option<String>,
-}
-
-impl From<&Loaded> for ModResources {
-    fn from(loaded: &Loaded) -> Self {
-        Self {
-            info: loaded.info(),
-            prompts: loaded.prompts.iter().map(|p| p.id.clone()).collect(),
-            skills: loaded
-                .skills
-                .iter()
-                .map(|s| ResourceInfo {
-                    name: s.name.clone(),
-                    description: Some(s.description.clone()),
-                })
-                .collect(),
-            mcp: loaded
-                .mcp
-                .iter()
-                .map(|s| ResourceInfo {
-                    name: s.name.clone(),
-                    description: s.description.clone(),
-                })
-                .collect(),
-        }
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -67,10 +33,13 @@ pub struct ModelInfo {
     #[serde(flatten)]
     pub id: ModelId,
     pub description: String,
+    pub is_llm: bool,
+    pub context_window: Option<String>,
     /// Whether the user has enabled this model in the topic.
     pub enabled: bool,
     /// Whether the model configuration permits a request, independent of the checkbox.
     pub available: bool,
+    pub unavailable_reason: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -86,7 +55,7 @@ pub struct Source {
     pub events: broadcast::Sender<TopicEvent>,
     hosts: Router,
     reader: Reader,
-    cwd: String,
+    pub runtime: Runtime,
     cache: RwLock<Arc<Cache>>,
 }
 
@@ -94,27 +63,30 @@ struct Cache {
     view: Arc<View>,
     resources: Option<Resources>,
     router: Arc<Router>,
+    rejected: BTreeSet<ModelId>,
 }
 
 impl Cache {
     fn new(
         hosts: &Router,
         view: Arc<View>,
-        cwd: &str,
+        runtime: &RuntimeInfo,
         disabled: &BTreeSet<ModelId>,
         previous: Option<&Self>,
     ) -> Self {
         let resources = Resources::new(
             &view,
-            cwd,
+            runtime,
             previous.and_then(|old| Some((old.view.as_ref(), old.resources.as_ref()?))),
         );
         let mut router = hosts.clone();
+        let mut rejected = BTreeSet::new();
         for model in view.models() {
             if model.api_key.is_empty() || disabled.contains(&ModelId::from(model)) {
                 continue;
             }
             if let Err(error) = router.model(model.clone()) {
+                rejected.insert(ModelId::from(model));
                 log::warn!(
                     "cannot register model {}/{}: {error}",
                     model.source,
@@ -126,12 +98,20 @@ impl Cache {
             view,
             resources,
             router: Arc::new(router),
+            rejected,
         }
     }
 }
 
 impl Source {
-    pub fn new(view: View, registry: &RegistryHandle, file: &TopicFile) -> Result<Self> {
+    pub fn new(
+        view: View,
+        registry: &RegistryHandle,
+        file: &TopicFile,
+        handle: &TopicHandle,
+        modules: Modules,
+        info: RuntimeInfo,
+    ) -> Result<Self> {
         let view = Arc::new(view);
         let reader = Reader(Arc::new(RwLock::new(view.clone())));
         let current = reader.clone();
@@ -142,12 +122,20 @@ impl Source {
                 .is_some_and(|server| server.config == *config)
         });
         let mut hosts = Router::with_defaults()?;
-        hosts.tool_hosts(tools::hosts(reader.clone(), registry))?;
-        let cwd = file.work_directory.to_string_lossy().into_owned();
+        let runtime = Runtime {
+            info: Arc::new(info),
+            registry,
+        };
+        hosts.tool_hosts(tools::hosts(
+            reader.clone(),
+            runtime.clone(),
+            handle,
+            modules,
+        ))?;
         let cache = RwLock::new(Arc::new(Cache::new(
             &hosts,
             view,
-            &cwd,
+            &runtime.info,
             &file.disabled_models,
             None,
         )));
@@ -155,30 +143,54 @@ impl Source {
             events: broadcast::channel(256).0,
             hosts,
             reader,
-            cwd,
+            runtime,
             cache,
         })
     }
 
-    pub fn snapshot(&self, file: &TopicFile) -> TopicSnapshot {
-        let view = self.reader.snapshot();
+    pub fn snapshot(
+        &self,
+        file: &TopicFile,
+        installed: Vec<ModInfo>,
+        diagnostics: Vec<module::ModDiagnostic>,
+    ) -> TopicSnapshot {
+        let cache = self.current();
+        let view = &cache.view;
         let models = view
             .models()
             .map(|model| {
                 let id = ModelId::from(model);
+                let unavailable_reason = if model.api_key.is_empty() {
+                    Some("missing API key")
+                } else if !ToolId::model(&id.source, &id.name).valid() {
+                    Some("invalid model address")
+                } else if cache.rejected.contains(&id) {
+                    Some("invalid model configuration or rule")
+                } else {
+                    None
+                };
                 ModelInfo {
                     enabled: !file.disabled_models.contains(&id),
-                    available: !model.api_key.is_empty()
-                        && ToolId::model(&id.source, &id.name).valid(),
+                    available: unavailable_reason.is_none(),
+                    unavailable_reason,
                     description: model.description.clone(),
+                    is_llm: model.adapter.is_llm(),
+                    context_window: model.context_window.clone(),
                     id,
                 }
             })
             .collect();
         TopicSnapshot {
+            id: file.id.clone(),
+            installed,
+            diagnostics,
             work_directory: file.work_directory.clone(),
             enabled_mods: file.enabled_mods.clone(),
-            mods: view.modules().map(|(_, loaded)| loaded.into()).collect(),
+            mods: view.modules().map(|(_, loaded)| loaded.info()).collect(),
+            resources: view
+                .modules()
+                .flat_map(|(_, m)| Loaded::resources(m))
+                .collect(),
             models,
         }
     }
@@ -205,7 +217,7 @@ impl Source {
         let next = Arc::new(Cache::new(
             &self.hosts,
             view.clone(),
-            &self.cwd,
+            &self.runtime.info,
             disabled,
             Some(&previous),
         ));

@@ -1,5 +1,3 @@
-extern crate self as agent;
-
 pub mod block;
 pub mod context;
 pub mod error;

@@ -192,9 +192,9 @@ impl Sidebar {
             .mods
             .iter()
             .map(|module| Item {
-                target: Target::Module(module.info.name.clone()),
-                label: format!("◇ {}", module.info.name),
-                suffix: format!("v{}", module.info.version),
+                target: Target::Module(module.name.clone()),
+                label: format!("◇ {}", module.name),
+                suffix: format!("v{}", module.version),
                 color: MUTED,
             })
             .collect();

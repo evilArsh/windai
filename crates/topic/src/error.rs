@@ -37,6 +37,9 @@ pub enum TopicError {
     #[error("the session {0} is not open")]
     MissingSession(String),
 
+    #[error("cannot close the calling session or a session with active tasks")]
+    ActiveSession,
+
     #[error("invalid topic or session id: {0:?}")]
     InvalidId(String),
 

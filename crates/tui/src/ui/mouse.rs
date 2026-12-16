@@ -1,5 +1,5 @@
 use super::dialog::Dialog;
-use super::layout::{Focus, inset};
+use super::layout::inset;
 use super::scroll::Scroll;
 use super::text::Document;
 use super::{Action, App};
@@ -171,10 +171,19 @@ impl App {
                         return self.popup_action();
                     }
                 } else {
-                    if let Some(popup) = &mut self.popup
-                        && matches!(popup.kind, Dialog::Logs(_))
-                    {
-                        popup.scroll().follow = false;
+                    if let Some(popup) = &mut self.popup {
+                        if matches!(popup.kind, Dialog::Logs(_)) {
+                            popup.scroll().follow = false;
+                        } else if matches!(popup.kind, Dialog::Node(_)) {
+                            let row = popup.transcript.pane.scroll.top
+                                + usize::from(pos.y - popup.body.y);
+                            if popup
+                                .transcript
+                                .toggle_reasoning(&mut self.reasoning, Some(row))
+                            {
+                                return Action::None;
+                            }
+                        }
                     }
                     self.start_text(Area::Popup);
                 }
@@ -184,8 +193,9 @@ impl App {
         self.main.pane.selection = None;
         if self.screen.logs.contains(pos) {
             self.open_logs();
+        } else if self.screen.usage.contains(pos) {
+            self.open(Dialog::Usage);
         } else if self.screen.input_box.contains(pos) {
-            self.focus = Focus::Input;
             if self.screen.input.contains(pos) && !self.grab(Area::Input, pos) {
                 self.start_text(Area::Input);
             }
@@ -204,7 +214,6 @@ impl App {
                 .iter()
                 .position(|layer| layer.area.contains(pos))
             {
-                self.focus = Focus::Layer(i);
                 if self.grab(Area::Layer(i), pos) {
                     return Action::None;
                 }
@@ -215,10 +224,12 @@ impl App {
                 }
             }
         } else if self.screen.main.contains(pos) {
-            self.focus = Focus::Main;
             self.editor.clear_selection();
             let row = self.main.pane.scroll.top + usize::from(pos.y - self.screen.main.y);
-            if !self.grab(Area::Main, pos) && !self.main.toggle_tool_at(row) {
+            if !self.grab(Area::Main, pos)
+                && !self.main.toggle_reasoning(&mut self.reasoning, Some(row))
+                && !self.main.toggle_tool_at(row)
+            {
                 self.start_text(Area::Main);
             }
         }
@@ -295,7 +306,11 @@ impl App {
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => return self.click(pos),
             MouseEventKind::Drag(MouseButton::Left) => self.drag(),
-            MouseEventKind::Up(MouseButton::Left) => self.mouse.drag = None,
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(Drag::Text(..)) = self.mouse.drag.take() {
+                    return self.copy();
+                }
+            }
             MouseEventKind::ScrollUp => self.wheel(pos, -3),
             MouseEventKind::ScrollDown => self.wheel(pos, 3),
             _ => (),

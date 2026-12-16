@@ -1,7 +1,7 @@
 use super::{JobId, NodeId, Phase};
-use crate::context::{Context, Contexts, ModelId};
+use crate::context::{Context, Contexts, ModelId, ModelRun, StopReason};
 use crate::tools::CallOptions;
-use ai::{Content, Message};
+use ai::{Content, Message, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -86,6 +86,15 @@ pub enum Pending {
     Prompt(Message),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Succeeded,
+    Failed,
+    Denied,
+    Cancelled,
+}
+
 #[derive(Default, Clone)]
 pub struct Node {
     id: NodeId,
@@ -95,6 +104,9 @@ pub struct Node {
     job: Option<JobId>,
     spawn: Option<Spawn>,
     model: Option<ModelId>,
+    pub(crate) active_model: Option<ModelRun>,
+    pub(super) active_usage: Option<Usage>,
+    pub(crate) started_at_ms: i64,
     /// Id of the last user message of the parent node
     fork_upto: Option<String>,
     pending: Vec<Pending>,
@@ -135,6 +147,7 @@ impl Node {
             parent,
             phase,
             restorable: true,
+            started_at_ms: chrono::Utc::now().timestamp_millis(),
             ..Self::default()
         }
     }
@@ -153,6 +166,45 @@ impl Node {
 
     pub fn phase(&self) -> Phase {
         self.phase
+    }
+
+    pub fn outcome(&self) -> Option<Outcome> {
+        match self.phase {
+            Phase::Aborted => Some(Outcome::Cancelled),
+            Phase::Done => match self.contexts.last_message()?.1 {
+                StopReason::End => Some(Outcome::Succeeded),
+                StopReason::Failed => Some(Outcome::Failed),
+                StopReason::Denied => Some(Outcome::Denied),
+                StopReason::Aborted => Some(Outcome::Cancelled),
+            },
+            _ => None,
+        }
+    }
+
+    pub fn started_at_ms(&self) -> i64 {
+        self.started_at_ms
+    }
+
+    fn last_own_message(&self) -> Option<&Context> {
+        self.contexts
+            .entries()
+            .iter()
+            .rev()
+            .find(|entry| entry.node == self.id && entry.is_message())
+    }
+
+    pub fn finished_at_ms(&self) -> Option<i64> {
+        self.phase.is_terminal().then(|| {
+            self.last_own_message()
+                .map_or(self.started_at_ms, |entry| entry.at)
+        })
+    }
+
+    pub fn result(&self) -> Option<&Message> {
+        self.phase.is_terminal().then_some(())?;
+        self.last_own_message()?
+            .message_data()
+            .filter(|message| message.role.is_assistant())
     }
 
     pub fn job(&self) -> Option<JobId> {
@@ -280,6 +332,9 @@ impl Node {
                 .message_data()
                 .is_some_and(|data| data.role.is_user())
         {
+            if self.parent.is_none() || self.last_own_message().is_some() {
+                self.started_at_ms = context.at;
+            }
             self.anchor = Some(context.id.clone());
         }
         self.contexts_mut().push(context)

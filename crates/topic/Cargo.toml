@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 quick-xml = { workspace = true }
 agent = { workspace = true }
+tools = { workspace = true }
 ai = { workspace = true }
 async-stream = { workspace = true }
 futures = { workspace = true }
@@ -15,6 +16,7 @@ encoding_rs = { workspace = true }
 log = { workspace = true }
 mcp = { workspace = true }
 module = { workspace = true }
+process-wrap = { version = "11.1", features = ["tokio1"] }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -23,6 +25,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 utils = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

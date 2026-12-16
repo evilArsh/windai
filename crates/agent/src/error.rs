@@ -1,5 +1,5 @@
-use crate::tools::ToolError;
 use ai::{AdapterError, ProviderError};
+use tools::ToolError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {

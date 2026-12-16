@@ -1,8 +1,10 @@
 use super::App;
-use super::layout::{Focus, Screen, centered, fit, inset, session_label};
+use super::dialog::Dialog;
+use super::layout::{Screen, centered, fit, inset, session_label};
 use super::logs;
 use super::sidebar::status;
 use super::theme::{BG, GOLD, IRIS, LINE, MINT, MUTED, PANEL, SKY, SURFACE, TEXT, fg};
+use super::transcript::DisplayOptions;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -19,55 +21,47 @@ impl App {
             frame.render_widget(Span::styled("请放大终端", fg(GOLD)), area);
             return;
         }
-        if matches!(self.focus, Focus::Layer(_)) {
-            self.sidebar.hidden = false;
-        }
-        let (left, sidebar, log_bar) = Screen::split(area, self.focus, self.sidebar.hidden);
-        let rows = if left.is_empty() {
-            0
+        let (left, sidebar, log_bar) = Screen::split(area, self.sidebar.visible);
+        let rows = self.editor.layout(left.width.saturating_sub(5));
+        let commands = if self.popup.is_none() || self.draft.is_some() {
+            self.editor.commands().len()
         } else {
-            self.editor.layout(left.width.saturating_sub(5))
+            0
         };
-        let commands =
-            if self.focus == Focus::Input && (self.popup.is_none() || self.draft.is_some()) {
-                self.editor.commands().len()
-            } else {
-                0
-            };
         self.screen = Screen::new(left, sidebar, log_bar, rows, commands);
-        if !left.is_empty() {
-            self.header(frame);
+        self.header(frame);
+        if !self.screen.main.is_empty() {
+            self.usage.draw(frame, &mut self.screen);
             self.content(frame);
-            if self.popup.is_none() || self.draft.is_none() {
-                self.composer(frame);
-            }
         }
-        self.sidebar.draw(frame, self.screen.sidebar, self.focus);
+        self.sidebar.draw(frame, self.screen.sidebar);
+        if self.popup.is_none() || self.draft.is_none() {
+            self.composer(frame);
+        }
         logs::bar(frame, self.screen.logs, &self.logs);
         if let Some(popup) = &mut self.popup {
             popup.draw(
                 frame,
                 &self.current,
                 &self.catalog,
-                self.details,
+                DisplayOptions {
+                    details: self.details,
+                    reasoning: &self.reasoning,
+                },
                 &self.logs,
+                &self.usage,
             );
-            if let Some(notice) = self.interrupt.as_ref().or(self.notice.as_ref()) {
+            if let Some(notice) = self.notice.as_ref() {
                 popup.feedback(frame, notice);
             }
             if self.draft.is_some() {
                 self.composer(frame);
             }
-        } else if left.is_empty()
-            && let Some(notice) = self.interrupt.as_ref().or(self.notice.as_ref())
-        {
-            let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-            frame.render_widget(Clear, row);
-            frame.render_widget(
-                Line::styled(notice.text.as_str(), fg(notice.color).bg(PANEL)),
-                row,
-            );
         }
+        if let Some(panel) = &mut self.management {
+            panel.draw(frame);
+        }
+        self.approvals.draw(frame, &self.current);
     }
 
     fn header(&self, frame: &mut Frame) {
@@ -112,15 +106,22 @@ impl App {
         let area = self.screen.main;
         let view = &self.current.view;
         if let Some(node) = view.root() {
-            self.main
-                .sync(area, node, view.live.get(&node.id()), self.details);
+            self.main.sync(
+                area,
+                node,
+                view.live.get(&node.id()),
+                DisplayOptions {
+                    details: self.details,
+                    reasoning: &self.reasoning,
+                },
+            );
             self.main.pane.draw(frame, area);
         } else {
-            let ready = self.catalog.usable_models();
+            let ready = self.catalog.usable_llms();
             let (hint, color) = if ready > 0 {
                 (format!("{ready} 个可用模型"), SKY)
             } else if self.catalog.installed.is_empty() {
-                ("尚未加载 Mod  ·  /logs 日志  /reload 重载".into(), GOLD)
+                ("尚未加载 Mod  ·  /init 配置模型".into(), GOLD)
             } else {
                 ("暂无可用模型  ·  /mods 管理模型".into(), GOLD)
             };
@@ -146,7 +147,9 @@ impl App {
     }
 
     fn composer(&mut self, frame: &mut Frame) {
-        let focused = self.focus == Focus::Input && (self.popup.is_none() || self.draft.is_some());
+        let focused = self.management.is_none() && !self.approvals.visible()
+            && (self.draft.is_some()
+                || !self.popup.as_ref().is_some_and(|popup| matches!(popup.kind, Dialog::Sessions(_))));
         if self.draft.is_some() {
             frame.render_widget(Clear, self.screen.input_box);
         }
@@ -156,16 +159,10 @@ impl App {
             .border_style(fg(color))
             .style(Style::new().bg(PANEL));
         if self.popup.is_none() || self.draft.is_some() {
-            let feedback = if let Some(notice) = self.interrupt.as_ref().or(self.notice.as_ref()) {
+            let feedback = if let Some(notice) = self.notice.as_ref() {
                 Some((notice.text.as_str(), notice.color))
-            } else if self
-                .current
-                .view
-                .nodes
-                .iter()
-                .any(|n| n.phase().is_suspended())
-            {
-                Some(("等待审批 · /approvals 查看", GOLD))
+            } else if !self.current.approvals.is_empty() {
+                Some(("待审批", GOLD))
             } else {
                 None
             };

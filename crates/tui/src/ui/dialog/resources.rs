@@ -96,16 +96,22 @@ impl Popup {
         }
         let model = &models[self.visible[self.list.selected]];
         let preview = Rect::new(area.x, area.bottom() + 1, area.width, height - 1);
-        let title = format!("{}/{}", model.id.source, model.id.name);
+        let mut title = format!("{}/{}", model.id.source, model.id.name);
+        if let Some(window) = &model.context_window {
+            title.push_str(&format!(" · 上下文 {}", clean(window)));
+        }
         let description = if model.description.is_empty() {
             "暂无描述".into()
         } else {
             clean(&model.description)
         };
-        let text = vec![
+        let mut text = vec![
             Line::styled(fit(&title, area.width.into()), fg(SKY).bold()),
             Line::styled(description, fg(MUTED)),
         ];
+        if let Some(reason) = &model.unavailable_reason {
+            text.push(Line::styled(clean(reason), fg(RED)));
+        }
         frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), preview);
     }
 }

@@ -42,19 +42,19 @@ pub(crate) fn compile_rules(rule_str: &str) -> Result<RuleSet> {
     RuleSet::from_json(rule_str).map_err(denied)
 }
 
-/// A compilation failure only logs a warning, the rules are dropped
-pub(crate) fn rules_of(model: &Model) -> Option<RuleSet> {
-    let rule_str = model.rule_str.as_deref()?.trim();
-    if rule_str.is_empty() {
-        return None;
-    }
-    match compile_rules(rule_str) {
-        Ok(rules) => Some(rules),
-        Err(error) => {
-            log::warn!("[rules] ignore the rules of model {}: {error}", model.name);
-            None
-        }
-    }
+pub(crate) fn rules_of(model: &Model) -> Result<Option<RuleSet>> {
+    model
+        .rule_str
+        .as_deref()
+        .map(str::trim)
+        .map(compile_rules)
+        .transpose()
+        .map_err(|error| {
+            CoreError::Denied(format!(
+                "invalid rules for {}/{}: {error}",
+                model.source, model.name
+            ))
+        })
 }
 
 fn denied(error: rule::Error) -> CoreError {

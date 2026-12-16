@@ -2,6 +2,7 @@ mod compile;
 mod cond;
 mod error;
 mod path;
+mod syntax;
 
 #[cfg(test)]
 mod test;
@@ -9,6 +10,7 @@ mod test;
 pub use compile::RuleSet;
 pub use error::{Error, Result};
 use serde_json::{Map, Value};
+pub use syntax::syntax;
 
 #[derive(Debug, Clone, Default)]
 pub struct EvalContext {

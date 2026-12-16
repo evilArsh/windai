@@ -227,6 +227,19 @@ impl Editor {
         self.doc.len()
     }
 
+    pub fn draw_masked(&self, frame: &mut Frame, area: Rect, focused: bool) {
+        if area.is_empty() {
+            return;
+        }
+        let width = usize::from(area.width);
+        let count = self.value.graphemes(true).count().min(width);
+        frame.render_widget(Span::styled("•".repeat(count), fg(TEXT)), area);
+        if focused {
+            let column = self.value[..self.cursor].graphemes(true).count().min(width - 1);
+            frame.set_cursor_position((area.x + column as u16, area.y));
+        }
+    }
+
     pub fn draw(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
         if area.is_empty() {
             return;

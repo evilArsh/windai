@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-tools-macros = { workspace = true }
+tools = { workspace = true }
 ai = { workspace = true }
 rule = { workspace = true }
 utils = { workspace = true }
@@ -17,7 +17,7 @@ futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true }
-jsonschema = { workspace = true }
+sha2 = { workspace = true }
 nanoid = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
@@ -27,6 +27,7 @@ strum = { workspace = true }
 log = { workspace = true }
 
 [dev-dependencies]
+jsonschema = { workspace = true }
 dirs = { workspace = true }
 dotenvy = { workspace = true }
 env_logger = { workspace = true }

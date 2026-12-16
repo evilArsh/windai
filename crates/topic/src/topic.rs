@@ -2,42 +2,102 @@ use super::coordinator::{Coordinator, Selection};
 use super::events::forward_session;
 use super::source::{Source, TopicSnapshot};
 use super::storage::{self, SessionInfo, TopicFile};
-use super::{Result, TopicError, TopicEvent};
+use super::{Result, Runtime, TopicError, TopicEvent};
 use agent::context::ModelId;
 use agent::handler::{Agent, AgentHandle, AgentOptions};
 use agent::router::Router;
+use agent::tree::Node;
 use mcp::McpEvent;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio_util::sync::CancellationToken;
 
 type Reply<T> = oneshot::Sender<Result<T>>;
 
-enum Command {
+pub(crate) enum Command {
     Subscribe(Reply<broadcast::Receiver<TopicEvent>>),
     Snapshot(Reply<TopicSnapshot>),
     Select(Selection, Reply<()>),
     ListSessions(Reply<Vec<SessionInfo>>),
     Open(String, Reply<AgentHandle>),
     Close(String, Reply<()>),
+    CloseIdle(String, Reply<()>),
+    Runtime(Reply<Runtime>),
+    Active(String, Reply<Option<AgentHandle>>),
+    OpenIds(Reply<Vec<String>>),
+    Create(String, Reply<AgentHandle>),
+    History(String, Reply<Vec<Node>>),
 }
 
 #[derive(Clone)]
-pub struct TopicHandle {
+pub struct TopicHandle(Arc<Endpoint>);
+
+pub struct Scope(Weak<Endpoint>);
+
+impl Scope {
+    pub(crate) fn handle(&self) -> Result<TopicHandle> {
+        self.0.upgrade().map(TopicHandle).ok_or(TopicError::Closed)
+    }
+}
+
+struct Endpoint {
+    id: String,
     tx: mpsc::Sender<Command>,
     cancel: CancellationToken,
 }
 
 impl TopicHandle {
+    pub(crate) fn channel(
+        id: String,
+        cancel: CancellationToken,
+    ) -> (Self, mpsc::Receiver<Command>) {
+        let (tx, commands) = mpsc::channel(64);
+        (Self(Arc::new(Endpoint { id, tx, cancel })), commands)
+    }
+
+    pub fn scope(&self) -> Scope {
+        Scope(Arc::downgrade(&self.0))
+    }
+
+    pub fn id(&self) -> &str {
+        &self.0.id
+    }
+
+    pub async fn session_history(&self, id: &str) -> Result<Vec<Node>> {
+        if let Some(handle) = self.active_session(id).await? {
+            return Ok(handle.snapshot().await?);
+        }
+        self.request(|tx| Command::History(id.to_owned(), tx)).await
+    }
+
+    pub async fn active_session(&self, id: &str) -> Result<Option<AgentHandle>> {
+        storage::validate_id(id)?;
+        self.request(|tx| Command::Active(id.to_owned(), tx)).await
+    }
+
+    pub async fn open_session_ids(&self) -> Result<Vec<String>> {
+        self.request(Command::OpenIds).await
+    }
+
+    pub async fn create_session(&self, id: impl Into<String>) -> Result<AgentHandle> {
+        self.request(|tx| Command::Create(id.into(), tx)).await
+    }
+
+    pub async fn set_model_enabled(&self, id: ModelId, enabled: bool) -> Result<()> {
+        self.request(|tx| Command::Select(Selection::Model(id, enabled), tx))
+            .await
+    }
+
     async fn request<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T> {
-        if self.cancel.is_cancelled() {
+        if self.0.cancel.is_cancelled() {
             return Err(TopicError::Closed);
         }
         let (tx, rx) = oneshot::channel();
-        self.tx
+        self.0
+            .tx
             .send(command(tx))
             .await
             .map_err(|_| TopicError::Closed)?;
@@ -78,16 +138,24 @@ impl TopicHandle {
         self.request(Command::ListSessions).await
     }
 
+    pub async fn runtime(&self) -> Result<Runtime> {
+        self.request(Command::Runtime).await
+    }
+
+    pub async fn close_idle_session(&self, id: impl Into<String>) -> Result<()> {
+        self.request(|tx| Command::CloseIdle(id.into(), tx)).await
+    }
+
     pub async fn close_session(&self, id: impl Into<String>) -> Result<()> {
         self.request(|tx| Command::Close(id.into(), tx)).await
     }
 
     pub(crate) fn shutdown(&self) {
-        self.cancel.cancel();
+        self.0.cancel.cancel();
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
-        self.cancel.is_cancelled() || self.tx.is_closed()
+        self.0.cancel.is_cancelled() || self.0.tx.is_closed()
     }
 }
 
@@ -130,12 +198,8 @@ impl Topic {
     ) -> Result<(Self, TopicHandle)> {
         let id = file.id.clone();
         let mcp = resources.registry.subscribe();
-        let source = resources.attach(file)?;
-        let (tx, commands) = mpsc::channel(64);
-        let handle = TopicHandle {
-            tx,
-            cancel: cancel.clone(),
-        };
+        let (handle, commands) = TopicHandle::channel(id.clone(), cancel.clone());
+        let source = resources.attach(file, &handle)?;
         Ok((
             Self {
                 id,
@@ -183,12 +247,46 @@ impl Topic {
                 }
                 Command::ListSessions(reply) => {
                     let dir = self.resources.store.dirs().topic_dir(&self.id);
+                    let open = self.open_session_ids();
                     spawn_blocking(move || {
-                        let _ = reply.send(storage::list_sessions(&dir));
+                        let _ = reply.send(storage::list_sessions(&dir, &open));
                     });
+                }
+                Command::History(id, reply) => {
+                    let resources = self.resources.clone();
+                    let topic = self.id.clone();
+                    spawn_blocking(move || {
+                        let result = storage::session_path(resources.store.dirs(), &topic, &id)
+                            .and_then(|path| {
+                                if !path.is_file() {
+                                    return Err(TopicError::MissingSession(id));
+                                }
+                                Ok(Agent::read_snapshot(&path))
+                            });
+                        let _ = reply.send(result);
+                    });
+                }
+                Command::Active(id, reply) => {
+                    let _ = reply.send(Ok(self
+                        .sessions
+                        .get(&id)
+                        .filter(|s| !s.handle.is_stopped())
+                        .map(|s| s.handle.clone())));
+                }
+                Command::OpenIds(reply) => {
+                    let _ = reply.send(Ok(self.open_session_ids()));
+                }
+                Command::Create(id, reply) => {
+                    let _ = reply.send(self.create_session(id).await);
                 }
                 Command::Open(id, reply) => {
                     let _ = reply.send(self.open_session(id).await);
+                }
+                Command::Runtime(reply) => {
+                    let _ = reply.send(Ok(self.source.runtime.clone()));
+                }
+                Command::CloseIdle(id, reply) => {
+                    let _ = reply.send(self.close_idle_session(id).await);
                 }
                 Command::Close(id, reply) => {
                     let _ = reply.send(self.close_session(id).await);
@@ -204,6 +302,22 @@ impl Topic {
         if let Err(error) = spawn_blocking(move || drop(self)).await {
             log::warn!("cannot detach topic: {error}");
         }
+    }
+
+    fn open_session_ids(&self) -> Vec<String> {
+        self.sessions
+            .iter()
+            .filter(|(_, session)| !session.handle.is_stopped())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    async fn create_session(&mut self, id: String) -> Result<AgentHandle> {
+        let path = storage::session_path(self.resources.store.dirs(), &self.id, &id)?;
+        tokio::fs::File::create_new(&path)
+            .await
+            .map_err(|e| super::error::io(&path, e))?;
+        self.open_session(id).await
     }
 
     async fn open_session(&mut self, id: String) -> Result<AgentHandle> {
@@ -227,7 +341,12 @@ impl Topic {
         })
         .await??;
         let events = handle.subscribe();
-        let job = tokio::spawn(agent.with_source(self.source.clone()).run());
+        let job = tokio::spawn(
+            agent
+                .with_session(self.id.clone(), id.clone())
+                .with_source(self.source.clone())
+                .run(),
+        );
         let task = tokio::spawn(forward_session(
             self.source.events.clone(),
             id.clone(),
@@ -244,13 +363,29 @@ impl Topic {
         Ok(handle)
     }
 
+    async fn close_idle_session(&mut self, id: String) -> Result<()> {
+        storage::validate_id(&id)?;
+        let session = self
+            .sessions
+            .get(&id)
+            .ok_or_else(|| TopicError::MissingSession(id.clone()))?;
+        if !session.handle.is_stopped() && !session.handle.shutdown_if_idle().await? {
+            return Err(TopicError::ActiveSession);
+        }
+        self.close_session(id).await
+    }
+
     async fn close_session(&mut self, id: String) -> Result<()> {
         storage::validate_id(&id)?;
         let session = self
             .sessions
             .remove(&id)
-            .ok_or(TopicError::MissingSession(id))?;
+            .ok_or_else(|| TopicError::MissingSession(id.clone()))?;
         session.stop().await;
+        let _ = self
+            .source
+            .events
+            .send(TopicEvent::SessionClosed { session_id: id });
         Ok(())
     }
 }

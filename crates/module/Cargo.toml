@@ -8,14 +8,14 @@ repository.workspace = true
 [dependencies]
 ai = { workspace = true }
 mcp = { workspace = true }
+rule = { workspace = true }
 utils = { workspace = true }
 sha2 = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+schemars = { workspace = true }
 thiserror = { workspace = true }
 url = { workspace = true }
 yaml-rust2 = { workspace = true }
-
-[dev-dependencies]
 tempfile = { workspace = true }

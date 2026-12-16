@@ -1,12 +1,13 @@
 use super::coordinator::Coordinator;
 use super::storage::TopicFile;
 use super::topic::Topic;
-use super::{Result, TopicError, TopicHandle};
+use super::{Modules, Result, TopicError, TopicHandle};
 use mcp::McpOptions;
 use module::{ModInfo, ModuleStore};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::sync::watch;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio_util::sync::CancellationToken;
 use utils::dirs::AppDirs;
@@ -26,6 +27,14 @@ impl Allocator {
         })
     }
 
+    pub fn modules(&self) -> Modules {
+        Modules::new(&self.resources)
+    }
+
+    pub fn subscribe_catalog(&self) -> watch::Receiver<u64> {
+        self.resources.changes.subscribe()
+    }
+
     pub fn list(&self) -> Vec<ModInfo> {
         self.resources.store.list()
     }
@@ -35,8 +44,7 @@ impl Allocator {
         retry_failed: bool,
         change: impl FnOnce(&ModuleStore) -> module::Result<T> + Send + 'static,
     ) -> Result<T> {
-        let resources = self.resources.clone();
-        spawn_blocking(move || resources.update(retry_failed, change)).await?
+        self.modules().change(retry_failed, change).await
     }
 
     pub async fn load(&mut self, path: impl AsRef<Path>) -> Result<ModInfo> {
@@ -50,7 +58,7 @@ impl Allocator {
     }
 
     pub async fn rescan(&mut self) -> Result<()> {
-        self.update(true, ModuleStore::rescan).await
+        self.modules().rescan().await.map(|_| ())
     }
 
     pub async fn create_topic(

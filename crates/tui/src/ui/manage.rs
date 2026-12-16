@@ -1,0 +1,515 @@
+use super::dialog::Dialog;
+use super::input::Editor;
+use super::layout::{centered, fit, inset};
+use super::text::Document;
+use super::theme::{GOLD, LINE, MINT, MUTED, PANEL, RED, SKY, TEXT, fg};
+use super::widgets::Buttons;
+use super::{Action, App};
+use crate::backend::{Catalog, EditReply, EditRequest, Request, Resource};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
+use module::{ModFiles, ModelRule};
+use ratatui::Frame;
+use ratatui::layout::{Position, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear};
+use serde_json::{Value, json};
+use topic::{ModName, ModelKey, RuleExample};
+
+enum Target {
+    Loading,
+    Name,
+    Files(ModFiles),
+    Rule(ModelRule),
+    Disable(Resource),
+}
+
+struct Field {
+    path: String,
+    input: Editor,
+}
+
+impl Field {
+    fn new(path: &str, value: &str) -> Self {
+        let mut input = Editor::default();
+        input.value = value.to_owned();
+        Self {
+            path: path.to_owned(),
+            input,
+        }
+    }
+}
+
+struct Preview {
+    body: String,
+    scroll: usize,
+    buttons: Option<Buttons<2>>,
+}
+
+impl Preview {
+    fn new(body: String) -> Self {
+        Self {
+            body,
+            scroll: 0,
+            buttons: Some(Buttons::new(["确认", "返回"])),
+        }
+    }
+}
+
+pub(super) struct Management {
+    target: Target,
+    fields: Vec<Field>,
+    active: usize,
+    filename: Option<Editor>,
+    preview: Option<Preview>,
+    waiting: bool,
+    error: Option<String>,
+}
+
+fn pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_default()
+}
+
+impl Management {
+    fn new() -> Self {
+        Self {
+            target: Target::Name,
+            fields: vec![Field::new("Mod 名称", "")],
+            active: 0,
+            filename: None,
+            preview: None,
+            waiting: false,
+            error: None,
+        }
+    }
+
+    pub(super) fn already_disabled(&self, catalog: &Catalog) -> bool {
+        matches!(&self.target, Target::Disable(item) if !catalog.selected(item))
+    }
+
+    pub(super) fn disable(item: Resource) -> Self {
+        let body = format!(
+            "停用 {} 将移除本话题最后一个可用的语言模型。\n\n会话记录将保留。可通过 /mods 重新启用。",
+            item.label()
+        );
+        Self {
+            target: Target::Disable(item),
+            preview: Some(Preview::new(body)),
+            ..Self::new()
+        }
+    }
+
+    fn receive(&mut self, result: Result<EditReply, String>, catalog: &Catalog) {
+        self.waiting = false;
+        self.preview = None;
+        self.error = None;
+        match result {
+            Err(error) => self.error = Some(error),
+            Ok(EditReply::Spec(spec)) => {
+                self.preview = Some(Preview {
+                    body: pretty(&spec),
+                    scroll: 0,
+                    buttons: None,
+                });
+            }
+            Ok(EditReply::Files(files)) => {
+                self.fields = files
+                    .files
+                    .iter()
+                    .map(|(path, body)| Field::new(path, body))
+                    .collect();
+                self.active = self
+                    .fields
+                    .iter()
+                    .position(|f| f.path == "mod.json")
+                    .unwrap_or(0);
+                self.target = Target::Files(files);
+            }
+            Ok(EditReply::Rule(rule)) => {
+                self.fields = vec![
+                    Field::new(
+                        "规则 JSON · null 清除规则",
+                        &pretty(rule.rule.as_ref().unwrap_or(&Value::Null)),
+                    ),
+                    Field::new(
+                        "预演请求体 JSON",
+                        &pretty(&json!({"model":rule.model, "messages":[]})),
+                    ),
+                ];
+                self.target = Target::Rule(rule);
+            }
+            Ok(EditReply::Preview(report)) => {
+                let mut body = format!(
+                    "{}  v{}   ·   校验通过\n\n变更文件\n{}\n\n模型    {}\n可用语言模型    {}\n\n修改共享文件会影响所有使用该 Mod 的话题。",
+                    report.info.name,
+                    report.info.version,
+                    report.files.join("\n"),
+                    report.models.len(),
+                    report.usable_llms.len()
+                );
+                if catalog.removes_last_llm(&Resource::Mod(report.info.name.clone()))
+                    && !report.usable_llms.iter().any(|name| {
+                        catalog
+                            .snapshot
+                            .models
+                            .iter()
+                            .find(|m| m.id.source == report.info.name && &m.id.name == name)
+                            .is_none_or(|m| m.enabled)
+                    })
+                {
+                    body.insert_str(0, "注意 · 更新将移除当前话题最后一个可用的语言模型。\n\n");
+                }
+                self.preview = Some(Preview::new(body));
+            }
+            Ok(EditReply::PreviewRule(report)) => {
+                self.preview = Some(Preview::new(format!(
+                    "规则校验通过 · 保存后影响所有使用该模型的话题\n\n改写前\n{}\n\n改写后\n{}",
+                    pretty(&report.before),
+                    pretty(&report.after)
+                )));
+            }
+            Ok(EditReply::Saved(_)) => {}
+        }
+    }
+
+    fn submit(&mut self, request: EditRequest) -> Action {
+        self.waiting = true;
+        self.error = None;
+        Action::Request(Request::Edit(Box::new(request)))
+    }
+
+    fn operation(&self, save: bool) -> Result<EditRequest, String> {
+        match &self.target {
+            Target::Name => {
+                let name = self.fields[0].input.value.trim().to_owned();
+                if name.is_empty() {
+                    return Err("请输入 Mod 名称".into());
+                }
+                Ok(EditRequest::Template(ModName { name }))
+            }
+            Target::Files(original) => {
+                let mut files = original.clone();
+                files.files = self
+                    .fields
+                    .iter()
+                    .filter(|field| {
+                        original.revision.is_none()
+                            || original.files.get(&field.path) != Some(&field.input.value)
+                    })
+                    .map(|field| (field.path.clone(), field.input.value.clone()))
+                    .collect();
+                if files.files.is_empty() {
+                    return Err("没有需要保存的修改".into());
+                }
+                Ok(if save {
+                    EditRequest::Save(files)
+                } else {
+                    EditRequest::Preview(files)
+                })
+            }
+            Target::Rule(original) => {
+                let mut change = original.clone();
+                change.rule = serde_json::from_str(&self.fields[0].input.value)
+                    .map_err(|e| format!("规则格式错误 · {e}"))?;
+                if save {
+                    return Ok(EditRequest::SaveRule(change));
+                }
+                let body = serde_json::from_str(&self.fields[1].input.value)
+                    .map_err(|e| format!("预演请求格式错误 · {e}"))?;
+                Ok(EditRequest::PreviewRule(RuleExample { change, body }))
+            }
+            Target::Loading => Err("正在读取".into()),
+            Target::Disable(_) => Err("此操作需要确认".into()),
+        }
+    }
+
+    fn apply(&mut self, save: bool) -> Action {
+        match self.operation(save) {
+            Ok(request) => self.submit(request),
+            Err(message) => {
+                self.error = Some(message);
+                Action::None
+            }
+        }
+    }
+
+    fn input(&mut self) -> &mut Editor {
+        self.filename
+            .as_mut()
+            .unwrap_or(&mut self.fields[self.active].input)
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Option<Action> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if let Some(preview) = &mut self.preview {
+            match key.code {
+                KeyCode::Up => preview.scroll = preview.scroll.saturating_sub(1),
+                KeyCode::Down => preview.scroll += 1,
+                KeyCode::PageUp => preview.scroll = preview.scroll.saturating_sub(8),
+                KeyCode::PageDown => preview.scroll += 8,
+                _ => {
+                    let Some(buttons) = &mut preview.buttons else {
+                        if matches!(key.code, KeyCode::Esc | KeyCode::F(1)) {
+                            self.preview = None;
+                        }
+                        return Some(Action::None);
+                    };
+                    let action = buttons.key(key.code);
+                    if action == Some(0) {
+                        if let Target::Disable(item) = &self.target {
+                            return Some(Action::Request(Request::SetEnabled(item.clone(), false)));
+                        }
+                        return Some(self.apply(true));
+                    }
+                    if action == Some(1) || key.code == KeyCode::Esc {
+                        if matches!(self.target, Target::Disable(_)) {
+                            return None;
+                        }
+                        self.preview = None;
+                    }
+                }
+            }
+            return Some(Action::None);
+        }
+        self.error = None;
+        match key.code {
+            KeyCode::F(1) if self.filename.is_none() => {
+                let spec = if matches!(self.target, Target::Rule(_)) {
+                    EditRequest::RuleSpec
+                } else {
+                    EditRequest::ModSpec
+                };
+                return Some(self.submit(spec));
+            }
+            KeyCode::Esc if self.filename.is_some() => self.filename = None,
+            KeyCode::Esc => return None,
+            KeyCode::Enter if self.filename.is_some() => {
+                let name = self.input().value.trim().to_owned();
+                if name.is_empty() || self.fields.iter().any(|f| f.path == name) {
+                    self.error = Some("路径为空或文件已存在".into());
+                } else {
+                    self.fields.push(Field::new(&name, ""));
+                    self.active = self.fields.len() - 1;
+                    self.filename = None;
+                }
+            }
+            KeyCode::Enter if matches!(self.target, Target::Name) => {
+                return Some(self.apply(false));
+            }
+            KeyCode::Char('s') if ctrl && self.filename.is_none() => {
+                return Some(self.apply(false));
+            }
+            KeyCode::Char('n') if ctrl && matches!(self.target, Target::Files(_)) => {
+                self.filename = Some(Editor::default())
+            }
+            KeyCode::Tab | KeyCode::BackTab if self.filename.is_none() => {
+                let step = if key.code == KeyCode::Tab {
+                    1
+                } else {
+                    self.fields.len() - 1
+                };
+                self.active = (self.active + step) % self.fields.len();
+            }
+            KeyCode::Enter => self.input().insert("\n"),
+            _ => self.input().key(key),
+        }
+        Some(Action::None)
+    }
+
+    fn event(&mut self, event: Event) -> Option<Action> {
+        if self.waiting {
+            return Some(Action::None);
+        }
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => return self.key(key),
+            Event::Paste(text) if self.preview.is_none() => self.input().insert(&text),
+            Event::Mouse(mouse) => {
+                let Some(preview) = &mut self.preview else {
+                    return Some(Action::None);
+                };
+                match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let Some(buttons) = &mut preview.buttons {
+                            buttons.click(Position::new(mouse.column, mouse.row));
+                        }
+                    }
+                    MouseEventKind::ScrollDown => preview.scroll += 3,
+                    MouseEventKind::ScrollUp => preview.scroll = preview.scroll.saturating_sub(3),
+                    _ => (),
+                }
+            }
+            _ => (),
+        }
+        Some(Action::None)
+    }
+
+    pub(super) fn draw(&mut self, frame: &mut Frame) {
+        let screen = frame.area();
+        let area = centered(
+            screen,
+            94,
+            if matches!(self.target, Target::Name | Target::Loading) && self.preview.is_none() {
+                9
+            } else if matches!(self.target, Target::Disable(_)) {
+                12
+            } else {
+                34
+            },
+        );
+        let (title, hint) = if self.preview.as_ref().is_some_and(|p| p.buttons.is_none()) {
+            let title = if matches!(self.target, Target::Rule(_)) {
+                "规则语法"
+            } else {
+                "Mod 格式"
+            };
+            (title.to_owned(), "↑ ↓ 滚动  PgUp PgDn 翻页  Esc 返回")
+        } else if self.preview.is_some() {
+            ("确认变更".to_owned(), "← → 选择  Enter 确认  Esc 返回")
+        } else if self.filename.is_some() {
+            ("新增文件 · 输入相对路径".into(), "Enter 添加  Esc 返回")
+        } else {
+            match &self.target {
+                Target::Loading => ("读取配置".into(), ""),
+                Target::Name => ("创建 Mod".into(), "F1 格式  Enter 生成模板  Esc 返回"),
+                Target::Files(files) => (
+                    format!(
+                        "{} Mod · {}",
+                        if files.revision.is_none() {
+                            "新建"
+                        } else {
+                            "编辑"
+                        },
+                        files.name
+                    ),
+                    "F1 格式  Tab 切换文件  Ctrl+N 新增文件  Ctrl+S 校验和预览  Esc 关闭",
+                ),
+                Target::Rule(rule) => (
+                    format!("模型规则 · {}/{}", rule.source, rule.model),
+                    "F1 语法  Tab 切换样例  Ctrl+S 校验和预演  Esc 关闭",
+                ),
+                Target::Disable(_) => return,
+            }
+        };
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(fg(LINE))
+                .style(fg(TEXT).bg(PANEL))
+                .title(Span::styled(format!(" {title} "), fg(MINT).bold()))
+                .title_bottom(Line::styled(format!(" {hint} "), fg(SKY)).centered()),
+            area,
+        );
+        let inner = inset(area, 2, 1);
+        if inner.height < 3 || inner.width < 2 {
+            return;
+        }
+        let footer = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
+        if let Some(preview) = &mut self.preview {
+            let body = Rect {
+                height: inner.height - 2,
+                ..inner
+            };
+            let mut doc = Document::new(body.width);
+            doc.raw(&preview.body, fg(TEXT));
+            preview.scroll = preview
+                .scroll
+                .min(doc.len().saturating_sub(body.height as usize));
+            doc.draw(frame, body, preview.scroll, None);
+            if !self.waiting
+                && let Some(buttons) = &mut preview.buttons
+            {
+                buttons.draw(frame, footer);
+            }
+        } else {
+            let label = if self.filename.is_some() {
+                "相对路径".to_owned()
+            } else {
+                format!(
+                    "{} / {}   {}",
+                    self.active + 1,
+                    self.fields.len(),
+                    self.fields[self.active].path
+                )
+            };
+            frame.render_widget(
+                Span::styled(fit(&label, inner.width.into()), fg(MUTED)),
+                Rect { height: 1, ..inner },
+            );
+            let body = Rect {
+                y: inner.y + 1,
+                height: inner.height - 2,
+                ..inner
+            };
+            let input = self.input();
+            input.layout(body.width - 1);
+            input.draw(frame, body, true);
+        }
+        if self.waiting {
+            frame.render_widget(Span::styled("处理中…", fg(GOLD)), footer);
+        } else if let Some(error) = &self.error {
+            frame.render_widget(
+                Span::styled(fit(error, footer.width.into()), fg(RED)),
+                footer,
+            );
+        }
+    }
+}
+
+impl App {
+    pub(super) fn start_management(&mut self, create: bool) -> Action {
+        let mut editor = Management::new();
+        let action = if create {
+            Action::None
+        } else {
+            let Some(popup) = &self.popup else {
+                return Action::None;
+            };
+            let selected = match popup.action(&self.catalog) {
+                Some(Request::SetEnabled(item, _)) => item,
+                _ if let Dialog::Module(name) = &popup.kind => Resource::Mod(name.clone()),
+                _ => return Action::None,
+            };
+            editor.target = Target::Loading;
+            editor.submit(match selected {
+                Resource::Mod(name) => EditRequest::Read(ModName { name }),
+                Resource::Model(id) => EditRequest::Rule(ModelKey {
+                    source: id.source,
+                    model: id.name,
+                }),
+            })
+        };
+        self.management = Some(editor);
+        self.notice = None;
+        action
+    }
+
+    pub(super) fn edit_event(&mut self, event: Event) -> Action {
+        let Some(editor) = &mut self.management else {
+            return Action::None;
+        };
+        let action = editor.event(event);
+        if action.is_none() || matches!(action, Some(Action::Request(Request::SetEnabled(_, _)))) {
+            self.management = None;
+        }
+        action.unwrap_or(Action::None)
+    }
+
+    pub(super) fn edit_result(&mut self, result: Result<EditReply, String>) {
+        if let Err(error) = &result
+            && self
+                .management
+                .as_ref()
+                .is_some_and(|editor| matches!(editor.target, Target::Loading))
+        {
+            self.management = None;
+            self.feedback(error.clone(), RED);
+        } else if let Ok(EditReply::Saved(message)) = result {
+            self.management = None;
+            self.feedback(message, MINT);
+        } else if let Some(editor) = &mut self.management {
+            editor.receive(result, &self.catalog);
+        }
+    }
+}

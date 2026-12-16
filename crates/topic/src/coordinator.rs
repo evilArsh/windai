@@ -1,18 +1,20 @@
 use super::source::{Source, TopicSnapshot};
 use super::storage::TopicFile;
-use super::{Result, TopicError};
+use super::{Modules, Result, RuntimeInfo, TopicError, TopicHandle};
 use agent::context::ModelId;
 use mcp::{McpOptions, RegistryHandle, ServerId};
 use module::{ModuleStore, View};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr;
 use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 use utils::dirs::AppDirs;
 
 pub(crate) enum Selection {
     Mod(String, bool),
     Models(BTreeSet<ModelId>),
+    Model(ModelId, bool),
 }
 
 struct OpenTopic {
@@ -30,6 +32,7 @@ pub(crate) struct Coordinator {
     pub store: ModuleStore,
     pub registry: RegistryHandle,
     state: Mutex<State>,
+    pub changes: watch::Sender<u64>,
 }
 
 impl Coordinator {
@@ -38,6 +41,7 @@ impl Coordinator {
             store: ModuleStore::open(dirs)?,
             registry: mcp::init(options),
             state: Mutex::default(),
+            changes: watch::Sender::new(0),
         })
     }
 
@@ -48,6 +52,7 @@ impl Coordinator {
     ) -> Result<T> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let old = self.store.snapshot();
+        let diagnostics = self.store.diagnostics();
         let result = change(&self.store)?;
         let view = self.store.snapshot();
         for topic in state.topics.values() {
@@ -62,10 +67,19 @@ impl Coordinator {
             }
         }
         self.reconcile(&mut state, &view, retry_failed);
+        if diagnostics != self.store.diagnostics()
+            || old.modules().count() != view.modules().count()
+            || old
+                .modules()
+                .any(|(name, item)| view.get(name).is_none_or(|next| !ptr::eq(item, next)))
+        {
+            self.changes
+                .send_modify(|revision| *revision = revision.wrapping_add(1));
+        }
         Ok(result)
     }
 
-    pub fn attach(&self, file: TopicFile) -> Result<Arc<Source>> {
+    pub fn attach(self: &Arc<Self>, file: TopicFile, handle: &TopicHandle) -> Result<Arc<Source>> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // An interrupted open may still be completing on a blocking thread.
         if state.topics.contains_key(&file.id) {
@@ -73,7 +87,15 @@ impl Coordinator {
         }
         let view = self.store.snapshot();
         let visible = view.selected(&file.enabled_mods);
-        let source = Arc::new(Source::new(visible, &self.registry, &file)?);
+        let info = RuntimeInfo::new(self.store.dirs(), &file);
+        let source = Arc::new(Source::new(
+            visible,
+            &self.registry,
+            &file,
+            handle,
+            Modules::new(self),
+            info,
+        )?);
         state.topics.insert(
             file.id.clone(),
             OpenTopic {
@@ -88,7 +110,9 @@ impl Coordinator {
     pub fn snapshot(&self, id: &str) -> Result<TopicSnapshot> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let topic = state.topics.get(id).ok_or(TopicError::Closed)?;
-        Ok(topic.source.snapshot(&topic.file))
+        Ok(topic
+            .source
+            .snapshot(&topic.file, self.store.list(), self.store.diagnostics()))
     }
 
     pub async fn select(self: &Arc<Self>, id: &str, selection: Selection) -> Result<()> {
@@ -116,6 +140,21 @@ impl Coordinator {
                     next.enabled_mods.remove(&name);
                 }
                 view.selected(&next.enabled_mods)
+            }
+            Selection::Model(model, enabled) => {
+                let visible = view.selected(&next.enabled_mods);
+                if !visible.models().any(|m| ModelId::from(m) == model) {
+                    return Err(TopicError::UnknownModel(model));
+                }
+                let changed = if enabled {
+                    next.disabled_models.remove(&model)
+                } else {
+                    next.disabled_models.insert(model)
+                };
+                if !changed {
+                    return Ok(());
+                }
+                visible
             }
             Selection::Models(models) => {
                 let visible = view.selected(&next.enabled_mods);
@@ -172,7 +211,7 @@ impl Coordinator {
 
 #[cfg(test)]
 mod tests {
-    use super::{Coordinator, TopicError, TopicFile};
+    use super::{Arc, Coordinator, TopicError, TopicFile, TopicHandle};
     use tempfile::TempDir;
     use utils::dirs::AppDirs;
 
@@ -181,14 +220,15 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dirs = AppDirs::under(tmp.path());
         let file = TopicFile::create(&dirs, "work".into(), tmp.path(), Default::default()).unwrap();
-        let resources = Coordinator::open(dirs, Default::default()).unwrap();
-        let first = resources.attach(file.clone()).unwrap();
+        let resources = Arc::new(Coordinator::open(dirs, Default::default()).unwrap());
+        let (handle, _commands) = TopicHandle::channel(file.id.clone(), Default::default());
+        let first = resources.attach(file.clone(), &handle).unwrap();
         assert!(matches!(
-            resources.attach(file.clone()),
+            resources.attach(file.clone(), &handle),
             Err(TopicError::AlreadyOpen(_))
         ));
         resources.detach("work");
         drop(first);
-        assert!(resources.attach(file).is_ok());
+        assert!(resources.attach(file, &handle).is_ok());
     }
 }

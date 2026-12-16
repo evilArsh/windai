@@ -8,8 +8,9 @@ use super::scroll::{List, Scroll};
 use super::sidebar::{name, status};
 use super::text::Document;
 use super::theme::{BG, GOLD, LINE, MINT, MUTED, PANEL, SKY, SURFACE, TEXT, fg};
-use super::transcript::{ToolItem, Transcript};
-use crate::backend::{Catalog, Current, Request, Resource};
+use super::transcript::{DisplayOptions, ToolItem, Transcript};
+use super::usage::UsageSummary;
+use crate::backend::{Catalog, Current, Request, Resource, SessionRow};
 use crate::logging::History;
 use agent::tree::NodeId;
 use chrono::{DateTime, Local};
@@ -19,16 +20,17 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear};
-use topic::SessionInfo;
 use unicode_width::UnicodeWidthStr;
 
 pub enum Dialog {
     Node(NodeId),
     Module(String),
-    Sessions(Vec<SessionInfo>),
+    Sessions(Vec<SessionRow>),
     Tools(Vec<ToolItem>),
     Manage,
+    Diagnostics,
     Logs(LogView),
+    Usage,
     Help,
 }
 
@@ -98,15 +100,20 @@ impl Popup {
         let i = self.list.selected;
         if self.models() {
             let model = catalog.snapshot.models.get(*self.visible.get(i)?)?;
-            return Some(Request::Toggle(Resource::Model(model.id.clone())));
+            return Some(Request::SetEnabled(
+                Resource::Model(model.id.clone()),
+                !model.enabled,
+            ));
         }
         match &self.kind {
             Dialog::Sessions(items) => Some(Request::Resume(
                 items.get(*self.visible.get(i)?)?.id.clone(),
             )),
-            Dialog::Manage => Some(Request::Toggle(Resource::Mod(
-                catalog.installed.get(i)?.clone(),
-            ))),
+            Dialog::Manage => {
+                let item = Resource::Mod(catalog.installed.get(i)?.clone());
+                let enabled = !catalog.selected(&item);
+                Some(Request::SetEnabled(item, enabled))
+            }
             _ => None,
         }
     }
@@ -169,36 +176,46 @@ impl Popup {
         frame: &mut Frame,
         current: &Current,
         catalog: &Catalog,
-        details: bool,
+        options: DisplayOptions<'_>,
         logs: &History,
+        usage: &UsageSummary,
     ) {
         let screen = frame.area();
         let (title, hint) = match &self.kind {
             Dialog::Module(name) => (
                 format!("◇ {name}"),
                 if self.models() {
-                    "Tab 切换资源   Enter / 空格 勾选"
+                    "Tab 切换   Enter 勾选   E 编辑规则"
                 } else {
-                    "Tab 切换资源"
+                    "Tab 切换资源   E 编辑 Mod"
                 },
             ),
             Dialog::Sessions(_) => (
                 format!("切换会话   / {}", self.filter),
                 "输入搜索   ↑↓ 选择   Enter 打开",
             ),
-            Dialog::Manage => ("管理 Mod 和模型".into(), "Tab 切换   Enter / 空格 勾选"),
+            Dialog::Manage => (
+                "管理 Mod 和模型".into(),
+                if self.models() {
+                    "Tab 切换   Enter 勾选   E 编辑规则"
+                } else {
+                    "Tab 切换   Enter 启停   N 新建   E 编辑   D 诊断"
+                },
+            ),
             Dialog::Tools(_) => ("工具结果".into(), "↑↓ 选择   Enter 展开或收起"),
             Dialog::Logs(view) => (
                 view.title(logs, &self.transcript.pane),
                 "↑↓ 滚动   End 跟随   Ctrl+C 复制",
             ),
+            Dialog::Diagnostics => ("Mod 扫描诊断".into(), "↑↓ 滚动   R 重新扫描"),
             Dialog::Help => ("使用帮助".into(), "↑↓ 滚动"),
+            Dialog::Usage => ("Token 用量".into(), "↑↓ 滚动"),
             Dialog::Node(id) => {
                 let Some(node) = current.view.node(*id) else {
                     return;
                 };
                 let hint = if node.phase().is_suspended() {
-                    "Y 允许   N 拒绝"
+                    "/approvals 查看审批"
                 } else {
                     "/context 上下文   /cancel 中止"
                 };
@@ -222,7 +239,8 @@ impl Popup {
                 };
                 (78, list_height(count) + 5)
             }
-            Dialog::Help => (78, 28),
+            Dialog::Diagnostics | Dialog::Help => (78, 28),
+            Dialog::Usage => (48, 19),
         };
         self.area = centered(
             screen,
@@ -314,19 +332,22 @@ impl Popup {
             Dialog::Node(id) => {
                 if let Some(node) = current.view.node(*id) {
                     self.transcript
-                        .sync(self.body, node, current.view.live.get(id), details);
+                        .sync(self.body, node, current.view.live.get(id), options);
                 }
             }
-            Dialog::Module(_) | Dialog::Help => {
+            Dialog::Module(_) | Dialog::Help | Dialog::Usage | Dialog::Diagnostics => {
                 let pane = &mut self.transcript.pane;
                 if pane.doc.width() != usize::from(width) || self.transcript.dirty {
                     pane.doc = Document::new(width);
                     self.transcript.dirty = false;
                     pane.selection = None;
-                    if let Dialog::Module(name) = &self.kind {
-                        pages::module(&mut pane.doc, name, catalog, self.tab);
-                    } else {
-                        pages::help(&mut pane.doc);
+                    match &self.kind {
+                        Dialog::Module(name) => {
+                            pages::module(&mut pane.doc, name, catalog, self.tab)
+                        }
+                        Dialog::Diagnostics => pages::diagnostics(&mut pane.doc, catalog),
+                        Dialog::Usage => usage.details(&mut pane.doc),
+                        _ => pages::help(&mut pane.doc),
                     }
                 }
             }

@@ -1,14 +1,15 @@
-use agent::tools::{Result, ToolChunk, ToolDelta, ToolError, ToolRequest, ToolStream, tool_host};
 use async_stream::try_stream;
 use encoding_rs::UTF_8;
-use serde::Deserialize;
+use process_wrap::tokio::CommandWrap;
+#[cfg(unix)]
+use process_wrap::tokio::ProcessSession;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -16,6 +17,9 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::timeout;
+use tools::{Result, ToolChunk, ToolDelta, ToolError, ToolRequest, ToolStream, tool, tool_router};
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 /// Maximum bytes per read
 const READ_LIMIT_MAX: u64 = 1024 * 1024;
@@ -32,7 +36,7 @@ const EXEC_TIMEOUT: u64 = 30_000;
 /// Default entry limit per directory scan
 const SCAN_LIMIT: usize = 2000;
 
-pub struct Fs;
+pub struct Fs(pub PathBuf);
 
 fn absolute_path(path: &str) -> Result<PathBuf> {
     let path = PathBuf::from(path);
@@ -53,6 +57,16 @@ struct ReadArgs {
     limit: Option<u64>,
 }
 
+#[derive(Serialize)]
+struct ReadResult {
+    path: String,
+    size: u64,
+    binary: bool,
+    truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WriteArgs {
@@ -63,6 +77,12 @@ struct WriteArgs {
     /// Append to the file instead of replacing it. Defaults to false.
     #[serde(default)]
     append: bool,
+}
+
+#[derive(Serialize)]
+struct WriteResult {
+    path: String,
+    bytes: usize,
 }
 
 fn default_true() -> bool {
@@ -84,15 +104,31 @@ struct ScanArgs {
     limit: Option<usize>,
 }
 
+#[derive(Serialize)]
+struct ScanResult {
+    root: String,
+    entries: Vec<ScanEntry>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct ScanEntry {
+    path: String,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ExecArgs {
-    /// Program to run.
+    /// Executable name or path, without shell syntax or arguments.
+    #[schemars(length(min = 1))]
     command: String,
-    /// Command-line arguments.
+    /// Command-line arguments, one string per argument. Omit for a program with no arguments.
     #[serde(default)]
     args: Vec<String>,
-    /// Optional working directory. If omitted, inherits the host process directory.
+    /// Working directory. Defaults to the topic's working directory.
     cwd: Option<String>,
     /// Environment variables to add or override.
     #[serde(default)]
@@ -116,25 +152,25 @@ fn io_error(path: &Path, error: std::io::Error) -> ToolError {
     ToolError::Denied(format!("{}: {error}", path.display()))
 }
 
-#[tool_host(source = "fs")]
+#[tool_router(host, source = "fs")]
 impl Fs {
     /// Read a file. Returns the file size and the requested text slice; binary content is not returned.
     #[tool]
-    async fn read(&self, args: ReadArgs) -> Result<Value> {
+    async fn read(&self, args: ReadArgs) -> Result<ReadResult> {
         let path = absolute_path(&args.path)?;
         blocking(move || read_blocking(path, args)).await
     }
 
     /// Write text to a file, creating parent directories as needed.
     #[tool]
-    async fn write(&self, args: WriteArgs) -> Result<Value> {
+    async fn write(&self, args: WriteArgs) -> Result<WriteResult> {
         let path = absolute_path(&args.path)?;
         blocking(move || write_blocking(path, args)).await
     }
 
     /// List a directory tree.
     #[tool]
-    async fn scan(&self, args: ScanArgs) -> Result<Value> {
+    async fn scan(&self, args: ScanArgs) -> Result<ScanResult> {
         let limit = match args.limit {
             Some(0) => return Err(ToolError::Denied("limit must be positive".into())),
             Some(limit) => limit,
@@ -144,10 +180,11 @@ impl Fs {
         blocking(move || scan_blocking(root, args, limit)).await
     }
 
-    /// Run a program directly without a shell and stream stdout and stderr.
-    #[tool(timeout = exec_timeout)]
-    fn exec(&self, args: ExecArgs) -> ToolStream<'_> {
+    /// Run a non-interactive program without a shell. Only params.command is required. Streams stdout and stderr.
+    #[tool(stream, timeout = exec_timeout)]
+    fn exec(&self, mut args: ExecArgs) -> ToolStream<'_> {
         Box::pin(try_stream! {
+            args.cwd.get_or_insert_with(|| self.0.to_string_lossy().into_owned());
             let (tx, mut rx) = mpsc::channel(16);
             let mut run = pin!(exec(args, tx));
             let result = loop {
@@ -174,7 +211,7 @@ fn exec_timeout(request: &ToolRequest) -> Duration {
     Duration::from_millis(ms) + PIPE_GRACE + Duration::from_secs(1)
 }
 
-fn read_blocking(path: PathBuf, args: ReadArgs) -> Result<Value> {
+fn read_blocking(path: PathBuf, args: ReadArgs) -> Result<ReadResult> {
     let limit = match args.limit {
         Some(0) => return Err(ToolError::Denied("limit must be positive".into())),
         Some(limit) => limit.min(READ_LIMIT_MAX),
@@ -196,21 +233,22 @@ fn read_blocking(path: PathBuf, args: ReadArgs) -> Result<Value> {
     file.take(limit)
         .read_to_end(&mut buffer)
         .map_err(|error| io_error(&path, error))?;
-    let binary = buffer.contains(&0) || std::str::from_utf8(&buffer).is_err();
     let truncated = offset.saturating_add(buffer.len() as u64) < size;
-    let mut result = json!({
-        "path": path.display().to_string(),
-        "size": size,
-        "binary": binary,
-        "truncated": truncated,
-    });
-    if !binary && let Ok(content) = String::from_utf8(buffer) {
-        result["content"] = Value::String(content);
-    }
-    Ok(result)
+    let content = if buffer.contains(&0) {
+        None
+    } else {
+        String::from_utf8(buffer).ok()
+    };
+    Ok(ReadResult {
+        path: args.path,
+        size,
+        binary: content.is_none(),
+        truncated,
+        content,
+    })
 }
 
-fn write_blocking(path: PathBuf, args: WriteArgs) -> Result<Value> {
+fn write_blocking(path: PathBuf, args: WriteArgs) -> Result<WriteResult> {
     if path.is_dir() {
         return Err(ToolError::Denied(format!(
             "{} is a directory",
@@ -233,35 +271,35 @@ fn write_blocking(path: PathBuf, args: WriteArgs) -> Result<Value> {
         .map_err(|error| io_error(&path, error))?;
     file.write_all(args.data.as_bytes())
         .map_err(|error| io_error(&path, error))?;
-    Ok(json!({ "path": path.display().to_string(), "bytes": bytes }))
+    Ok(WriteResult {
+        path: args.path,
+        bytes,
+    })
 }
 
 struct Scan {
-    entries: Vec<Value>,
+    entries: Vec<ScanEntry>,
     limit: usize,
     truncated: bool,
 }
 
 impl Scan {
-    fn push(&mut self, path: &Path, root: &Path, kind: &str, size: Option<u64>) -> bool {
+    fn push(&mut self, path: &Path, root: &Path, kind: &'static str, size: Option<u64>) -> bool {
         if self.entries.len() >= self.limit {
             self.truncated = true;
             return false;
         }
         let relative = path.strip_prefix(root).unwrap_or(path);
-        let mut entry = json!({
-            "path": relative.to_string_lossy(),
-            "kind": kind,
+        self.entries.push(ScanEntry {
+            path: relative.to_string_lossy().into_owned(),
+            kind,
+            size,
         });
-        if let Some(size) = size {
-            entry["size"] = Value::from(size);
-        }
-        self.entries.push(entry);
         true
     }
 }
 
-fn scan_blocking(root: PathBuf, args: ScanArgs, limit: usize) -> Result<Value> {
+fn scan_blocking(root: PathBuf, args: ScanArgs, limit: usize) -> Result<ScanResult> {
     if !root.is_dir() {
         return Err(ToolError::Denied(format!(
             "{} is not a directory",
@@ -281,11 +319,11 @@ fn scan_blocking(root: PathBuf, args: ScanArgs, limit: usize) -> Result<Value> {
         args.max_depth.unwrap_or(u32::MAX),
         &mut scan,
     )?;
-    Ok(json!({
-        "root": root.display().to_string(),
-        "entries": scan.entries,
-        "truncated": scan.truncated,
-    }))
+    Ok(ScanResult {
+        root: args.path,
+        entries: scan.entries,
+        truncated: scan.truncated,
+    })
 }
 
 fn walk(
@@ -338,22 +376,28 @@ async fn exec(args: ExecArgs, tx: mpsc::Sender<ToolDelta>) -> Result<Value> {
     command
         .args(&args.args)
         .envs(&args.env)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let mut command = CommandWrap::from(command);
+    #[cfg(unix)]
+    command.wrap(ProcessSession);
     let mut child = command
         .spawn()
         .map_err(|error| ToolError::Denied(format!("cannot start {}: {error}", args.command)))?;
-    let stdout = Capture::default();
-    let stderr = Capture::default();
+    let stdout = Arc::new(Mutex::new(Capture::default()));
+    let stderr = Arc::new(Mutex::new(Capture::default()));
     let mut pipes = JoinSet::new();
-    if let Some(pipe) = child.stdout.take() {
+    if let Some(pipe) = child.stdout().take() {
         pipes.spawn(read_pipe(pipe, stdout.clone(), tx.clone(), |text| {
             ToolDelta::Stdout { text }
         }));
     }
-    if let Some(pipe) = child.stderr.take() {
+    if let Some(pipe) = child.stderr().take() {
         pipes.spawn(read_pipe(pipe, stderr.clone(), tx, |text| {
             ToolDelta::Stderr { text }
         }));
@@ -367,7 +411,7 @@ async fn exec(args: ExecArgs, tx: mpsc::Sender<ToolDelta>) -> Result<Value> {
             false,
         ),
         Err(_) => {
-            let _ = child.kill().await;
+            let _ = child.start_kill();
             (
                 child.wait().await.map_err(|error| {
                     ToolError::Denied(format!("cannot reap the child: {error}"))
@@ -457,8 +501,7 @@ async fn read_pipe(
 
 #[cfg(test)]
 mod tests {
-    use super::{Capture, Fs, OUTPUT_LIMIT, read_pipe};
-    use agent::tools::{CallCtx, ToolChunk, ToolDelta, ToolHost, ToolRequest, ToolStream};
+    use super::{Capture, Fs, OUTPUT_LIMIT, ReadArgs, read_pipe};
     use futures::StreamExt;
     use serde_json::{Value, json};
     use std::time::Duration;
@@ -466,6 +509,7 @@ mod tests {
     use tempfile::tempdir;
     use tokio::sync::mpsc;
     use tokio::time::{Instant, timeout};
+    use tools::{CallCtx, ToolChunk, ToolDelta, ToolHost, ToolRequest, ToolStream};
 
     fn call<'a>(host: &'a Fs, name: &str, arguments: Value) -> ToolStream<'a> {
         let request = ToolRequest {
@@ -475,7 +519,7 @@ mod tests {
             arguments,
         };
         let ctx = CallCtx {
-            contexts: None,
+            extensions: Default::default(),
             node: 1,
             call_id: "call".into(),
             cancel: Default::default(),
@@ -512,9 +556,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn routed_reads_serialize_the_direct_result_without_binary_content() {
+        let dir = tempdir().expect("dir");
+        let path = dir.path().join("binary");
+        fs::write(&path, b"a\0b").expect("write");
+        let host = Fs(env::current_dir().unwrap());
+        let result = host
+            .read(ReadArgs {
+                path: path.to_string_lossy().into_owned(),
+                offset: None,
+                limit: None,
+            })
+            .await
+            .expect("read");
+        assert!(result.binary);
+        assert!(result.content.is_none());
+        let routed = finish(call(&host, "read", json!({"path":path}))).await;
+        assert_eq!(routed, serde_json::to_value(result).expect("serialize"));
+        assert!(routed.get("content").is_none());
+    }
+
+    #[tokio::test]
     async fn requires_absolute_paths_and_scans_all_directories() {
         let dir = tempdir().expect("dir");
-        let host = Fs;
+        let host = Fs(env::current_dir().unwrap());
         for name in [".hidden", "target", "node_modules"] {
             fs::create_dir(dir.path().join(name)).expect("mkdir");
         }
@@ -544,7 +609,7 @@ mod tests {
     #[tokio::test]
     async fn exec_uses_optional_cwd_and_streams_before_exit() {
         let dir = tempdir().expect("dir");
-        let host = Fs;
+        let host = Fs(env::current_dir().unwrap());
         let actual = finish(call(&host, "exec", json!({"command":"/bin/pwd"}))).await;
         assert_eq!(
             actual["stdout"].as_str().expect("directory").trim(),
@@ -578,7 +643,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn exec_times_out_and_drains_past_the_capture_limit() {
-        let host = Fs;
+        let host = Fs(env::current_dir().unwrap());
         let result = finish(call(
             &host,
             "exec",

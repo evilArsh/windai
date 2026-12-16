@@ -1,4 +1,4 @@
-use crate::context::{Context, Kind};
+use crate::context::{Context, Kind, StopReason};
 use crate::tools::ToolId;
 use crate::tree::{Node, NodeId, Phase, Spawn, SpawnTarget};
 use std::collections::{BTreeMap, HashSet};
@@ -22,6 +22,7 @@ pub fn fold(entries: Vec<Context>) -> Vec<Node> {
                     node.set_anchor(entry.parent_id.filter(|id| anchors.contains(id)));
                     parent.push_child(id);
                 }
+                node.started_at_ms = entry.at;
                 node.set_spawn(data.map(consumed));
                 node.mark_started();
                 nodes.insert(id, node);
@@ -109,7 +110,7 @@ fn settle(node: &mut Node) {
     let done = node
         .contexts()
         .last_message()
-        .is_some_and(|(message, reason)| reason.is_end() && !message.role.is_user());
+        .is_some_and(|(message, reason)| reason != StopReason::Aborted && !message.role.is_user());
     node.set_phase(if done { Phase::Done } else { Phase::Aborted });
     node.set_delivered(true);
 }

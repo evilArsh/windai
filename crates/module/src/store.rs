@@ -1,10 +1,13 @@
-use super::error::Result;
+mod edit;
+
+use super::error::{ModError, Result};
 use super::manifest::MOD_MANIFEST;
 use super::package::Package;
 use super::prompt::PromptMeta;
 use super::skills::SkillsMeta;
 use super::{models, prompt, scan, skills};
 use ai::Model;
+pub use edit::{ModFiles, ModPreview, ModelRule, RulePreview};
 use mcp::McpDefinition;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use utils::dirs::AppDirs;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ModInfo {
     pub name: String,
     pub version: u32,
@@ -55,10 +58,56 @@ impl Loaded {
 
 type Catalog = BTreeMap<String, Arc<Loaded>>;
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ModDiagnostic {
+    pub path: String,
+    pub reason: String,
+    pub retained_previous: bool,
+}
+
+impl ModDiagnostic {
+    fn new(dir: &Path, error: &ModError, retained_previous: bool) -> Self {
+        let (file, reason) = match error {
+            ModError::Rule { path, .. } => (Path::new(path), "invalid model rule"),
+            ModError::Resource { path, .. } => {
+                let path = Path::new(path);
+                let reason = match path.file_name().and_then(|s| s.to_str()) {
+                    Some(MOD_MANIFEST) => "invalid mod manifest",
+                    Some("SKILL.md") => "invalid skill document",
+                    _ if path
+                        .extension()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("json")) =>
+                    {
+                        "invalid provider file"
+                    }
+                    _ => "unreadable or invalid resource",
+                };
+                (path, reason)
+            }
+            _ => (dir, "invalid mod manifest"),
+        };
+        let canonical = fs::canonicalize(dir).ok();
+        let relative = file
+            .strip_prefix(dir)
+            .ok()
+            .or_else(|| file.strip_prefix(canonical.as_ref()?).ok());
+        let mut path = PathBuf::from(dir.file_name().unwrap_or_default());
+        if let Some(relative) = relative {
+            path.push(relative);
+        }
+        Self {
+            path: path.to_string_lossy().replace('\\', "/"),
+            reason: reason.into(),
+            retained_previous,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct View {
     catalog: Catalog,
     installed: bool,
+    diagnostics: Vec<ModDiagnostic>,
 }
 
 impl View {
@@ -74,6 +123,7 @@ impl View {
         Self {
             catalog,
             installed: self.installed,
+            diagnostics: self.diagnostics.clone(),
         }
     }
 
@@ -138,19 +188,26 @@ impl ModuleStore {
             .collect()
     }
 
+    pub fn diagnostics(&self) -> Vec<ModDiagnostic> {
+        self.snapshot().diagnostics.clone()
+    }
+
     pub fn load(&self, dir: impl AsRef<Path>) -> Result<ModInfo> {
         let _guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let loaded = read_package(dir.as_ref())?;
+        Ok(self.publish_one(loaded, self.snapshot().installed))
+    }
+
+    fn publish_one(&self, loaded: Arc<Loaded>, installed: bool) -> ModInfo {
         let old = self.snapshot();
-        let path = dir.as_ref();
-        let mut inputs = scan::Inputs::default();
-        let package = Package::open(path, &mut inputs)?
-            .ok_or_else(|| scan::error(&path.join(MOD_MANIFEST), "missing manifest"))?;
-        let loaded = scan_mod(path, package, inputs)?;
         let info = loaded.info();
+        let mut diagnostics = old.diagnostics.clone();
+        let root = self.dirs.mods_root();
+        diagnostics.retain(|issue| !root.join(&issue.path).starts_with(&loaded.installation));
         let mut catalog = old.catalog.clone();
         catalog.insert(info.name.clone(), loaded);
-        self.publish(catalog, old.installed);
-        Ok(info)
+        self.publish(catalog, installed, diagnostics);
+        info
     }
 
     pub fn unload(&self, name: &str) -> Result<()> {
@@ -158,7 +215,7 @@ impl ModuleStore {
         let old = self.snapshot();
         let mut catalog = old.catalog.clone();
         catalog.remove(name);
-        self.publish(catalog, old.installed);
+        self.publish(catalog, old.installed, old.diagnostics.clone());
         Ok(())
     }
 
@@ -168,6 +225,7 @@ impl ModuleStore {
         let root = self.dirs.mods_root();
         let installed = scan::metadata(&root)?.is_some();
         let mut catalog = Catalog::new();
+        let mut diagnostics = Vec::new();
         let mut declared = BTreeMap::new();
         if installed || old.installed {
             let by_path: BTreeMap<_, _> = old
@@ -201,7 +259,9 @@ impl ModuleStore {
                 let loaded = match result {
                     Ok(loaded) => loaded,
                     Err(error) => {
-                        log::warn!("cannot load {}: {error}", path.display());
+                        let issue = ModDiagnostic::new(&path, &error, previous.is_some());
+                        log::warn!("cannot load {}: {}", issue.path, issue.reason);
+                        diagnostics.push(issue);
                         let Some(previous) = previous else {
                             continue;
                         };
@@ -212,12 +272,16 @@ impl ModuleStore {
                 catalog.insert(loaded.package.name().to_owned(), loaded);
             }
         }
-        self.publish(catalog, installed);
+        self.publish(catalog, installed, diagnostics);
         Ok(())
     }
 
-    fn publish(&self, catalog: Catalog, installed: bool) {
-        let next = Arc::new(View { catalog, installed });
+    fn publish(&self, catalog: Catalog, installed: bool, diagnostics: Vec<ModDiagnostic>) {
+        let next = Arc::new(View {
+            catalog,
+            installed,
+            diagnostics,
+        });
         *self.view.write().unwrap_or_else(|e| e.into_inner()) = next;
     }
 }
@@ -232,6 +296,13 @@ fn declare(declared: &mut BTreeMap<String, PathBuf>, name: &str, path: &Path) ->
         ));
     }
     Ok(())
+}
+
+fn read_package(path: &Path) -> Result<Arc<Loaded>> {
+    let mut inputs = scan::Inputs::default();
+    let package = Package::open(path, &mut inputs)?
+        .ok_or_else(|| scan::error(&path.join(MOD_MANIFEST), "missing manifest"))?;
+    scan_mod(path, package, inputs)
 }
 
 fn scan_mod(dir: &Path, package: Package, mut inputs: scan::Inputs) -> Result<Arc<Loaded>> {

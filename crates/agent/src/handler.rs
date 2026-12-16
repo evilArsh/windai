@@ -1,15 +1,19 @@
-use crate::context::{Context, Contexts, Kind, ModelId, PromptChanges, PromptSources};
+mod tasks;
+
+use crate::context::{Context, Contexts, Kind, PromptChanges, PromptSources};
 use crate::error::{CoreError, Result};
 use crate::jobs::{JobDispatcher, TaskContext};
 use crate::log::{Log, fold};
 use crate::router::Router;
-use crate::tools::ToolId;
+use crate::tools::{AgentCaller, SessionIdentity};
 use crate::tree::event::{Effect, Event};
-use crate::tree::{Node, NodeId, Spawn, Tree};
+use crate::tree::{JobId, Node, NodeId, Spawn, Tree};
+use ::tools::Extensions;
 use ai::{Content, Message, Role};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+pub use tasks::{CancelReport, CancelStatus, WaitResult};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -19,9 +23,25 @@ const EVENT_CAPACITY: usize = 1024;
 /// Maximum number of log entries a subscriber can lag behind
 const SUBSCRIBER_CAPACITY: usize = 256;
 
+#[derive(Clone, Copy)]
+pub(crate) struct Caller {
+    pub model: NodeId,
+    pub executor: NodeId,
+    pub job: JobId,
+}
+
 pub(crate) enum Command {
+    Cancel {
+        target: Option<NodeId>,
+        caller: Option<Caller>,
+        reply: oneshot::Sender<CancelReport>,
+    },
     Event(Event),
+    Apply(Event, oneshot::Sender<()>),
+    ShutdownIfIdle(oneshot::Sender<bool>),
     Snapshot(oneshot::Sender<Vec<Node>>),
+    Node(NodeId, oneshot::Sender<Option<Node>>),
+    Router(oneshot::Sender<Arc<Router>>),
 }
 
 #[derive(Clone)]
@@ -70,13 +90,27 @@ impl AgentHandle {
     }
 
     async fn send(&self, event: Event) -> Result<()> {
-        self.command(Command::Event(event)).await
+        self.request(|reply| Command::Apply(event, reply)).await
+    }
+
+    async fn request<T>(&self, build: impl FnOnce(oneshot::Sender<T>) -> Command) -> Result<T> {
+        let (reply, rx) = oneshot::channel();
+        self.command(build(reply)).await?;
+        rx.await.map_err(|_| CoreError::Closed)
     }
 
     pub async fn snapshot(&self) -> Result<Vec<Node>> {
-        let (tx, rx) = oneshot::channel();
-        self.command(Command::Snapshot(tx)).await?;
-        rx.await.map_err(|_| CoreError::Closed)
+        self.request(Command::Snapshot).await
+    }
+
+    pub async fn node(&self, id: NodeId) -> Result<Node> {
+        self.request(|reply| Command::Node(id, reply))
+            .await?
+            .ok_or_else(|| CoreError::Denied(format!("unknown node {id}")))
+    }
+
+    pub async fn router(&self) -> Result<Arc<Router>> {
+        self.request(Command::Router).await
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Context> {
@@ -106,10 +140,6 @@ impl AgentHandle {
         self.send(Event::AppendPrompt { node, prompt }).await
     }
 
-    pub async fn cancel(&self, node: NodeId) -> Result<()> {
-        self.send(Event::Abort { node }).await
-    }
-
     pub async fn approve(&self, node: NodeId, call_id: impl Into<String>) -> Result<()> {
         self.send(Event::Approve {
             node,
@@ -136,6 +166,10 @@ impl AgentHandle {
         self.cancel.cancel();
     }
 
+    pub async fn shutdown_if_idle(&self) -> Result<bool> {
+        self.request(Command::ShutdownIfIdle).await
+    }
+
     pub fn is_stopped(&self) -> bool {
         self.cancel.is_cancelled() || self.event_tx.is_closed()
     }
@@ -152,7 +186,8 @@ pub struct Agent {
     tree: Tree,
     log: Log,
     event_rx: mpsc::Receiver<Command>,
-    cancel: CancellationToken,
+    handle: Arc<AgentHandle>,
+    session: Option<Arc<SessionIdentity>>,
     job: JobDispatcher,
     router: Arc<Router>,
 }
@@ -175,11 +210,24 @@ impl Agent {
             tree: Tree::restore(nodes, events),
             log: Log::open(options.session),
             event_rx,
-            cancel: options.cancel,
+            handle: Arc::new(handle.clone()),
+            session: None,
             job: JobDispatcher::new(event_tx),
             router: Arc::new(options.router),
         };
         (agent, handle)
+    }
+
+    pub fn with_session(
+        mut self,
+        topic_id: impl Into<String>,
+        session_id: impl Into<String>,
+    ) -> Self {
+        self.session = Some(Arc::new(SessionIdentity {
+            topic_id: topic_id.into(),
+            session_id: session_id.into(),
+        }));
+        self
     }
 
     pub fn with_source(mut self, source: Arc<dyn TaskSource>) -> Self {
@@ -198,13 +246,35 @@ impl Agent {
     }
 
     pub async fn run(mut self) {
-        let _guard = self.cancel.clone().drop_guard();
+        let _guard = self.handle.cancel.clone().drop_guard();
         loop {
             tokio::select! {
                 biased;
-                () = self.cancel.cancelled() => break,
+                () = self.handle.cancel.cancelled() => break,
                 event = self.event_rx.recv() => match event {
                     Some(Command::Event(event)) => self.apply(event),
+                    Some(Command::Apply(event, reply)) => {
+                        self.apply(event);
+                        let _ = reply.send(());
+                    }
+                    Some(Command::ShutdownIfIdle(reply)) => {
+                        if self.tree.is_quiescent() {
+                            self.event_rx.close();
+                            self.handle.shutdown();
+                            let _ = reply.send(true);
+                            break;
+                        }
+                        let _ = reply.send(false);
+                    }
+                    Some(Command::Cancel { target, caller, reply }) => {
+                        let _ = reply.send(self.cancel_nodes(target, caller));
+                    }
+                    Some(Command::Router(reply)) => {
+                        let _ = reply.send(self.router());
+                    }
+                    Some(Command::Node(id, reply)) => {
+                        let _ = reply.send(self.tree.node(id).cloned());
+                    }
                     Some(Command::Snapshot(reply)) => {
                         let _ = reply.send(self.tree.nodes().cloned().collect());
                     },
@@ -258,14 +328,17 @@ impl Agent {
         })
     }
 
+    fn router(&self) -> Arc<Router> {
+        self.tree
+            .source
+            .as_ref()
+            .map_or_else(|| self.router.clone(), |source| source.router())
+    }
+
     fn launch(&mut self, node_id: NodeId) -> Option<Event> {
         let node = self.tree.node(node_id)?;
         let job_id = node.job()?;
-        let router = self
-            .tree
-            .source
-            .as_ref()
-            .map_or_else(|| self.router.clone(), |source| source.router());
+        let router = self.router();
         let is_model = !node.spawn().is_some_and(Spawn::is_call);
         let fallback = is_model
             && !node
@@ -295,11 +368,30 @@ impl Agent {
             self.tree.node_mut(node_id)?.set_tool(tool);
         }
         let node = self.tree.node_mut(node_id)?;
+        if is_model {
+            node.active_model = router.model_run(node.spawn()?.tool());
+        }
+        let mut extensions = Extensions::default();
+        if !is_model && let Some(model) = node.parent() {
+            if let Some(session) = &self.session {
+                extensions.insert(Arc::clone(session));
+            }
+            extensions.insert(Arc::new(AgentCaller {
+                handle: Arc::downgrade(&self.handle),
+                session: self.session.clone(),
+                caller: Caller {
+                    model,
+                    executor: node_id,
+                    job: job_id,
+                },
+            }));
+        }
         let contexts = node.share_contexts();
         let ctx = TaskContext {
             node: node_id,
             job: job_id,
-            cancel: self.cancel.child_token(),
+            cancel: self.handle.cancel.child_token(),
+            extensions,
         };
         log::debug!("[Agent Launch] {node}");
 
@@ -309,13 +401,9 @@ impl Agent {
                 if !select {
                     return None;
                 }
-                let id = ToolId::from_full_name(node.spawn()?.tool())?;
                 Some(Event::Select {
                     node: node_id,
-                    model: ModelId {
-                        source: id.source,
-                        name: id.tool_name,
-                    },
+                    model: node.active_model.as_ref()?.id.clone(),
                 })
             }
             Err(error) => Some(Event::Failed {
@@ -331,7 +419,7 @@ impl Agent {
 mod tests {
     use super::*;
     use crate::context::StopReason;
-    use crate::tree::{Phase, Plan, Spawn, SpawnTarget, Step};
+    use crate::tree::{Outcome, Phase, Plan, Spawn, SpawnTarget, Step};
     use serde_json::Value;
     use std::fs::File;
     use std::io::{self, Write};
@@ -454,9 +542,14 @@ mod tests {
         assert!(matches!(records[2].data, Kind::Fault { .. }));
         let result = records[3].message_data().unwrap();
         assert!(result.role.is_assistant() && !result.clone().to_text().is_empty());
-        assert_eq!(records[3].stop_reason(), Some(StopReason::End));
+        assert_eq!(records[3].stop_reason(), Some(StopReason::Failed));
         let nodes = fold(records);
         assert_eq!(nodes[0].phase(), Phase::Done);
+        assert_eq!(nodes[0].outcome(), Some(Outcome::Failed));
+        assert_eq!(
+            nodes[0].task_result().error.as_deref(),
+            Some("no model can serve the node")
+        );
         assert_eq!(
             nodes[0].contexts().messages(),
             agent.tree.node(1).unwrap().contexts().messages()

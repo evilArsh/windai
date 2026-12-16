@@ -21,7 +21,7 @@ use agent::context::{Contexts, StopReason};
 use agent::log::fold;
 use agent::tools::{CallOptions, Mode};
 use agent::tree::event::{Effect, Event};
-use agent::tree::{NodeId, Phase, Plan, Spawn, SpawnTarget, Step, Tree};
+use agent::tree::{NodeId, Outcome, Phase, Plan, Spawn, SpawnTarget, Step, Tree};
 use serde_json::json;
 use std::collections::{HashSet, VecDeque};
 use tokio::sync::broadcast;
@@ -147,6 +147,9 @@ impl Session {
         for live in self.tree.nodes() {
             let node = restored.node(live.id()).unwrap();
             assert_eq!(node.phase(), live.phase());
+            assert_eq!(node.outcome(), live.outcome());
+            assert_eq!(node.started_at_ms(), live.started_at_ms());
+            assert_eq!(node.finished_at_ms(), live.finished_at_ms());
             assert_eq!(node.anchor(), live.anchor());
             assert_eq!(node.children(), live.children());
             assert!(
@@ -1031,6 +1034,16 @@ fn denied_or_aborted_model_input_never_reaches_a_later_job() {
             s.tree.node(2).unwrap().anchor()
         );
         for tree in [&mut s.tree, &mut restored] {
+            let denied = tree.node(2).unwrap();
+            assert_eq!(
+                denied.outcome(),
+                Some(if abort {
+                    Outcome::Cancelled
+                } else {
+                    Outcome::Denied
+                })
+            );
+            assert!(denied.task_result().error.is_some());
             tree.reduce(Event::Enqueue {
                 node: Some(2),
                 input: text(Role::User, "new"),
@@ -1046,4 +1059,33 @@ fn denied_or_aborted_model_input_never_reaches_a_later_job() {
             );
         }
     }
+}
+
+#[test]
+fn log_iterator_preserves_the_boundary_between_updates_and_user_input() {
+    let mut s = Session::new();
+    s.prompt(Role::System, &"prefix".repeat(20_000));
+    s.prompt(Role::User, "system update");
+    let input = format!("{}\nsecond line", "用户内容".repeat(100));
+    s.apply(Event::Enqueue {
+        node: None,
+        input: Message::new(
+            Role::User,
+            vec![
+                Content::new_text(&input),
+                Content::new_image("abc"),
+                Content::new_text("more"),
+            ],
+        ),
+    });
+    let (data, prefix) = Log::iter(&s.path)
+        .find_map(|entry| match entry.data {
+            Kind::Message { data, prompt_parts, .. } if data.role.is_user() => Some((data, prompt_parts)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(prefix, Some(1));
+    assert_eq!(data.content[1..], [Content::new_text(input), Content::new_image("abc"), Content::new_text("more")]);
+    s.complete(1, text(Role::Assistant, "ok"), None);
+    s.verify_restore();
 }

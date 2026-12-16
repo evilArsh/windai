@@ -1,9 +1,8 @@
 use super::command::Command;
 use super::dialog::Dialog;
-use super::layout::Focus;
 use super::scroll::{List, Scroll};
 use super::text::clean;
-use super::{Action, App};
+use super::{Action, App, Request};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -20,7 +19,7 @@ fn navigation(code: KeyCode, height: usize) -> Option<isize> {
     }
 }
 
-fn scroll(view: &mut Scroll, code: KeyCode) {
+pub(super) fn scroll(view: &mut Scroll, code: KeyCode) {
     if let Some(step) = navigation(code, view.height) {
         view.move_by(step);
     }
@@ -33,26 +32,7 @@ fn choose(list: &mut List, code: KeyCode) {
 }
 
 impl App {
-    pub(super) fn cycle_focus(&mut self, backwards: bool) {
-        let layers = if self.sidebar.hidden && !self.screen.compact() {
-            0
-        } else {
-            self.sidebar.layers.len()
-        };
-        let current = match self.focus {
-            Focus::Input => 0,
-            Focus::Layer(i) => i + 1,
-            Focus::Main => layers + 1,
-        };
-        let step = if backwards { layers + 1 } else { 1 };
-        self.focus = match (current + step) % (layers + 2) {
-            0 => Focus::Input,
-            i if i > layers => Focus::Main,
-            i => Focus::Layer(i - 1),
-        };
-    }
-
-    pub(super) fn selection(&self) -> Option<&str> {
+    fn selection(&self) -> Option<&str> {
         if let Some(popup) = &self.popup {
             popup.transcript.pane.selected()
         } else if let Some(range) = self.editor.selection() {
@@ -62,12 +42,9 @@ impl App {
         }
     }
 
-    pub(super) fn copy(&mut self) -> Action {
-        if let Some(text) = self.selection() {
-            return Action::Copy(text.to_owned());
-        }
-        self.notice("拖动鼠标选中文字后按 Ctrl+C 复制");
-        Action::None
+    pub(super) fn copy(&self) -> Action {
+        self.selection()
+            .map_or(Action::None, |s| Action::Copy(s.to_owned()))
     }
 
     pub(super) fn navigate(&mut self, code: KeyCode) {
@@ -80,8 +57,6 @@ impl App {
                 }
                 scroll(popup.scroll(), code);
             }
-        } else if let Focus::Layer(i) = self.focus {
-            choose(&mut self.sidebar.layers[i].list, code);
         } else {
             scroll(&mut self.main.pane.scroll, code);
         }
@@ -102,12 +77,26 @@ impl App {
         if self.draft.is_none() {
             self.popup = None;
         }
-        self.focus = Focus::Input;
         self.editor.insert(text);
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::F(6) {
+            self.approvals.reopen(&self.current.approvals);
+            return Action::None;
+        }
+        if key.code == KeyCode::F(5) {
+            let transcript = match &mut self.popup {
+                Some(popup) if matches!(popup.kind, Dialog::Node(_)) => &mut popup.transcript,
+                None => &mut self.main,
+                _ => return Action::None,
+            };
+            if !transcript.toggle_reasoning(&mut self.reasoning, None) {
+                self.notice("当前可见区域没有思考过程标题");
+            }
+            return Action::None;
+        }
         if let Some(command) = Command::shortcut(key) {
             self.restore_draft();
             return self.execute(command);
@@ -126,7 +115,6 @@ impl App {
                     popup.list = List::default();
                 } else {
                     self.popup = None;
-                    self.focus = Focus::Input;
                     self.editor
                         .insert(if self.editor.at_start() { "//" } else { "/" });
                 }
@@ -148,7 +136,6 @@ impl App {
                     self.editor.key(key);
                 }
                 self.main.pane.selection = None;
-                self.focus = Focus::Input;
                 return self.execute(Command::Cancel);
             }
             KeyCode::Up
@@ -157,7 +144,7 @@ impl App {
             | KeyCode::BackTab
             | KeyCode::PageUp
             | KeyCode::PageDown
-                if self.focus == Focus::Input && self.editor.chosen().is_some() =>
+                if self.editor.chosen().is_some() =>
             {
                 match key.code {
                     KeyCode::Tab => self.editor.complete(self.logs.level),
@@ -169,25 +156,15 @@ impl App {
                     _ => self.editor.choose(-1),
                 }
             }
-            KeyCode::Tab | KeyCode::BackTab if self.draft.is_none() => self.cycle_focus(
-                key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT),
-            ),
-            KeyCode::Enter if key.modifiers.is_empty() => match self.focus {
-                Focus::Input => return self.submit(),
-                Focus::Layer(i) => self.activate(i),
-                Focus::Main => (),
-            },
+            KeyCode::Enter if key.modifiers.is_empty() => return self.submit(),
+            KeyCode::Up | KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => {
+                choose(&mut self.sidebar.layers[0].list, key.code);
+            }
             KeyCode::PageUp | KeyCode::PageDown => self.navigate(key.code),
             KeyCode::Home | KeyCode::End if ctrl || self.editor.value.is_empty() => {
                 self.navigate(key.code)
             }
-            KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End
-                if self.focus != Focus::Input =>
-            {
-                self.navigate(key.code)
-            }
             _ => {
-                self.focus = Focus::Input;
                 self.editor.key(key);
                 if self.draft.is_some() && !self.editor.value.starts_with('/') {
                     self.restore_draft();
@@ -203,6 +180,7 @@ impl App {
         };
         let tabs = popup.has_tabs();
         match key.code {
+            KeyCode::Esc if matches!(popup.kind, Dialog::Diagnostics) => self.open(Dialog::Manage),
             KeyCode::Esc => {
                 if popup.transcript.pane.selection.take().is_none() {
                     self.popup = None;
@@ -212,6 +190,20 @@ impl App {
             KeyCode::Char(' ') if tabs && popup.is_list() => return self.popup_action(),
             KeyCode::Tab | KeyCode::Right if tabs => popup.change_tab(1),
             KeyCode::BackTab | KeyCode::Left if tabs => popup.change_tab(-1),
+            KeyCode::Char('d' | 'D') if matches!(popup.kind, Dialog::Manage) => {
+                self.open(Dialog::Diagnostics)
+            }
+            KeyCode::Char('r' | 'R') if matches!(popup.kind, Dialog::Diagnostics) => {
+                return Action::Request(Request::Reload);
+            }
+            KeyCode::Char('n' | 'N') if matches!(popup.kind, Dialog::Manage) => {
+                return self.start_management(true);
+            }
+            KeyCode::Char('e' | 'E')
+                if matches!(popup.kind, Dialog::Manage | Dialog::Module(_)) =>
+            {
+                return self.start_management(false);
+            }
             KeyCode::Char(c) if matches!(popup.kind, Dialog::Sessions(_)) => {
                 if !key.modifiers.contains(KeyModifiers::CONTROL) {
                     popup.filter.push(c);
@@ -224,25 +216,12 @@ impl App {
                     popup.list = List::default();
                 }
             }
-            KeyCode::Char(c @ ('y' | 'Y' | 'n' | 'N'))
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                    && matches!(popup.kind, Dialog::Node(id) if self.current.view.node(id).is_some_and(|n| n.phase().is_suspended())) =>
-            {
-                return self.execute(if c.eq_ignore_ascii_case(&'y') {
-                    Command::Approve
-                } else {
-                    Command::Deny
-                });
-            }
             KeyCode::Char(_)
                 if !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 self.popup = None;
-                self.focus = Focus::Input;
                 self.editor.key(key);
             }
             code => self.navigate(code),

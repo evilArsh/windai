@@ -1,12 +1,12 @@
-use agent::tools::{
-    CallCtx, Tool, ToolCapabilities, ToolChunk, ToolDelta, ToolError, ToolHost, ToolProgress,
-    ToolRequest, ToolStream,
-};
 use async_stream::try_stream;
 use futures::StreamExt;
 use mcp::{CallEvent, CallOutcome, RegistryHandle};
 use schemars::Schema;
 use std::time::Duration;
+use tools::{
+    CallCtx, Tool, ToolCapabilities, ToolChunk, ToolDelta, ToolError, ToolHost, ToolProgress,
+    ToolRequest, ToolStream,
+};
 
 pub struct Mcp(pub RegistryHandle);
 

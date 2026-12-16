@@ -2,18 +2,11 @@ use ratatui::layout::{Margin, Rect};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Focus {
-    #[default]
-    Input,
-    Main,
-    Layer(usize),
-}
-
 #[derive(Default)]
 pub struct Screen {
     pub header: Rect,
     pub main: Rect,
+    pub usage: Rect,
     pub input_box: Rect,
     pub input: Rect,
     pub logs: Rect,
@@ -24,37 +17,24 @@ pub struct Screen {
 impl Screen {
     const SPLIT_WIDTH: u16 = 68;
 
-    pub fn compact(&self) -> bool {
-        (1..Self::SPLIT_WIDTH).contains(&(self.header.width + self.sidebar.width))
-    }
-
-    pub fn split(mut area: Rect, focus: Focus, hidden: bool) -> (Rect, Rect, Rect) {
+    pub fn split(mut area: Rect, visible: Option<bool>) -> (Rect, Rect, Rect) {
         let log_height = u16::from(area.height >= 10);
         area.height -= log_height;
         let logs = Rect::new(area.x, area.bottom(), area.width, log_height);
-        let width = if area.width >= Self::SPLIT_WIDTH {
-            if hidden {
-                0
-            } else {
-                (area.width / 3).clamp(29, 46)
-            }
-        } else if matches!(focus, Focus::Layer(_)) {
-            area.width
+        let wide = area.width >= Self::SPLIT_WIDTH;
+        let sidebar = if !visible.unwrap_or(wide) {
+            Rect::ZERO
+        } else if wide {
+            let width = (area.width / 3).clamp(29, 46);
+            area.width -= width;
+            Rect::new(area.right(), area.y, width, area.height)
         } else {
-            0
+            area
         };
-        let left = Rect {
-            width: area.width - width,
-            ..area
-        };
-        (
-            left,
-            Rect::new(left.right(), area.y, width, area.height),
-            logs,
-        )
+        (area, sidebar, logs)
     }
 
-    pub fn new(left: Rect, sidebar: Rect, logs: Rect, rows: usize, commands: usize) -> Self {
+    pub fn new(left: Rect, mut sidebar: Rect, logs: Rect, rows: usize, commands: usize) -> Self {
         let header = Rect {
             height: left.height.min(1),
             ..left
@@ -73,12 +53,17 @@ impl Screen {
             left.width.saturating_sub(4),
             height.saturating_sub(2),
         );
-        let main = Rect::new(
+        let mut main = Rect::new(
             left.x.saturating_add(2),
             header.bottom().saturating_add(1),
             left.width.saturating_sub(3),
             input_box.y.saturating_sub(header.bottom() + 1),
         );
+        if sidebar == left {
+            sidebar.y = header.bottom();
+            sidebar.height = input_box.y.saturating_sub(sidebar.y);
+            main = Rect::ZERO;
+        }
         let menu_height = if commands == 0 {
             0
         } else {
@@ -95,6 +80,7 @@ impl Screen {
         Self {
             header,
             main,
+            usage: Rect::ZERO,
             input_box,
             input,
             logs,

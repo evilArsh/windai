@@ -2,14 +2,33 @@ use crate::backend::Catalog;
 use crate::ui::command::Command;
 use crate::ui::text::Document;
 use crate::ui::theme::{MINT, MUTED, RED, SKY, TEXT, fg};
+use module::ResourceInfo;
 use ratatui::text::{Line, Span};
-use topic::ResourceInfo;
 
 pub const TABS: [&str; 5] = ["详情", "模型", "提示词", "技能", "MCP"];
 
+pub fn diagnostics(doc: &mut Document, catalog: &Catalog) {
+    if catalog.snapshot.diagnostics.is_empty() {
+        doc.raw("未发现 Mod 扫描错误", fg(MINT));
+    }
+    for issue in &catalog.snapshot.diagnostics {
+        doc.raw(&issue.path, fg(SKY).bold());
+        doc.raw(&issue.reason, fg(RED));
+        doc.raw(
+            if issue.retained_previous {
+                "继续使用上次加载成功的版本"
+            } else {
+                "本次未加载此 Mod"
+            },
+            fg(MUTED),
+        );
+        doc.push("");
+    }
+}
+
 pub fn module(doc: &mut Document, name: &str, catalog: &Catalog, tab: usize) {
     let snapshot = &catalog.snapshot;
-    let Some(module) = snapshot.mods.iter().find(|m| m.info.name == name) else {
+    let Some(module) = catalog.module(name) else {
         doc.raw("此 Mod 已不可用", fg(RED));
         return;
     };
@@ -57,7 +76,7 @@ pub fn module(doc: &mut Document, name: &str, catalog: &Catalog, tab: usize) {
     }
 }
 
-fn resources(doc: &mut Document, items: &[ResourceInfo]) {
+fn resources(doc: &mut Document, items: &[&ResourceInfo]) {
     for item in items {
         doc.raw(&item.name, fg(SKY).bold());
         if let Some(desc) = &item.description {
@@ -100,6 +119,18 @@ pub fn help(doc: &mut Document) {
             "高亮底色表示用户输入，点击工具结果所在行可展开或收起",
         ),
         (
+            "Mod 管理",
+            "F2 打开管理，N 新建 Mod，E 编辑所选 Mod 或模型规则",
+        ),
+        (
+            "编辑与预演",
+            "Tab 切换文件或预演样例，Ctrl+N 新增文件，Ctrl+S 校验并预览",
+        ),
+        (
+            "思考过程",
+            "点击标题展开或收起，F5 切换当前可见的最后一个标题",
+        ),
+        (
             "↑↓ / Enter",
             "选择并打开实例、Mod 或工具结果，实例弹窗显示完整结果",
         ),
@@ -113,8 +144,8 @@ pub fn help(doc: &mut Document) {
             "在列表内执行所选操作，管理 Mod 和模型时也可按空格切换勾选",
         ),
         (
-            "/approve /deny",
-            "在待审批实例内允许或拒绝本次调用，也可按 Y 或 N",
+            "/approvals",
+            "查看所有会话的待审批调用，左右选择，Enter 确认，Esc 稍后处理",
         ),
         ("/cancel", "在实例弹窗内中止该实例，也可按 Ctrl+X"),
         ("/close", "关闭弹窗"),

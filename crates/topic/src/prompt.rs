@@ -1,7 +1,8 @@
+use super::runtime::RuntimeInfo;
 use agent::context::{Contexts, Kind, PromptChanges, PromptSources};
 use agent::handler::PreparedPrompt;
 use module::{Loaded, View};
-use quick_xml::{Writer, events::BytesText};
+use quick_xml::Writer;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -114,7 +115,11 @@ pub struct Resources {
 }
 
 impl Resources {
-    pub fn new(view: &View, cwd: &str, previous: Option<(&View, &Self)>) -> Option<Self> {
+    pub fn new(
+        view: &View,
+        runtime: &RuntimeInfo,
+        previous: Option<(&View, &Self)>,
+    ) -> Option<Self> {
         let mut fragments = BTreeMap::new();
         let mut sources = PromptSources::new();
         for (source, data) in view.modules() {
@@ -134,8 +139,8 @@ impl Resources {
         }
         let text = document("resources", |writer| {
             writer
-                .create_element("cwd")
-                .write_text_content(BytesText::new(cwd))?;
+                .write_serializable("Runtime", runtime)
+                .map_err(io::Error::other)?;
             for (source, fragment) in &fragments {
                 write_module(writer, source, None, Some(fragment))?;
             }

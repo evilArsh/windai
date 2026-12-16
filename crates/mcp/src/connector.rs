@@ -5,9 +5,6 @@ use crate::{McpConfig, McpDefinition};
 use async_stream::stream;
 use futures::FutureExt;
 use futures::stream::{BoxStream, StreamExt};
-use process_wrap::tokio::CommandWrap;
-#[cfg(unix)]
-use process_wrap::tokio::ProcessGroup;
 use rmcp::handler::client::progress::ProgressDispatcher;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, CancelledNotificationParam, ClientRequest,
@@ -18,6 +15,9 @@ use rmcp::service::{
     ClientLifecycleMode, ClientServiceExt, DynService, NotificationContext, Peer,
     PeerRequestOptions, RunningService, RunningServiceCancellationToken,
 };
+use rmcp::transport::child_process::process_wrap::tokio::CommandWrap;
+#[cfg(unix)]
+use rmcp::transport::child_process::process_wrap::tokio::ProcessGroup;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransport;
 use rmcp::transport::{IntoTransport, TokioChildProcess};
 use rmcp::{ClientHandler, RoleClient, ServiceExt};

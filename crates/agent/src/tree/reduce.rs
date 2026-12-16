@@ -74,7 +74,7 @@ impl Tree {
                 if !self.accepts_approval(node, &call_id) {
                     return vec![];
                 }
-                self.fail_node(node, reason)
+                self.fail_node(node, reason, StopReason::Denied)
             }
 
             Event::Abort { node } => {
@@ -117,7 +117,7 @@ impl Tree {
                 }
                 result.role = Role::Assistant;
                 let Some(plan) = plan.filter(|plan| !plan.steps.is_empty()) else {
-                    return self.finish_node(node, result);
+                    return self.finish_node(node, result, StopReason::End);
                 };
                 self.dispatch_plan(node, result, plan)
             }
@@ -132,9 +132,18 @@ impl Tree {
                 if !current.phase().is_running() {
                     return vec![];
                 }
-                self.fail_node(node, error)
+                self.fail_node(node, error, StopReason::Failed)
             }
 
+            Event::Usage { node, job, usage } => {
+                if self.accepts_job(node, job)
+                    && let Some(current) = self.node_mut(node)
+                    && current.active_model.is_some()
+                {
+                    current.active_usage = Some(usage);
+                }
+                vec![]
+            }
             Event::ToolDelta {
                 node,
                 job,
@@ -184,7 +193,11 @@ impl Tree {
 
     fn dispatch_plan(&mut self, node: NodeId, result: Message, plan: Plan) -> Vec<Effect> {
         let Some(mut approval_names) = match_requests(&result, &plan) else {
-            return self.fail_node(node, "the result repeats a tool call ID".into());
+            return self.fail_node(
+                node,
+                "the result repeats a tool call ID".into(),
+                StopReason::Failed,
+            );
         };
         let mut effects = self.emit(Context::message(node, result));
         self.clear_job(node);
@@ -197,7 +210,11 @@ impl Tree {
                         Role::Tool,
                         vec![Content::new_tool_result(call_id, Value::String(reason))],
                     );
-                    effects.extend(self.emit(Context::message(node, message)));
+                    effects.extend(self.emit(Context::message_with(
+                        node,
+                        message,
+                        StopReason::Denied,
+                    )));
                 }
                 Step::Spawn(spawn) => {
                     let name = spawn.call_id().and_then(|id| approval_names.remove(id));
@@ -209,7 +226,7 @@ impl Tree {
         effects
     }
 
-    fn fail_node(&mut self, node: NodeId, error: String) -> Vec<Effect> {
+    fn fail_node(&mut self, node: NodeId, error: String, reason: StopReason) -> Vec<Effect> {
         let error = if error.trim().is_empty() {
             "the task failed".into()
         } else {
@@ -219,12 +236,12 @@ impl Tree {
         let mut effects = self.ensure_spawn(node);
         effects.extend(self.emit(Context::fault(node, &error)));
         let output = Message::new(Role::Assistant, vec![Content::new_text(error)]);
-        effects.extend(self.finish_node(node, output));
+        effects.extend(self.finish_node(node, output, reason));
         effects
     }
 
-    fn finish_node(&mut self, node: NodeId, result: Message) -> Vec<Effect> {
-        let context = Context::message(node, result);
+    fn finish_node(&mut self, node: NodeId, result: Message, reason: StopReason) -> Vec<Effect> {
+        let context = Context::message_with(node, result, reason);
         let mut effects = self.emit(context);
         self.clear_job(node);
         self.set_phase(node, Phase::Done);
@@ -238,12 +255,6 @@ impl Tree {
         let background = step.is_detached();
         let approval = approval_name.is_some();
         let mut effects = Vec::new();
-        if background {
-            let id = step.call_id().unwrap_or_default();
-            let marker = background_marker(parent, id, approval);
-            let message = Message::new(Role::Tool, vec![Content::new_tool_result(id, marker)]);
-            effects.extend(self.emit(Context::message(parent, message)));
-        }
         let Some(child) = self.insert_node(
             Some(parent),
             if approval {
@@ -255,6 +266,16 @@ impl Tree {
         ) else {
             return effects;
         };
+        if background
+            && let Some(id) = self
+                .node(child)
+                .and_then(Node::spawn)
+                .and_then(Spawn::call_id)
+        {
+            let marker = background_marker(child, id, approval);
+            let message = Message::new(Role::Tool, vec![Content::new_tool_result(id, marker)]);
+            effects.extend(self.emit(Context::message(parent, message)));
+        }
         if let Some(name) = approval_name {
             self.set_phase(child, Phase::Suspended);
             let Some(current) = self.node(child) else {
@@ -262,7 +283,7 @@ impl Tree {
             };
             match approval_request(current, name) {
                 Ok(context) => self.publish(&context),
-                Err(error) => effects.extend(self.fail_node(child, error)),
+                Err(error) => effects.extend(self.fail_node(child, error, StopReason::Failed)),
             }
             return effects;
         }
@@ -361,9 +382,16 @@ impl Tree {
                 }
             }
             if !tasks.is_empty() {
+                let prefix = contents.len();
                 contents.extend(tasks);
                 let mut anchor = Context::message(node, Message::new(Role::User, contents));
-                if let Kind::Message { updates: saved, .. } = &mut anchor.data {
+                if let Kind::Message {
+                    updates: saved,
+                    prompt_parts,
+                    ..
+                } = &mut anchor.data
+                {
+                    *prompt_parts = (prefix > 0).then_some(prefix);
                     *saved = updates;
                 }
                 effects.extend(self.emit(anchor));
@@ -391,6 +419,8 @@ impl Tree {
     fn clear_job(&mut self, node: NodeId) {
         if let Some(current) = self.node_mut(node) {
             current.set_job(None);
+            current.active_model = None;
+            current.active_usage = None;
         }
     }
 
@@ -402,6 +432,7 @@ impl Tree {
             return vec![];
         }
         let mut context = Context::spawn(node, current.parent(), current.spawn().cloned());
+        context.at = current.started_at_ms();
         // The parent may have started another turn while approval was pending
         context.parent_id = current.anchor().map(str::to_owned);
         let mut effects = self.emit(context);
@@ -447,6 +478,9 @@ impl Tree {
             effects.extend(self.emit(Context::message_with(node, output, StopReason::Aborted)));
         }
         self.clear_job(node);
+        if let Some(current) = self.node_mut(node) {
+            current.take_pending();
+        }
         self.set_phase(node, Phase::Aborted);
         if let Some(job) = job {
             effects.push(Effect::Stop { node, job });
@@ -480,6 +514,12 @@ impl Tree {
         if context.is_request_context()
             && let Some(node) = self.node_mut(context.node)
         {
+            if let Kind::Message { data, model, .. } = &mut context.data
+                && data.role.is_assistant()
+            {
+                *model = node.active_model.clone();
+                data.meta.usage = data.meta.usage.or(node.active_usage);
+            }
             node.push_context(context.clone());
         }
         self.publish(&context);
@@ -508,7 +548,7 @@ impl Tree {
         let Some(parent) = current.parent() else {
             return vec![];
         };
-        let Some(output) = current.contexts().last() else {
+        let Some((output, reason)) = current.contexts().last_message() else {
             return vec![];
         };
         let detached = current.spawn().is_some_and(Spawn::is_detached);
@@ -547,7 +587,7 @@ impl Tree {
         } else {
             output
         };
-        let effects = self.emit(Context::message(parent, message));
+        let effects = self.emit(Context::message_with(parent, message, reason));
         self.set_delivered(child);
         effects
     }
@@ -595,10 +635,10 @@ fn approval_request(node: &Node, name: String) -> Result<Context, String> {
 }
 
 fn background_marker(node_id: NodeId, call_id: &str, suspended: bool) -> Value {
-    let status = if suspended {
-        "awaits approval"
-    } else {
-        "is running"
-    };
-    json!({ "status": format!("the task node {status} in the background. node_id: {node_id}, call_id: {call_id}") })
+    json!({
+        "node_id": node_id,
+        "call_id": call_id,
+        "background": true,
+        "status": if suspended { Phase::Suspended } else { Phase::Running }
+    })
 }

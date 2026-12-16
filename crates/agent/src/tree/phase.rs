@@ -31,6 +31,10 @@ impl Phase {
         self.as_ref()
     }
 
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Running | Self::Awaiting | Self::Suspended)
+    }
+
     pub fn is_running(&self) -> bool {
         matches!(self, Phase::Running)
     }

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tools::Extensions;
 
 pub mod model;
 pub mod toolcall;
@@ -33,6 +34,7 @@ pub struct TaskContext {
     pub node: NodeId,
     pub job: JobId,
     pub cancel: CancellationToken,
+    pub extensions: Extensions,
 }
 
 pub struct JobDispatcher {

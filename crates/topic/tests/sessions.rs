@@ -102,13 +102,25 @@ async fn topics_share_resources_but_sessions_keep_independent_histories() {
     assert!(text.contains("<module action=\"added\" source=\"empty\"/>"));
     assert!(text.contains("id=\"style.md\"> \t&lt;foo&gt;&amp;&#13;\ntext \n</instructions>"));
     assert!(text.contains("A &amp; B") && !text.contains("PRIVATE BODY"));
-    assert!(!text.contains("<cwd>"));
+    assert!(!text.contains("<CurrentWorkDirectory>"));
     input(&second, "other").await;
     let fresh = second.snapshot().await.expect("fresh");
     let system = fresh[0].contexts().messages()[0].clone().to_text();
     assert_document(&system, "resources");
+    for tag in [
+        "CurrentWorkDirectory",
+        "OperatingSystem",
+        "OsVersion",
+        "Architecture",
+        "WindaiVersion",
+        "DataRoot",
+        "ModsRoot",
+        "TopicDirectory",
+    ] {
+        assert!(system.contains(tag), "{tag} missing from {system}");
+    }
     assert!(system.contains("<module source=\"empty\"/>"));
-    assert!(system.contains("R&amp;D</cwd>"));
+    assert!(system.contains("R&amp;D</CurrentWorkDirectory>"));
 
     fs::write(&skill_file, format!("{body}new body")).expect("body");
     app.rescan().await.expect("scan");
@@ -348,12 +360,9 @@ async fn session_catalog_is_local_and_does_not_start_agents_or_follow_invalid_en
     assert_eq!(catalog.len(), 2);
     assert!(catalog[0].modified_ms >= catalog[1].modified_ms);
     let first = catalog.iter().find(|s| s.id == "a.b").unwrap();
-    assert_eq!(first.title.as_deref(), Some("第一条消息"));
-    assert!(
-        catalog
-            .iter()
-            .any(|s| s.id == "active" && s.title.is_none())
-    );
+    assert_eq!(first.path, dirs.session_file("catalog", "a.b"));
+    assert!(!first.open);
+    assert!(catalog.iter().any(|s| s.id == "active" && s.open));
     assert!(matches!(
         topic.close_session("a.b").await,
         Err(TopicError::MissingSession(_))
@@ -396,12 +405,22 @@ async fn mod_snapshot_only_includes_visible_metadata_and_refreshes_after_rescan(
     assert_eq!(snapshot.work_directory, tmp.path().canonicalize().unwrap());
     assert_eq!(snapshot.mods.len(), 1);
     let resources = &snapshot.mods[0];
-    assert_eq!(resources.info.version, 2);
-    assert_eq!(resources.info.description.as_deref(), Some("A mod"));
-    assert_eq!(resources.skills[0].name, "inspect");
-    assert_eq!(resources.prompts, ["one.md"]);
-    assert_eq!(resources.mcp[0].description.as_deref(), Some("service"));
-    assert_eq!(snapshot.models[0].id.source, resources.info.name);
+    assert_eq!(resources.version, 2);
+    assert_eq!(resources.description.as_deref(), Some("A mod"));
+    assert!(
+        snapshot
+            .resources
+            .iter()
+            .any(|r| r.source == "demo" && r.name == "inspect")
+    );
+    assert!(snapshot.resources.iter().any(|r| r.name == "one.md"));
+    assert!(
+        snapshot
+            .resources
+            .iter()
+            .any(|r| r.description.as_deref() == Some("service"))
+    );
+    assert_eq!(snapshot.models[0].id.source, resources.name);
     assert!(
         !serde_json::to_string(&snapshot)
             .unwrap()
@@ -409,7 +428,17 @@ async fn mod_snapshot_only_includes_visible_metadata_and_refreshes_after_rescan(
     );
     fs::write(root.join("prompts").join("two.md"), "second").unwrap();
     app.rescan().await.unwrap();
-    assert_eq!(topic.snapshot().await.unwrap().mods[0].prompts.len(), 2);
+    assert_eq!(
+        topic
+            .snapshot()
+            .await
+            .unwrap()
+            .resources
+            .iter()
+            .filter(|r| r.kind == module::ResourceKind::Prompt)
+            .count(),
+        2
+    );
     topic.disable_mod("demo").await.unwrap();
     assert!(topic.snapshot().await.unwrap().mods.is_empty());
     app.shutdown().await;

@@ -127,6 +127,51 @@ fn task(text: &str) -> Message {
 }
 
 #[tokio::test]
+async fn context_window_refreshes_in_the_topic_snapshot_and_stays_out_of_requests() {
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    model(&dirs, &listener, "one", "key", 0.1);
+    let path = dirs.mod_root("one").join("models").join("local.json");
+    let mut provider: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut app = Allocator::open(dirs, Default::default()).unwrap();
+    let topic = app.create_topic("work", tmp.path()).await.unwrap();
+    assert!(
+        topic.snapshot().await.unwrap().models[0]
+            .context_window
+            .is_none()
+    );
+    for (value, expected) in [(json!("1m"), "1m"), (json!(128000), "128000")] {
+        provider["models"][0]["context_window"] = value;
+        fs::write(&path, provider.to_string()).unwrap();
+        app.rescan().await.unwrap();
+        let snapshot = topic.snapshot().await.unwrap();
+        assert_eq!(snapshot.models[0].id, chat("one"));
+        assert!(snapshot.models[0].is_llm);
+        assert_eq!(snapshot.models[0].context_window.as_deref(), Some(expected));
+    }
+    let agent = topic.open_session("draft").await.unwrap();
+    let mut events = agent.subscribe();
+    agent.enqueue(None, task("hello")).await.unwrap();
+    let (socket, body) = request(&listener, "key").await;
+    assert!(body.get("context_window").is_none());
+    assert_eq!(body["temperature"], 0.1);
+    reply(socket, vec![]).await;
+    event(&mut events, |entry| {
+        matches!(entry.data, Kind::Phase { to: Phase::Done })
+    })
+    .await;
+
+    provider["adapter"] = json!("deepseek_ocr");
+    fs::write(&path, provider.to_string()).unwrap();
+    app.rescan().await.unwrap();
+    let snapshot = topic.snapshot().await.unwrap();
+    assert!(!snapshot.models[0].is_llm);
+    assert!(snapshot.models[0].context_window.is_none());
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_on_new_tasks() {
     client::get().expect("initialize HTTP client");
     let tmp = TempDir::new().expect("temp");
@@ -161,7 +206,7 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
             .contains(">A1</instructions>")
     );
     let cwd = format!(
-        "<cwd>{}</cwd>",
+        "<CurrentWorkDirectory>{}</CurrentWorkDirectory>",
         work.canonicalize().expect("canonical directory").display()
     );
     assert!(
@@ -700,5 +745,118 @@ async fn disabling_all_models_blocks_execution_and_failed_writes_preserve_routin
     let (socket, body) = request(&listener, "one-key").await;
     assert_eq!(model_tools(&body), ["agent_m_one_m_model_m_chat"]);
     reply(socket, vec![]).await;
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn model_manages_a_mod_in_its_topic_and_observes_the_changes_on_the_next_call() {
+    fn result(request: &Value, id: &str) -> Value {
+        let message = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tool_call_id"] == id)
+            .unwrap_or_else(|| panic!("missing result for {id}"));
+        assert_eq!(message["role"], "tool");
+        serde_json::from_str(message["content"].as_str().unwrap()).unwrap()
+    }
+    let tool = |host: &str, name: &str, params: Value| {
+        let full_name = format!("{host}_m__builtin_m_{host}_m_{name}");
+        call(name, &full_name, json!({"params":params}))
+    };
+    client::get().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path().join("data"));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    model(&dirs, &listener, "one", "private-provider-token", 0.2);
+    let mut app = Allocator::open(dirs.clone(), Default::default()).unwrap();
+    let topic = app.create_topic("work", tmp.path()).await.unwrap();
+    let agent = topic.open_session("draft").await.unwrap();
+    let mut events = agent.subscribe();
+    agent.enqueue(None, task("create a Mod")).await.unwrap();
+    let (socket, first) = request(&listener, "private-provider-token").await;
+    let initial = vec![
+        tool("runtime", "environment", json!({})),
+        tool("nodes", "identity", json!({})),
+        tool("mods", "mod_spec", json!({})),
+        tool("topic", "inspect", json!({})),
+    ];
+    for entry in &initial {
+        assert!(
+            first["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["function"]["name"] == entry["function"]["name"])
+        );
+    }
+    let prompt = first["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.contains("<OsVersion>") && prompt.contains("<Architecture>"));
+    assert!(!prompt.contains("<cwd>"));
+    reply(socket, initial).await;
+
+    let (socket, second) = request(&listener, "private-provider-token").await;
+    assert!(!second.to_string().contains("private-provider-token"));
+    assert_eq!(
+        result(&second, "identity")["session"]["session_id"],
+        "draft"
+    );
+    assert_eq!(result(&second, "environment")["TopicId"], "work");
+    assert_eq!(result(&second, "inspect")["enabled_mods"], json!(["one"]));
+    let spec = result(&second, "mod_spec");
+    assert_eq!(spec["manifest"]["path"], "mod.json");
+    let draft = json!({
+        "name":"library",
+        "files":{"mod.json":json!({"name":"library","version":1}).to_string()}
+    });
+    reply(socket, vec![tool("mods", "install", draft)]).await;
+
+    let (socket, third) = request(&listener, "private-provider-token").await;
+    assert_eq!(result(&third, "install")["name"], "library");
+    assert!(
+        !topic
+            .snapshot()
+            .await
+            .unwrap()
+            .enabled_mods
+            .contains("library")
+    );
+    reply(
+        socket,
+        vec![tool("topic", "enable_mod", json!({"name":"library"}))],
+    )
+    .await;
+
+    let (socket, _) = request(&listener, "private-provider-token").await;
+    assert!(
+        topic
+            .snapshot()
+            .await
+            .unwrap()
+            .enabled_mods
+            .contains("library")
+    );
+    reply(
+        socket,
+        vec![tool("topic", "disable_mod", json!({"name":"library"}))],
+    )
+    .await;
+
+    let (socket, last) = request(&listener, "private-provider-token").await;
+    assert!(!last.to_string().contains("private-provider-token"));
+    assert!(
+        !topic
+            .snapshot()
+            .await
+            .unwrap()
+            .enabled_mods
+            .contains("library")
+    );
+    assert!(dirs.mod_root("library").join("mod.json").is_file());
+    reply(socket, vec![]).await;
+    event(&mut events, |entry| {
+        entry.node == 1 && matches!(entry.data, Kind::Phase { to: Phase::Done })
+    })
+    .await;
     app.shutdown().await;
 }

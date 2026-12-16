@@ -5,6 +5,7 @@ use super::{
     path,
 };
 use evalexpr::{self, ContextWithMutableVariables, HashMapContext, Node};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -129,9 +130,9 @@ impl Default for RuleSet {
 ///   }
 /// ]
 ///  ```
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum RawOp {
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum RawOp {
     Set {
         path: String,
         value: Value,
@@ -297,6 +298,11 @@ fn compile_op(raw: RawOp, out: &mut Vec<CompiledOp>) -> Result<()> {
         } => {
             let segs = path::segments(&path);
             let mappings = compile_mappings(&mappings)?;
+            if default.as_ref().is_some_and(|target| !target.is_object()) {
+                return Err(Error::InvalidRule(
+                    "map_value default must be an object".into(),
+                ));
+            }
             out.push(CompiledOp::MapValue {
                 segs,
                 mappings,
@@ -348,6 +354,11 @@ fn compile_mappings(raw: &Value) -> Result<Vec<(Value, Value)>> {
     })?;
     let mut result = Vec::with_capacity(obj.len());
     for (k, v) in obj {
+        if !v.is_object() {
+            return Err(Error::InvalidRule(
+                "map_value targets must be objects".into(),
+            ));
+        }
         let key = if k == "null" {
             Value::Null
         } else {

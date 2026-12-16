@@ -1,6 +1,7 @@
-use super::{Result, scan};
+use super::{ModError, Result, scan};
 use ai::{AdapterType, Model};
-use serde::Deserialize;
+use rule::RuleSet;
+use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -28,10 +29,25 @@ struct ProviderModel {
     name: String,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default, deserialize_with = "context_window")]
+    context_window: Option<String>,
     #[serde(default)]
     config: Option<Map<String, Value>>,
     #[serde(default)]
     rule: Option<Value>,
+}
+
+fn context_window<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    match Value::deserialize(deserializer)? {
+        Value::Null => Ok(None),
+        Value::String(text) => Ok(Some(text)),
+        Value::Number(n) if n.as_u64().is_some_and(|n| n > 0) => Ok(Some(n.to_string())),
+        _ => Err(de::Error::custom(
+            "context_window must be a string or a positive integer",
+        )),
+    }
 }
 
 pub(crate) fn scan(root: &Path, mod_name: &str, inputs: &mut scan::Inputs) -> Result<Vec<Model>> {
@@ -55,6 +71,25 @@ fn is_model(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case(MODEL_EXT))
 }
 
+pub(crate) fn compile_rule(value: &Value) -> Result<(String, RuleSet)> {
+    let rules = match value {
+        Value::Array(_) => value.to_string(),
+        Value::Object(fields) if fields.len() == 1 && value["rules"].is_array() => {
+            value["rules"].to_string()
+        }
+        Value::Object(_) => format!("[{value}]"),
+        _ => {
+            return Err(scan::error(
+                Path::new("rule"),
+                "expected an operation or array of operations",
+            ));
+        }
+    };
+    let compiled =
+        RuleSet::from_json(&rules).map_err(|error| scan::error(Path::new("rule"), error))?;
+    Ok((rules, compiled))
+}
+
 fn parse(path: &Path, mod_name: &str, raw: &str) -> Result<Vec<Model>> {
     let file: ProviderFile = serde_json::from_str(raw).map_err(|error| {
         scan::error(
@@ -71,28 +106,25 @@ fn parse(path: &Path, mod_name: &str, raw: &str) -> Result<Vec<Model>> {
         .unwrap_or("provider")
         .to_owned();
 
-    for model in &file.models {
+    let mut models = Vec::with_capacity(file.models.len());
+    for model in file.models {
         if !name_ok(&model.name) {
             return Err(scan::error(
                 path,
                 format!("invalid model name {:?}", model.name),
             ));
         }
-        if model
+        let rule_str = model
             .rule
             .as_ref()
-            .is_some_and(|value| !value.is_object() && !value.is_array())
-        {
-            return Err(scan::error(
-                path,
-                "expected a rule object or an array of rules",
-            ));
-        }
-    }
-    Ok(file
-        .models
-        .into_iter()
-        .map(|model| Model {
+            .map(compile_rule)
+            .transpose()
+            .map_err(|error| ModError::Rule {
+                path: path.display().to_string(),
+                reason: format!("model {}: {error}", model.name),
+            })?
+            .map(|(text, _)| text);
+        models.push(Model {
             source: mod_name.to_owned(),
             description: model
                 .description
@@ -102,17 +134,75 @@ fn parse(path: &Path, mod_name: &str, raw: &str) -> Result<Vec<Model>> {
             base_url: file.base_url.clone(),
             api_key: file.api_key.clone(),
             endpoint: file.endpoint.clone(),
+            context_window: if file.adapter.is_llm() {
+                model.context_window
+            } else {
+                None
+            },
             config: model.config,
-            rule_str: model.rule.map(|value| match value {
-                Value::Array(_) => value.to_string(),
-                single => Value::Array(vec![single]).to_string(),
-            }),
-        })
-        .collect())
+            rule_str,
+        });
+    }
+    Ok(models)
 }
 
 fn name_ok(value: &str) -> bool {
     value.len() <= NAME_MAX
         && !value.is_empty()
         && value.chars().all(|c| c == '.' || is_name_char(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+    use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn context_window_preserves_llm_metadata_without_changing_request_config() {
+        let mut provider = json!({
+            "adapter":"openai_responses", "base_url":"url", "api_key":"key",
+            "models":[
+                {"name":"short", "context_window":"128Kb", "config":{"stream":true}},
+                {"name":"long", "context_window":1000000},
+                {"name":"optional", "context_window":null},
+                {"name":"missing"}
+            ]
+        });
+        let path = Path::new("provider.json");
+        let models = parse(path, "demo", &provider.to_string()).unwrap();
+        assert_eq!(models[0].context_window.as_deref(), Some("128Kb"));
+        assert_eq!(
+            models[0].config.as_ref(),
+            json!({"stream":true}).as_object()
+        );
+        assert_eq!(models[1].context_window.as_deref(), Some("1000000"));
+        assert!(models[1].config.is_none());
+        assert!(models[2].context_window.is_none());
+        assert!(models[3].context_window.is_none());
+
+        provider["adapter"] = json!("deepseek_ocr");
+        let models = parse(path, "demo", &provider.to_string()).unwrap();
+        assert!(models.iter().all(|model| model.context_window.is_none()));
+    }
+
+    #[test]
+    fn context_window_rejects_nonpositive_or_noninteger_numbers_and_other_types() {
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!(2.5),
+            json!(false),
+            json!({}),
+            json!([]),
+        ] {
+            let provider = json!({
+                "adapter":"openai_completion", "base_url":"url", "api_key":"key",
+                "models":[{"name":"chat", "context_window":invalid}]
+            });
+            let error =
+                parse(Path::new("provider.json"), "demo", &provider.to_string()).unwrap_err();
+            assert!(error.to_string().contains("context_window"), "{error}");
+        }
+    }
 }

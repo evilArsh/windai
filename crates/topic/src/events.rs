@@ -16,6 +16,9 @@ pub enum TopicEvent {
         event: McpEvent,
     },
     ResourcesChanged,
+    SessionClosed {
+        session_id: String,
+    },
 }
 
 pub(crate) async fn forward_session(

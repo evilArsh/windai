@@ -2,7 +2,7 @@ use super::{Job, TaskContext};
 use crate::context::Contexts;
 use crate::error::{CoreError, Result};
 use crate::handler::Command;
-use crate::tools::{CallCtx, ToolChunk, ToolDelta, ToolHost, ToolId, ToolRequest};
+use crate::tools::ToolId;
 use crate::tree::event::Event;
 use ai::{Content, Message, Role};
 use futures::StreamExt;
@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout_at};
+use tools::{CallCtx, ToolChunk, ToolDelta, ToolHost, ToolRequest};
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 const BATCH_BYTES: usize = 64 * 1024;
@@ -22,6 +23,7 @@ pub struct ToolCallJob {
     tool: ToolId,
     arguments: Value,
     host: Arc<dyn ToolHost>,
+    /// Completed parent turns, present only when `fork` is enabled
     contexts: Option<Arc<Contexts>>,
 }
 
@@ -43,24 +45,6 @@ impl ToolCallJob {
     }
 
     async fn call(self, task: &TaskContext, event_tx: &mpsc::Sender<Command>) -> Result<Value> {
-        let id = &self.tool;
-        let tool = self
-            .host
-            .list_tools()
-            .into_iter()
-            .find(|tool| tool.matches(&id.source, &id.server_name, &id.tool_name))
-            .ok_or_else(|| CoreError::Denied(format!("unknown tool: {}", id.full_name())))?;
-        if let Some(schema) = tool.input {
-            let validator = jsonschema::validator_for(schema.as_value()).map_err(|error| {
-                CoreError::Denied(format!(
-                    "invalid tool schema for {}: {error}",
-                    id.full_name()
-                ))
-            })?;
-            validator
-                .validate(&self.arguments)
-                .map_err(|error| CoreError::Denied(format!("invalid tool params: {error}")))?;
-        }
         let request = ToolRequest {
             source: self.tool.source,
             server_name: self.tool.server_name,
@@ -68,15 +52,18 @@ impl ToolCallJob {
             arguments: self.arguments,
         };
         let deadline = Instant::now()
-            .checked_add(self.host.timeout(&request))
+            .checked_add(self.host.prepare(&request)?)
             .ok_or_else(|| CoreError::Denied("invalid tool timeout".into()))?;
-        let ctx = CallCtx {
-            contexts: self.contexts,
+        let mut ctx = CallCtx {
+            extensions: task.extensions.clone(),
             node: task.node,
             call_id: self.call_id.clone(),
             cancel: task.cancel.clone(),
             deadline,
         };
+        if let Some(contexts) = self.contexts {
+            ctx.extensions.insert(contexts);
+        }
         let mut stream = self.host.call(request, ctx);
         let mut batch = Batch {
             task,

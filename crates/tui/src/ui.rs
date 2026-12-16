@@ -1,3 +1,5 @@
+mod approval;
+mod arguments;
 mod command;
 mod dialog;
 mod draw;
@@ -5,20 +7,25 @@ mod input;
 mod keys;
 mod layout;
 mod logs;
+mod manage;
 mod mouse;
 mod scroll;
 mod sidebar;
 mod text;
 mod theme;
 mod transcript;
+mod usage;
+mod widgets;
 
 use crate::backend::{Catalog, Current, Request, Resource, Update};
 use crate::logging::History;
+use approval::Approvals;
 use command::Command;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use dialog::{Dialog, Popup};
 use input::Editor;
-use layout::{Focus, Screen};
+use layout::Screen;
+use manage::Management;
 use mouse::Mouse;
 use ratatui::style::Color;
 use sidebar::{Sidebar, Target};
@@ -27,7 +34,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use theme::{GOLD, MINT, RED};
 use tracing::level_filters::LevelFilter;
-use transcript::Transcript;
+use transcript::{Reasoning, Transcript};
+use usage::UsageSummary;
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -42,18 +50,21 @@ pub enum Action {
 pub struct App {
     pub logs: History,
     current: Current,
+    approvals: Approvals,
+    management: Option<Management>,
     catalog: Catalog,
+    usage: UsageSummary,
     editor: Editor,
-    draft: Option<(Editor, Focus)>,
+    draft: Option<Editor>,
     main: Transcript,
+    reasoning: Reasoning,
     sidebar: Sidebar,
     popup: Option<Popup>,
     screen: Screen,
-    focus: Focus,
     mouse: Mouse,
     details: bool,
     notice: Option<Notice>,
-    interrupt: Option<Notice>,
+    interrupt: Option<Instant>,
 }
 
 struct Notice {
@@ -90,6 +101,8 @@ impl App {
         let unavailable = matches!(&item, Resource::Model(id) if selected && self.catalog.snapshot.models.iter().any(|m| &m.id == id && !m.available));
         let detail = if unavailable {
             "配置不可用".into()
+        } else if !selected && self.catalog.usable_llms() == 0 {
+            "无可用语言模型，可通过 /mods 恢复".into()
         } else {
             format!("{} 个可用模型", self.catalog.usable_models())
         };
@@ -102,38 +115,39 @@ impl App {
     pub fn tick(&mut self) -> bool {
         let now = Instant::now();
         let expired = self.notice.take_if(|n| n.until <= now).is_some();
-        let disarmed = self.interrupt.take_if(|n| n.until <= now).is_some();
-        self.auto_scroll() || expired || disarmed
+        self.auto_scroll() || expired
     }
 
     fn interrupt(&mut self, now: Instant) -> Action {
-        if self.interrupt.take().is_some_and(|n| n.until > now) {
+        if self.interrupt.take().is_some_and(|until| until > now) {
             return Action::Quit;
         }
-        self.interrupt = Some(Notice {
-            text: "再按 Ctrl+C 停止并退出".into(),
-            color: GOLD,
-            until: now + Duration::from_secs(2),
-        });
-        self.selection()
-            .map_or(Action::None, |s| Action::Copy(s.to_owned()))
+        self.interrupt = Some(now + Duration::from_secs(2));
+        self.copy()
     }
 
     pub fn update(&mut self, update: Update) {
         match update {
             Update::Current(current) => {
+                if self.approvals.sync(&current.approvals) {
+                    self.mouse = Mouse::default();
+                }
                 let switched = self.current.id != current.id;
                 if switched {
                     self.restore_draft();
                     self.main = Transcript::default();
                     self.popup = None;
-                    self.focus = Focus::Input;
                     self.mouse = Mouse::default();
                 }
-                if switched || !Arc::ptr_eq(&current.view.nodes, &self.current.view.nodes) {
+                let changed =
+                    switched || !Arc::ptr_eq(&current.view.nodes, &self.current.view.nodes);
+                if changed {
                     self.sidebar.tree(&current.view, switched);
                 }
                 self.current = current;
+                if changed {
+                    self.refresh_usage();
+                }
                 self.main.dirty = true;
                 if let Some(popup) = &mut self.popup
                     && matches!(popup.kind, Dialog::Node(_))
@@ -141,15 +155,34 @@ impl App {
                     popup.transcript.dirty = true;
                 }
             }
+            Update::Edited(result) => self.edit_result(result),
             Update::Resources(catalog, change) => {
+                let lost = self.catalog.usable_llms() > 0 && catalog.usable_llms() == 0;
+                if self
+                    .management
+                    .as_ref()
+                    .is_some_and(|panel| panel.already_disabled(&catalog))
+                {
+                    self.management = None;
+                }
+                let scan_errors = !catalog.snapshot.diagnostics.is_empty()
+                    && catalog.snapshot.diagnostics != self.catalog.snapshot.diagnostics;
                 self.sidebar.modules(&catalog);
                 self.catalog = catalog;
+                self.refresh_usage();
                 if let Some(popup) = &mut self.popup {
                     popup.transcript.dirty = true;
                 }
                 if let Some(item) = change {
                     self.selection_notice(item);
-                } else if !self.current.id.is_empty() {
+                } else if lost {
+                    self.notice("资源已变更 · 无可用语言模型，可通过 /mods 恢复");
+                } else if scan_errors {
+                    self.notice(format!(
+                        "{} 项 Mod 加载失败 · F2 后按 D 查看诊断",
+                        self.catalog.snapshot.diagnostics.len()
+                    ));
+                } else if !self.current.id.is_empty() && self.notice.is_none() {
                     self.notice(format!(
                         "已重载 · {} 个 Mod，已启用 {} 个",
                         self.catalog.installed.len(),
@@ -158,7 +191,22 @@ impl App {
                 }
             }
             Update::Sessions(items) => self.open(Dialog::Sessions(items)),
-            Update::Notice(message) => self.feedback(message, RED),
+            Update::Notice(message) => {
+                self.approvals.retry();
+                self.feedback(message, RED);
+            }
+        }
+    }
+
+    fn refresh_usage(&mut self) {
+        let usage = UsageSummary::new(&self.current.view, &self.catalog);
+        if self.usage != usage {
+            self.usage = usage;
+            if let Some(popup) = &mut self.popup
+                && matches!(popup.kind, Dialog::Usage)
+            {
+                popup.transcript.dirty = true;
+            }
         }
     }
 
@@ -190,15 +238,19 @@ impl App {
         {
             self.main.toggle_tool_id(&tool.id);
             self.popup = None;
-            self.focus = Focus::Input;
             return Action::None;
         }
         let Some(request) = self.popup.as_ref().and_then(|p| p.action(&self.catalog)) else {
             return Action::None;
         };
+        if let Request::SetEnabled(item, false) = &request
+            && self.catalog.removes_last_llm(item)
+        {
+            self.management = Some(Management::disable(item.clone()));
+            return Action::None;
+        }
         if matches!(request, Request::Resume(_)) {
             self.popup = None;
-            self.focus = Focus::Input;
         }
         Action::Request(request)
     }
@@ -238,6 +290,14 @@ impl App {
     }
 
     pub fn event(&mut self, event: Event) -> Action {
+        if self.approvals.visible() && !matches!(&event, Event::Key(key) if is_interrupt(*key)) {
+            self.interrupt = None;
+            return self.approvals.event(event, &self.current.approvals);
+        }
+        if self.management.is_some() && !matches!(&event, Event::Key(key) if is_interrupt(*key)) {
+            self.interrupt = None;
+            return self.edit_event(event);
+        }
         match event {
             Event::Key(key) if is_interrupt(key) => {
                 if key.kind == KeyEventKind::Press {
