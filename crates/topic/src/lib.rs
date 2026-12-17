@@ -17,7 +17,5 @@ pub use management::{ModName, ModelKey, Modules, RuleExample};
 pub use runtime::{Runtime, RuntimeInfo};
 pub use source::{ModelInfo, TopicSnapshot};
 pub use storage::SessionInfo;
-pub use tools::{
-    ModelSelection, SessionKey, SessionMessage, SessionPage, SessionReport,
-};
+pub use tools::{ModelSelection, SessionKey, SessionMessage, SessionPage, SessionReport};
 pub use topic::{Scope, TopicHandle};

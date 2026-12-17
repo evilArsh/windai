@@ -14,3 +14,6 @@ reqwest = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+webpki-root-certs = "1"

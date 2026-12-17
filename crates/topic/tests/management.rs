@@ -56,12 +56,20 @@ fn draft() -> ModFiles {
         name: demo().name,
         revision: None,
         files: [
-            ("mod.json".into(), json!({"name":"demo","version":1}).to_string()),
-            ("models/example.json".into(), json!({
-                "adapter":"openai_completion","base_url":"https://example.invalid","api_key":"",
-                "models":[{"name":"chat"}]
-            }).to_string()),
-        ].into(),
+            (
+                "mod.json".into(),
+                json!({"name":"demo","version":1}).to_string(),
+            ),
+            (
+                "models/example.json".into(),
+                json!({
+                    "adapter":"openai_completion","base_url":"https://example.invalid","api_key":"",
+                    "models":[{"name":"chat"}]
+                })
+                .to_string(),
+            ),
+        ]
+        .into(),
     }
 }
 

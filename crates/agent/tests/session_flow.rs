@@ -122,6 +122,8 @@ async fn next_request(listener: &TcpListener) -> (TcpStream, Value) {
 
 async fn complete(mut socket: TcpStream, message: Value, reason: &str) {
     let body = json!({"id":"r", "created":1, "object":"chat.completion", "model":"chat",
+        "usage":{"prompt_tokens":20, "completion_tokens":4, "total_tokens":24,
+            "prompt_tokens_details":{"cached_tokens":7, "cache_write_tokens":2}},
         "choices":[{"index":0, "finish_reason":reason, "message":message}]})
     .to_string();
     let reply = format!(
@@ -375,13 +377,6 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
         .await;
     reopened.close().await;
     let records = Log::read(&path);
-    assert_eq!(
-        records
-            .iter()
-            .filter(|entry| matches!(entry.data, Kind::Select { .. }))
-            .count(),
-        1
-    );
     let nodes = fold(records);
     assert_eq!(nodes.len(), 2);
     let canonical = ["catalog", "demo", CATALOG_SERVER, "lookup"].join(SEPARATOR);
@@ -447,8 +442,7 @@ async fn cancelling_an_open_stream_preserves_the_aborted_turn_on_the_next_reques
         .until(|e| e.node == partial.node && matches!(e.data, Kind::Phase { to: Phase::Aborted }))
         .await;
     let interrupted = session.handle.node(partial.node).await.unwrap();
-    assert_eq!(interrupted.usage().model_calls, 1);
-    assert_eq!(interrupted.usage().net_tokens, Some(9));
+    assert!(interrupted.contexts().last().unwrap().meta.is_empty());
     let closed = timeout(WAIT, socket.read(&mut [0]))
         .await
         .expect("cancel closes the provider stream");
@@ -510,19 +504,8 @@ async fn cancelling_an_open_stream_preserves_the_aborted_turn_on_the_next_reques
     let entries = nodes[0].contexts().entries();
     assert_eq!(entries.len(), 4);
     assert_eq!(entries[1].stop_reason(), Some(StopReason::Aborted));
-    assert_eq!(
-        entries[1]
-            .message_data()
-            .unwrap()
-            .meta
-            .usage
-            .unwrap()
-            .output_tokens,
-        4
-    );
+    assert!(entries[1].message_data().unwrap().meta.is_empty());
     assert_eq!(entries[3].message_data().unwrap().meta.usage, None);
-    assert_eq!(nodes[0].usage().total_tokens, 12);
-    assert_eq!(nodes[0].usage().measured_calls, 1);
     assert_eq!(entries[1].parent_id.as_ref(), Some(&entries[0].id));
     assert_eq!(entries[3].parent_id.as_ref(), Some(&entries[2].id));
     assert_eq!(nodes[0].phase(), Phase::Done);
@@ -620,10 +603,12 @@ async fn node_tools_observe_trusted_session_pending_background_calls_and_actual_
         assert_eq!(items[0]["node_id"], 2);
     }
     assert_eq!(tool_reply(&next, "wait")["timed_out"], true);
-    assert_eq!(tool_reply(&next, "usage")["subtree"]["model_calls"], 1);
+    let usage = json!({"input_tokens":20, "output_tokens":4, "cached_input_tokens":7, "cache_write_tokens":2});
+    assert_eq!(tool_reply(&next, "usage"), usage);
     assert!(tool_reply(&next, "result")["outcome"].is_null());
     let catalog = tool_reply(&next, "models");
     assert_eq!(catalog["models"][0]["tool_name"], "chat");
+    assert_eq!(catalog["models"][0]["adapter"], "openai_completion");
     assert!(catalog["models"][0]["parameters"].is_object());
     assert!(!catalog.to_string().contains("local-test"));
 
@@ -631,6 +616,7 @@ async fn node_tools_observe_trusted_session_pending_background_calls_and_actual_
         node_call("stop", "cancel", json!({"node_id":2})),
         node_call("self", "cancel", json!({"node_id":1})),
         node_call("missing", "cancel", json!({"node_id":9876})),
+        node_call("latest", "usage", json!({})),
     ];
     complete(
         socket,
@@ -645,6 +631,7 @@ async fn node_tools_observe_trusted_session_pending_background_calls_and_actual_
     );
     assert_eq!(tool_reply(&next, "self")["status"], "forbidden");
     assert_eq!(tool_reply(&next, "missing")["status"], "not_found");
+    assert_eq!(tool_reply(&next, "latest"), usage);
     assert_eq!(
         handle.cancel(2).await.unwrap().status,
         CancelStatus::AlreadyFinished

@@ -262,6 +262,9 @@ impl Connection {
                 Ok(connection)
             }
             McpConfig::StreamableHttp { url } => {
+                #[cfg(target_os = "android")]
+                let transport = android_http_transport(url)?;
+                #[cfg(not(target_os = "android"))]
                 let transport = StreamableHttpClientTransport::from_uri(url.as_str());
                 handshake(transport, options).await
             }
@@ -410,6 +413,35 @@ impl ClientHandler for Notifications {
     ) {
         self.progress.handle_notification(params).await;
     }
+}
+
+#[cfg(target_os = "android")]
+fn android_http_transport(url: &str) -> Result<StreamableHttpClientTransport<reqwest::Client>> {
+    use reqwest::redirect::Policy;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+
+    // Preserve rmcp's redirect and pooling defaults when supplying our own TLS roots.
+    let redirects = Policy::custom(|attempt| {
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|url| url.origin() == attempt.url().origin());
+        if same_origin && matches!(attempt.status().as_u16(), 307 | 308) {
+            Policy::limited(10).redirect(attempt)
+        } else {
+            attempt.stop()
+        }
+    });
+    let client = utils::client::builder()
+        .and_then(|builder| {
+            builder
+                .pool_max_idle_per_host(0)
+                .redirect(redirects)
+                .build()
+        })
+        .map_err(|error| McpError::Connect(error.to_string()))?;
+    let config = StreamableHttpClientTransportConfig::with_uri(url);
+    Ok(StreamableHttpClientTransport::with_client(client, config))
 }
 
 async fn handshake<T, E, A>(transport: T, options: &McpOptions) -> Result<Arc<Connection>>

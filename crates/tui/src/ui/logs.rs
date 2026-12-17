@@ -1,6 +1,6 @@
 use super::layout::fit;
 use super::text::Document;
-use super::theme::{BG, GOLD, IRIS, MINT, MUTED, PANEL, RED, SKY, SURFACE, TEXT, fg};
+use super::theme::{BG, GOLD, IRIS, MINT, MUTED, PANEL, RED, SKY, TEXT, fg};
 use super::transcript::Pane;
 use crate::logging::{Entry, History};
 use ratatui::Frame;
@@ -25,13 +25,10 @@ pub fn bar(frame: &mut Frame, area: Rect, history: &History) {
     if area.is_empty() {
         return;
     }
-    let mut line = Line::from(vec![
-        Span::styled(" /logs ", fg(SKY).bg(SURFACE).bold()),
-        Span::styled(format!(" {}  ", history.level), fg(MUTED)),
-    ]);
-    if history.level == LevelFilter::OFF {
-        line.push_span(Span::styled("已停止接收 · /loglevel 调整", fg(GOLD)));
-    } else if let Some(entry) = history.entries.back() {
+    let mut line = Line::styled(" 日志 ", fg(MUTED).bg(PANEL));
+    if history.level != LevelFilter::OFF
+        && let Some(entry) = history.entries.back()
+    {
         let accent = color(entry.level);
         line.push_span(Span::styled(
             format!(" {} ", entry.level),
@@ -47,9 +44,9 @@ pub fn bar(frame: &mut Frame, area: Rect, history: &History) {
         let first = entry.message.lines().next().unwrap_or(&entry.target);
         line.push_span(Span::styled(format!(" {}", fit(first, room)), fg(TEXT)));
     } else {
-        line.push_span(Span::styled("等待运行日志", fg(MUTED)));
+        line.push_span(Span::raw(history.level.to_string()));
     }
-    frame.render_widget(line.style(fg(TEXT).bg(PANEL)), area);
+    frame.render_widget(line, area);
 }
 
 #[derive(Default)]
@@ -79,7 +76,6 @@ impl LogView {
         if live {
             self.shown.clone_from(history);
         }
-        // Keep the reader's snapshot intact until they return to the tail
         let retained = self.shown.entries.len().saturating_sub(added);
         if reflow || retained == 0 {
             pane.doc = Document::new(width);

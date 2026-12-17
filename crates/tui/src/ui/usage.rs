@@ -1,177 +1,131 @@
 use super::layout::Screen;
 use super::text::Document;
-use super::theme::{GOLD, MINT, MUTED, SKY, TEXT, fg};
+use super::theme::{MINT, MUTED, SKY, TEXT, fg};
 use crate::backend::{Catalog, View};
-use agent::tree::TokenUsage;
+use agent::context::Kind;
+use ai::Usage;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-#[derive(Default, PartialEq)]
-pub(super) struct UsageSummary {
-    root: TokenUsage,
-    children: TokenUsage,
-    latest: Option<(u64, u64)>,
-    window: Option<u64>,
+fn latest(view: &View, catalog: &Catalog) -> Option<(Usage, Option<u64>)> {
+    let root = view.root()?;
+    let Kind::Message {
+        model,
+        adapter: Some(adapter),
+        data,
+        ..
+    } = &root.contexts().latest_reply(root.id())?.data
+    else {
+        return None;
+    };
+    let mut usage = data.meta.usage?;
+    if !adapter.is_llm() || usage.input_tokens < 0 || usage.output_tokens < 0 {
+        return None;
+    }
+    usage.cached_input_tokens = usage
+        .cached_input_tokens
+        .filter(|n| (0..=usage.input_tokens).contains(n));
+    let window = catalog
+        .snapshot
+        .models
+        .iter()
+        .find(|m| Some(&m.id) == model.as_ref() && m.adapter == *adapter)
+        .and_then(|m| m.context_window.as_deref())
+        .and_then(parse_window);
+    Some((usage, window))
 }
 
-impl UsageSummary {
-    pub(super) fn new(view: &View, catalog: &Catalog) -> Self {
-        let mut nodes = view.nodes.iter();
-        let children = TokenUsage::collect(nodes.clone().filter(|node| node.parent().is_some()));
-        let Some(root) = nodes.find(|node| node.parent().is_none()) else {
-            return Self {
-                children,
-                ..Self::default()
-            };
-        };
-        let window = root
-            .model()
-            .and_then(|id| {
-                catalog
-                    .snapshot
-                    .models
-                    .iter()
-                    .find(|m| &m.id == id && m.is_llm)
-            })
-            .and_then(|m| m.context_window.as_deref())
-            .and_then(parse_window);
-        let latest = root.model_replies().last().and_then(|entry| {
-            if entry
-                .model_run()
-                .is_some_and(|run| !run.is_llm || Some(&run.id) != root.model())
-            {
-                return None;
-            }
-            let usage = entry.message_data()?.meta.usage?;
-            Some((
-                usage.input_tokens.try_into().ok()?,
-                usage.output_tokens.try_into().ok()?,
-            ))
-        });
-        Self {
-            root: root.usage(),
-            children,
-            latest,
-            window,
-        }
+pub(super) fn draw(frame: &mut Frame, screen: &mut Screen, view: &View, catalog: &Catalog) {
+    if screen.main.height < 2 || !screen.menu.is_empty() {
+        return;
     }
-
-    pub(super) fn draw(&self, frame: &mut Frame, screen: &mut Screen) {
-        if self.root.measured_calls == 0 || screen.main.height < 2 || !screen.menu.is_empty() {
-            return;
-        }
-        screen.main.height -= 1;
-        let row = Rect::new(screen.main.x, screen.main.bottom(), screen.main.width, 1);
-        let total = if self.window.is_some() {
-            let prefix = if self.root.measured_calls != self.root.model_calls {
-                "≥"
-            } else {
-                ""
-            };
-            format!("Σ {prefix}{}", short(self.root.total_tokens))
+    let Some((usage, window)) = latest(view, catalog) else {
+        return;
+    };
+    screen.main.height -= 1;
+    let row = Rect::new(screen.main.x, screen.main.bottom(), screen.main.width, 1);
+    let input = usage.input_tokens as u64;
+    let output = usage.output_tokens as u64;
+    let total = input + output;
+    let label = if window.is_some() {
+        format!("本次 {}", short(total))
+    } else if let Some(reads) = usage.cached_input_tokens {
+        let net = total - reads as u64;
+        let label = format!("实际消耗 {net}");
+        if label.width() <= usize::from(row.width) {
+            label
         } else {
-            match self.root.net_tokens {
-                Some(net) => {
-                    let label = format!("实际消耗 {net}");
-                    if label.width() <= usize::from(row.width) {
-                        label
-                    } else {
-                        format!("实际消耗 {}", short(net))
-                    }
-                }
-                None => "实际消耗 —".into(),
-            }
-        };
-        let total = Span::styled(total, fg(MINT).bold().underlined());
-        let width = total.width().min(usize::from(row.width)) as u16;
-        screen.usage = Rect::new(row.right() - width, row.y, width, 1);
-        frame.render_widget(total, screen.usage);
-        let Some(window) = self.window else { return };
-        let (arrows, fill) = match self.latest {
-            Some((input, output)) => (
-                format!("↑{} ↓{}", short(input), short(output)),
-                format!("{:.0}%", (input + output) as f64 * 100.0 / window as f64),
-            ),
-            None => ("↑— ↓—".into(), "—".into()),
-        };
-        let mut line = Line::from(vec![
-            Span::styled(format!("{fill}/{}", short(window)), fg(SKY)),
-            Span::styled(" │ ", fg(MUTED)),
-        ]);
-        let available = usize::from(row.width - width);
-        if line.width() > available {
-            return;
+            format!("实际消耗 {}", short(net))
         }
-        let arrows = Span::styled(format!("{arrows} │ "), fg(MUTED));
-        if arrows.width() + line.width() <= available {
-            line.spans.insert(0, arrows);
-        }
-        frame.render_widget(
-            line.right_aligned(),
-            Rect {
-                width: row.width - width,
-                ..row
-            },
+    } else {
+        "实际消耗 —".into()
+    };
+    let label = Span::styled(label, fg(MINT).bold().underlined());
+    let width = label.width().min(usize::from(row.width)) as u16;
+    screen.usage = Rect::new(row.right() - width, row.y, width, 1);
+    frame.render_widget(label, screen.usage);
+    let Some(window) = window else { return };
+    let fill = total as f64 * 100.0 / window as f64;
+    let mut line = Line::from(vec![
+        Span::styled(format!("{fill:.0}%/{}", short(window)), fg(SKY)),
+        Span::styled(" │ ", fg(MUTED)),
+    ]);
+    let available = usize::from(row.width - width);
+    if line.width() > available {
+        return;
+    }
+    let arrows = Span::styled(
+        format!("↑{} ↓{} │ ", short(input), short(output)),
+        fg(MUTED),
+    );
+    if arrows.width() + line.width() <= available {
+        line.spans.insert(0, arrows);
+    }
+    frame.render_widget(
+        line.right_aligned(),
+        Rect {
+            width: row.width - width,
+            ..row
+        },
+    );
+}
+
+pub(super) fn details(doc: &mut Document, view: &View, catalog: &Catalog) {
+    doc.raw("主节点 · 最近一次请求", fg(MINT).bold());
+    let Some((usage, window)) = latest(view, catalog) else {
+        doc.raw("暂无有效计量", fg(MUTED));
+        return;
+    };
+    let input = usage.input_tokens as u64;
+    let output = usage.output_tokens as u64;
+    let total = input + output;
+    let reads = usage.cached_input_tokens.map(|n| n as u64);
+    let count = |n: Option<u64>| n.map_or_else(|| "—".into(), |v| v.to_string());
+    let rate = reads.filter(|_| input > 0).map_or_else(
+        || "—".into(),
+        |n| format!("{:.1}%", n as f64 * 100.0 / input as f64),
+    );
+    for (label, value) in [
+        ("总量", total.to_string()),
+        ("输入", input.to_string()),
+        ("缓存命中率", rate),
+        ("未缓存输入", count(reads.map(|n| input - n))),
+        ("缓存读取", count(reads)),
+        ("输出", output.to_string()),
+        ("实际消耗", count(reads.map(|n| total - n))),
+    ] {
+        doc.push(Line::from(vec![
+            Span::styled(format!("{label}  "), fg(MUTED)),
+            Span::styled(value, fg(TEXT)),
+        ]));
+    }
+    if let Some(window) = window {
+        doc.raw(
+            &format!("上下文剩余约 {} / {window}", window.saturating_sub(total)),
+            fg(SKY),
         );
-    }
-
-    pub(super) fn details(&self, doc: &mut Document) {
-        let root = &self.root;
-        doc.raw("主节点", fg(MINT).bold());
-        if root.measured_calls > 0 {
-            let count = |n: Option<u64>| n.map_or_else(|| "—".into(), |v| v.to_string());
-            let rate = root
-                .cache_hit_rate
-                .map_or_else(|| "—".into(), |r| format!("{:.1}%", r * 100.0));
-            for (label, value) in [
-                ("总量", root.total_tokens.to_string()),
-                ("缓存命中率", rate),
-                ("未缓存输入", count(root.uncached_input_tokens)),
-                ("缓存读取", count(root.cached_input_tokens)),
-                ("输出", root.output_tokens.to_string()),
-                ("实际消耗", count(root.net_tokens)),
-            ] {
-                doc.push(Line::from(vec![
-                    Span::styled(format!("{label}  "), fg(MUTED)),
-                    Span::styled(value, fg(TEXT)),
-                ]));
-            }
-            if let (Some((input, output)), Some(window)) = (self.latest, self.window) {
-                doc.raw(
-                    &format!(
-                        "上下文剩余约 {} / {window}",
-                        window.saturating_sub(input + output)
-                    ),
-                    fg(SKY),
-                );
-            }
-            if root.measured_calls != root.model_calls {
-                doc.raw("部分请求缺少有效计量，仅汇总已知用量", fg(GOLD));
-            } else if root.cached_input_tokens.is_none() {
-                doc.raw("缺少有效缓存读取量，无法计算实际消耗", fg(GOLD));
-            }
-        } else {
-            doc.raw("暂无有效计量", fg(MUTED));
-        }
-        doc.push("");
-        doc.raw("子模型合计", fg(MINT).bold());
-        let children = &self.children;
-        if children.measured_calls > 0 {
-            doc.raw(
-                &format!(
-                    "输入 {}    输出 {}",
-                    children.input_tokens, children.output_tokens
-                ),
-                fg(TEXT),
-            );
-        } else {
-            doc.raw("暂无有效计量", fg(MUTED));
-        }
-        if children.measured_calls != children.model_calls {
-            doc.raw("部分请求缺少有效计量，仅汇总已知用量", fg(GOLD));
-        }
     }
 }
 

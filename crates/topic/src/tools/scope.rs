@@ -84,7 +84,9 @@ impl Scope {
         self.handle()?.set_model_enabled(id, args.enabled).await
     }
 
-    #[tool(description = "List saved sessions of this topic with their open state and modification time. Use session_history to read messages.")]
+    #[tool(
+        description = "List saved sessions of this topic with their open state and modification time. Use session_history to read messages."
+    )]
     pub async fn sessions(&self) -> Result<Vec<SessionInfo>> {
         self.handle()?.list_sessions().await
     }

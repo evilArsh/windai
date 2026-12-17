@@ -10,9 +10,7 @@ mod fs;
 mod mcp;
 mod scope;
 mod skills;
-pub use scope::{
-    ModelSelection, SessionKey, SessionMessage, SessionPage, SessionReport,
-};
+pub use scope::{ModelSelection, SessionKey, SessionMessage, SessionPage, SessionReport};
 
 pub fn hosts(
     reader: Reader,

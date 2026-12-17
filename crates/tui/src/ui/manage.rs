@@ -1,25 +1,30 @@
+mod init;
+
 use super::dialog::Dialog;
 use super::input::Editor;
 use super::layout::{centered, fit, inset};
 use super::text::Document;
-use super::theme::{GOLD, LINE, MINT, MUTED, PANEL, RED, SKY, TEXT, fg};
+use super::theme::{GOLD, LINE, MINT, MUTED, PANEL, RED, TEXT, fg};
 use super::widgets::Buttons;
 use super::{Action, App};
 use crate::backend::{Catalog, EditReply, EditRequest, Request, Resource};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
-use module::{ModFiles, ModelRule};
+use init::Setup;
+use module::{ModFiles, ModelRule, valid_name};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
-use ratatui::text::{Line, Span};
+use ratatui::text::Span;
 use ratatui::widgets::{Block, BorderType, Clear};
 use serde_json::{Value, json};
 use topic::{ModName, ModelKey, RuleExample};
+use utils::name::is_file_component;
 
 enum Target {
     Loading,
     Name,
+    Init(Box<Setup>),
     Files(ModFiles),
     Rule(ModelRule),
     Disable(Resource),
@@ -71,11 +76,27 @@ fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 
+fn new_mod(name: &str, enabled: bool) -> ModFiles {
+    let mut manifest = json!({"name": name, "version": 1});
+    if enabled {
+        manifest["default_enabled"] = json!(true);
+    }
+    ModFiles {
+        name: name.to_owned(),
+        revision: None,
+        files: [("mod.json".to_owned(), pretty(&manifest))].into(),
+    }
+}
+
 impl Management {
-    fn new() -> Self {
+    fn new(target: Target) -> Self {
         Self {
-            target: Target::Name,
-            fields: vec![Field::new("Mod 名称", "")],
+            fields: if matches!(target, Target::Name) {
+                vec![Field::new("Mod 名称", "")]
+            } else {
+                Vec::new()
+            },
+            target,
             active: 0,
             filename: None,
             preview: None,
@@ -89,15 +110,29 @@ impl Management {
     }
 
     pub(super) fn disable(item: Resource) -> Self {
-        let body = format!(
-            "停用 {} 将移除本话题最后一个可用的语言模型。\n\n会话记录将保留。可通过 /mods 重新启用。",
-            item.label()
-        );
+        let name = match &item {
+            Resource::Mod(name) => name.clone(),
+            Resource::Model(id) => format!("{}/{}", id.source, id.name),
+        };
+        let body = format!("停用 {name} 后，本话题将没有可用语言模型。");
         Self {
-            target: Target::Disable(item),
             preview: Some(Preview::new(body)),
-            ..Self::new()
+            ..Self::new(Target::Disable(item))
         }
+    }
+
+    fn edit_files(&mut self, files: ModFiles) {
+        self.fields = files
+            .files
+            .iter()
+            .map(|(path, body)| Field::new(path, body))
+            .collect();
+        self.active = self
+            .fields
+            .iter()
+            .position(|f| f.path == "mod.json")
+            .unwrap_or(0);
+        self.target = Target::Files(files);
     }
 
     fn receive(&mut self, result: Result<EditReply, String>, catalog: &Catalog) {
@@ -113,23 +148,11 @@ impl Management {
                     buttons: None,
                 });
             }
-            Ok(EditReply::Files(files)) => {
-                self.fields = files
-                    .files
-                    .iter()
-                    .map(|(path, body)| Field::new(path, body))
-                    .collect();
-                self.active = self
-                    .fields
-                    .iter()
-                    .position(|f| f.path == "mod.json")
-                    .unwrap_or(0);
-                self.target = Target::Files(files);
-            }
+            Ok(EditReply::Files(files)) => self.edit_files(files),
             Ok(EditReply::Rule(rule)) => {
                 self.fields = vec![
                     Field::new(
-                        "规则 JSON · null 清除规则",
+                        "规则 JSON",
                         &pretty(rule.rule.as_ref().unwrap_or(&Value::Null)),
                     ),
                     Field::new(
@@ -140,8 +163,12 @@ impl Management {
                 self.target = Target::Rule(rule);
             }
             Ok(EditReply::Preview(report)) => {
+                if let Target::Init(form) = &self.target {
+                    self.preview = Some(Preview::new(form.summary()));
+                    return;
+                }
                 let mut body = format!(
-                    "{}  v{}   ·   校验通过\n\n变更文件\n{}\n\n模型    {}\n可用语言模型    {}\n\n修改共享文件会影响所有使用该 Mod 的话题。",
+                    "{}  v{}\n\n变更文件\n{}\n\n模型    {}\n可用语言模型    {}\n\n变更影响所有使用该 Mod 的话题。",
                     report.info.name,
                     report.info.version,
                     report.files.join("\n"),
@@ -158,18 +185,18 @@ impl Management {
                             .is_none_or(|m| m.enabled)
                     })
                 {
-                    body.insert_str(0, "注意 · 更新将移除当前话题最后一个可用的语言模型。\n\n");
+                    body.insert_str(0, "更新后，本话题将没有可用语言模型。\n\n");
                 }
                 self.preview = Some(Preview::new(body));
             }
             Ok(EditReply::PreviewRule(report)) => {
                 self.preview = Some(Preview::new(format!(
-                    "规则校验通过 · 保存后影响所有使用该模型的话题\n\n改写前\n{}\n\n改写后\n{}",
+                    "变更影响所有使用该模型的话题。\n\n改写前\n{}\n\n改写后\n{}",
                     pretty(&report.before),
                     pretty(&report.after)
                 )));
             }
-            Ok(EditReply::Saved(_)) => {}
+            Ok(EditReply::Saved | EditReply::EnableFailed(_)) => {}
         }
     }
 
@@ -179,14 +206,16 @@ impl Management {
         Action::Request(Request::Edit(Box::new(request)))
     }
 
-    fn operation(&self, save: bool) -> Result<EditRequest, String> {
+    fn operation(&mut self, save: bool) -> Result<EditRequest, String> {
         match &self.target {
-            Target::Name => {
-                let name = self.fields[0].input.value.trim().to_owned();
-                if name.is_empty() {
-                    return Err("请输入 Mod 名称".into());
-                }
-                Ok(EditRequest::Template(ModName { name }))
+            Target::Name => Err("缺少 Mod 名称".into()),
+            Target::Init(form) => {
+                let files = form.files()?;
+                Ok(if save {
+                    EditRequest::Initialize(files)
+                } else {
+                    EditRequest::Preview(files)
+                })
             }
             Target::Files(original) => {
                 let mut files = original.clone();
@@ -200,7 +229,7 @@ impl Management {
                     .map(|field| (field.path.clone(), field.input.value.clone()))
                     .collect();
                 if files.files.is_empty() {
-                    return Err("没有需要保存的修改".into());
+                    return Err("无变更".into());
                 }
                 Ok(if save {
                     EditRequest::Save(files)
@@ -210,13 +239,17 @@ impl Management {
             }
             Target::Rule(original) => {
                 let mut change = original.clone();
-                change.rule = serde_json::from_str(&self.fields[0].input.value)
-                    .map_err(|e| format!("规则格式错误 · {e}"))?;
+                let mut invalid = |index, error: serde_json::Error| {
+                    self.active = index;
+                    error.to_string()
+                };
+                change.rule =
+                    serde_json::from_str(&self.fields[0].input.value).map_err(|e| invalid(0, e))?;
                 if save {
                     return Ok(EditRequest::SaveRule(change));
                 }
-                let body = serde_json::from_str(&self.fields[1].input.value)
-                    .map_err(|e| format!("预演请求格式错误 · {e}"))?;
+                let body =
+                    serde_json::from_str(&self.fields[1].input.value).map_err(|e| invalid(1, e))?;
                 Ok(EditRequest::PreviewRule(RuleExample { change, body }))
             }
             Target::Loading => Err("正在读取".into()),
@@ -273,6 +306,16 @@ impl Management {
             return Some(Action::None);
         }
         self.error = None;
+        if let Target::Init(form) = &mut self.target {
+            if key.code == KeyCode::Esc {
+                return None;
+            }
+            return Some(if form.key(key) {
+                self.apply(false)
+            } else {
+                Action::None
+            });
+        }
         match key.code {
             KeyCode::F(1) if self.filename.is_none() => {
                 let spec = if matches!(self.target, Target::Rule(_)) {
@@ -294,8 +337,15 @@ impl Management {
                     self.filename = None;
                 }
             }
-            KeyCode::Enter if matches!(self.target, Target::Name) => {
-                return Some(self.apply(false));
+            KeyCode::Enter | KeyCode::Char('s')
+                if matches!(self.target, Target::Name) && (key.code == KeyCode::Enter || ctrl) =>
+            {
+                let name = self.fields[0].input.value.trim();
+                if !valid_name(name) || !is_file_component(name) {
+                    self.error = Some("无效的 Mod 名称".into());
+                } else {
+                    self.edit_files(new_mod(name, false));
+                }
             }
             KeyCode::Char('s') if ctrl && self.filename.is_none() => {
                 return Some(self.apply(false));
@@ -323,9 +373,21 @@ impl Management {
         }
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => return self.key(key),
-            Event::Paste(text) if self.preview.is_none() => self.input().insert(&text),
+            Event::Paste(text) if self.preview.is_none() => {
+                self.error = None;
+                if let Target::Init(form) = &mut self.target {
+                    form.paste(&text);
+                } else {
+                    self.input().insert(&text);
+                }
+            }
             Event::Mouse(mouse) => {
                 let Some(preview) = &mut self.preview else {
+                    if let Target::Init(form) = &mut self.target
+                        && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    {
+                        form.click(Position::new(mouse.column, mouse.row));
+                    }
                     return Some(Action::None);
                 };
                 match mouse.kind {
@@ -351,43 +413,31 @@ impl Management {
             94,
             if matches!(self.target, Target::Name | Target::Loading) && self.preview.is_none() {
                 9
+            } else if matches!(self.target, Target::Init(_)) {
+                14
             } else if matches!(self.target, Target::Disable(_)) {
-                12
+                7
             } else {
                 34
             },
         );
-        let (title, hint) = if self.preview.as_ref().is_some_and(|p| p.buttons.is_none()) {
-            let title = if matches!(self.target, Target::Rule(_)) {
-                "规则语法"
+        let title = if self.preview.as_ref().is_some_and(|p| p.buttons.is_none()) {
+            if matches!(self.target, Target::Rule(_)) {
+                "规则语法".to_owned()
             } else {
-                "Mod 格式"
-            };
-            (title.to_owned(), "↑ ↓ 滚动  PgUp PgDn 翻页  Esc 返回")
+                "Mod 格式".to_owned()
+            }
         } else if self.preview.is_some() {
-            ("确认变更".to_owned(), "← → 选择  Enter 确认  Esc 返回")
+            "确认变更".to_owned()
         } else if self.filename.is_some() {
-            ("新增文件 · 输入相对路径".into(), "Enter 添加  Esc 返回")
+            "新增文件".into()
         } else {
             match &self.target {
-                Target::Loading => ("读取配置".into(), ""),
-                Target::Name => ("创建 Mod".into(), "F1 格式  Enter 生成模板  Esc 返回"),
-                Target::Files(files) => (
-                    format!(
-                        "{} Mod · {}",
-                        if files.revision.is_none() {
-                            "新建"
-                        } else {
-                            "编辑"
-                        },
-                        files.name
-                    ),
-                    "F1 格式  Tab 切换文件  Ctrl+N 新增文件  Ctrl+S 校验和预览  Esc 关闭",
-                ),
-                Target::Rule(rule) => (
-                    format!("模型规则 · {}/{}", rule.source, rule.model),
-                    "F1 语法  Tab 切换样例  Ctrl+S 校验和预演  Esc 关闭",
-                ),
+                Target::Loading => "读取配置".into(),
+                Target::Name => "新建 Mod".into(),
+                Target::Init(_) => "配置语言模型".into(),
+                Target::Files(files) => format!("Mod · {}", files.name),
+                Target::Rule(rule) => format!("模型规则 · {}/{}", rule.source, rule.model),
                 Target::Disable(_) => return,
             }
         };
@@ -397,8 +447,7 @@ impl Management {
                 .border_type(BorderType::Rounded)
                 .border_style(fg(LINE))
                 .style(fg(TEXT).bg(PANEL))
-                .title(Span::styled(format!(" {title} "), fg(MINT).bold()))
-                .title_bottom(Line::styled(format!(" {hint} "), fg(SKY)).centered()),
+                .title(Span::styled(format!(" {title} "), fg(MINT).bold())),
             area,
         );
         let inner = inset(area, 2, 1);
@@ -422,9 +471,19 @@ impl Management {
             {
                 buttons.draw(frame, footer);
             }
-        } else {
+        } else if let Target::Init(form) = &mut self.target {
+            form.draw(
+                frame,
+                Rect {
+                    height: inner.height - 1,
+                    ..inner
+                },
+            );
+        } else if !self.fields.is_empty() {
             let label = if self.filename.is_some() {
                 "相对路径".to_owned()
+            } else if self.fields.len() == 1 {
+                self.fields[0].path.clone()
             } else {
                 format!(
                     "{} / {}   {}",
@@ -459,7 +518,11 @@ impl Management {
 
 impl App {
     pub(super) fn start_management(&mut self, create: bool) -> Action {
-        let mut editor = Management::new();
+        let mut editor = Management::new(if create {
+            Target::Name
+        } else {
+            Target::Loading
+        });
         let action = if create {
             Action::None
         } else {
@@ -471,7 +534,6 @@ impl App {
                 _ if let Dialog::Module(name) = &popup.kind => Resource::Mod(name.clone()),
                 _ => return Action::None,
             };
-            editor.target = Target::Loading;
             editor.submit(match selected {
                 Resource::Mod(name) => EditRequest::Read(ModName { name }),
                 Resource::Model(id) => EditRequest::Rule(ModelKey {
@@ -497,19 +559,15 @@ impl App {
     }
 
     pub(super) fn edit_result(&mut self, result: Result<EditReply, String>) {
-        if let Err(error) = &result
-            && self
-                .management
-                .as_ref()
-                .is_some_and(|editor| matches!(editor.target, Target::Loading))
-        {
-            self.management = None;
-            self.feedback(error.clone(), RED);
-        } else if let Ok(EditReply::Saved(message)) = result {
-            self.management = None;
-            self.feedback(message, MINT);
-        } else if let Some(editor) = &mut self.management {
-            editor.receive(result, &self.catalog);
+        let Some(editor) = &mut self.management else {
+            return;
+        };
+        match result {
+            Err(error) if matches!(editor.target, Target::Loading) => self.error(error),
+            Ok(EditReply::Saved) => self.feedback("已保存", MINT),
+            Ok(EditReply::EnableFailed(error)) => self.error(format!("已安装，启用失败 · {error}")),
+            result => return editor.receive(result, &self.catalog),
         }
+        self.management = None;
     }
 }

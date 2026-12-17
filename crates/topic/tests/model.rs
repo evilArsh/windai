@@ -1,6 +1,6 @@
 use agent::context::{Context, Kind, ModelId};
-use agent::tree::Phase;
-use ai::{Content, Message, Role};
+use agent::tree::{Node, Phase};
+use ai::{AdapterType, Content, Message, Role};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
@@ -112,6 +112,12 @@ fn chat(source: &str) -> ModelId {
     }
 }
 
+fn latest_model(node: &Node) -> Option<&ModelId> {
+    node.contexts()
+        .latest_reply(node.id())
+        .and_then(Context::model)
+}
+
 fn model_tools(body: &Value) -> Vec<&str> {
     body["tools"]
         .as_array()
@@ -147,7 +153,7 @@ async fn context_window_refreshes_in_the_topic_snapshot_and_stays_out_of_request
         app.rescan().await.unwrap();
         let snapshot = topic.snapshot().await.unwrap();
         assert_eq!(snapshot.models[0].id, chat("one"));
-        assert!(snapshot.models[0].is_llm);
+        assert_eq!(snapshot.models[0].adapter, AdapterType::OpenAICompletion);
         assert_eq!(snapshot.models[0].context_window.as_deref(), Some(expected));
     }
     let agent = topic.open_session("draft").await.unwrap();
@@ -166,7 +172,7 @@ async fn context_window_refreshes_in_the_topic_snapshot_and_stays_out_of_request
     fs::write(&path, provider.to_string()).unwrap();
     app.rescan().await.unwrap();
     let snapshot = topic.snapshot().await.unwrap();
-    assert!(!snapshot.models[0].is_llm);
+    assert_eq!(snapshot.models[0].adapter, AdapterType::DeepSeekOcr);
     assert!(snapshot.models[0].context_window.is_none());
     app.shutdown().await;
 }
@@ -346,7 +352,7 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
     let restored = topic.open_session("draft").await.expect("restore session");
     let nodes = restored.snapshot().await.expect("history");
     let root = nodes.iter().find(|node| node.id() == 1).expect("root");
-    assert_eq!(root.model().expect("model").source, "two");
+    assert_eq!(latest_model(root), Some(&chat("two")));
     let log = fs::read_to_string(dirs.session_file("work", "draft")).expect("read log");
     for secret in [
         "original-key",
@@ -595,7 +601,7 @@ async fn first_request_declares_all_enabled_models_and_never_changes_the_scope()
             let TopicEvent::Agent { context, .. } = events.recv().await.unwrap() else {
                 panic!("selecting a model must not trigger a resource change");
             };
-            if let Kind::Select { model } = &context.data {
+            if let Some(model) = context.model() {
                 return model.clone();
             }
         }
@@ -608,7 +614,10 @@ async fn first_request_declares_all_enabled_models_and_never_changes_the_scope()
     let topic = app.open_topic("work").await.unwrap();
     let restored = topic.open_session("a").await.unwrap();
     let sibling = topic.open_session("b").await.unwrap();
-    assert_eq!(restored.snapshot().await.unwrap()[0].model(), Some(&picked));
+    assert_eq!(
+        latest_model(&restored.snapshot().await.unwrap()[0]),
+        Some(&picked)
+    );
     let manual = if picked == chat("one") { "two" } else { "one" };
     let mut stream = topic.subscribe().await.unwrap();
     topic.set_models([chat(manual)].into()).await.unwrap();
@@ -626,17 +635,16 @@ async fn first_request_declares_all_enabled_models_and_never_changes_the_scope()
         Err(broadcast::error::TryRecvError::Empty)
     ));
     for handle in [&restored, &sibling] {
+        let mut events = handle.subscribe();
         handle.enqueue(None, task("manual")).await.unwrap();
         let (socket, body) = request(&listener, "private-key").await;
         assert_eq!(
             model_tools(&body),
             [format!("agent_m_{manual}_m_model_m_chat")]
         );
-        assert_eq!(
-            handle.snapshot().await.unwrap()[0].model(),
-            Some(&chat(manual))
-        );
         reply(socket, vec![]).await;
+        let response = event(&mut events, |entry| entry.model().is_some()).await;
+        assert_eq!(response.model(), Some(&chat(manual)));
     }
     app.shutdown().await;
 }
@@ -721,7 +729,7 @@ async fn disabling_all_models_blocks_execution_and_failed_writes_preserve_routin
     agent.enqueue(None, task("no fallback")).await.unwrap();
     let nodes = agent.snapshot().await.unwrap();
     assert!(nodes[0].phase().is_done());
-    assert!(nodes[0].model().is_none());
+    assert!(latest_model(&nodes[0]).is_none());
     assert!(
         nodes[0]
             .contexts()

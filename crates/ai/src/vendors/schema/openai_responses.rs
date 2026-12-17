@@ -573,11 +573,11 @@ pub struct ResponseInputFile {
 #[derive(Debug, Serialize, Clone)]
 #[serde(untagged)]
 pub enum InputContent {
-    ResponseInputText(ResponseInputText),
-    ResponseInputImage(ResponseInputImage),
-    ResponseInputFile(ResponseInputFile),
+    InputText(ResponseInputText),
+    InputImage(ResponseInputImage),
+    InputFile(ResponseInputFile),
     /// 回传 assistant 历史时使用的文本部分
-    ResponseOutputText(ResponseOutputText),
+    OutputText(ResponseOutputText),
 }
 
 #[derive(Debug, Deserialize, Clone)]

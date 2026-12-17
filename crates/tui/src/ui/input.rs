@@ -1,7 +1,7 @@
 use super::command::Command;
 use super::scroll::Scroll;
 use super::text::{Document, clean};
-use super::theme::{MUTED, TEXT, fg};
+use super::theme::{TEXT, fg};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -42,7 +42,8 @@ impl Editor {
             return None;
         }
         let (cmd, arg) = self.value.split_once(char::is_whitespace)?;
-        cmd.eq_ignore_ascii_case("/loglevel").then(|| arg.trim())
+        cmd.eq_ignore_ascii_case(Command::LogLevel.as_ref())
+            .then(|| arg.trim())
     }
 
     pub fn commands(&self) -> Vec<Command> {
@@ -96,7 +97,8 @@ impl Editor {
 
     pub fn show_levels(&mut self, level: LevelFilter) {
         *self = Self::default();
-        self.insert("/loglevel ");
+        self.insert(Command::LogLevel.as_ref());
+        self.insert(" ");
         self.choice = LEVELS
             .iter()
             .position(|item| *item == level)
@@ -121,6 +123,10 @@ impl Editor {
     pub fn selection(&self) -> Option<Range<usize>> {
         let a = self.anchor?;
         (a != self.cursor).then(|| a.min(self.cursor)..a.max(self.cursor))
+    }
+
+    pub fn selected(&self) -> Option<&str> {
+        self.value.get(self.selection()?)
     }
 
     pub fn select(&mut self, anchor: usize, cursor: usize) {
@@ -154,6 +160,30 @@ impl Editor {
                 .map_or(0, str::len)
     }
 
+    fn line_end(&self) -> usize {
+        self.value[self.cursor..]
+            .find('\n')
+            .map_or(self.value.len(), |i| i + self.cursor)
+    }
+
+    fn previous_word(&self) -> usize {
+        self.value[..self.cursor]
+            .grapheme_indices(true)
+            .rev()
+            .skip_while(|(_, g)| g.trim().is_empty())
+            .take_while(|(_, g)| !g.trim().is_empty())
+            .last()
+            .map_or(0, |(i, _)| i)
+    }
+
+    fn next_word(&self) -> usize {
+        self.value[self.cursor..]
+            .grapheme_indices(true)
+            .skip_while(|(_, g)| g.trim().is_empty())
+            .find(|(_, g)| g.trim().is_empty())
+            .map_or(self.value.len(), |(i, _)| i + self.cursor)
+    }
+
     pub fn insert(&mut self, text: &str) {
         let text = clean(text);
         let range = self.selection().unwrap_or(self.cursor..self.cursor);
@@ -167,20 +197,37 @@ impl Editor {
     pub fn key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        match key.code {
-            KeyCode::Char('a') if ctrl => self.select(0, self.value.len()),
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let code = match key.code {
+            KeyCode::Char('a') if ctrl => KeyCode::Home,
+            KeyCode::Char('e') if ctrl => KeyCode::End,
+            KeyCode::Char('b') if ctrl => KeyCode::Left,
+            KeyCode::Char('f') if ctrl => KeyCode::Right,
+            KeyCode::Char('p') if ctrl => KeyCode::Up,
+            KeyCode::Char('n') if ctrl => KeyCode::Down,
+            KeyCode::Char('h') if ctrl => KeyCode::Backspace,
+            KeyCode::Char('j') if ctrl => KeyCode::Enter,
+            code => code,
+        };
+        match code {
             KeyCode::Char('u') if ctrl => *self = Self::default(),
-            KeyCode::Enter | KeyCode::Char('j')
-                if ctrl || shift || key.modifiers.contains(KeyModifiers::ALT) =>
-            {
-                self.insert("\n")
+            KeyCode::Char('k' | 'w') if ctrl => {
+                if self.selection().is_none() {
+                    self.anchor = Some(if code == KeyCode::Char('w') {
+                        self.previous_word()
+                    } else {
+                        self.line_end().max(self.next())
+                    });
+                }
+                self.insert("");
             }
-            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                self.insert(&c.to_string())
-            }
+            KeyCode::Char('b') if alt => self.jump(self.previous_word(), shift),
+            KeyCode::Char('f') if alt => self.jump(self.next_word(), shift),
+            KeyCode::Enter if ctrl || shift || alt => self.insert("\n"),
+            KeyCode::Char(c) if !ctrl && !alt => self.insert(&c.to_string()),
             KeyCode::Backspace | KeyCode::Delete => {
                 if self.selection().is_none() {
-                    self.anchor = Some(if key.code == KeyCode::Backspace {
+                    self.anchor = Some(if code == KeyCode::Backspace {
                         self.previous()
                     } else {
                         self.next()
@@ -194,15 +241,10 @@ impl Editor {
                 self.value[..self.cursor].rfind('\n').map_or(0, |i| i + 1),
                 shift,
             ),
-            KeyCode::End => self.jump(
-                self.value[self.cursor..]
-                    .find('\n')
-                    .map_or(self.value.len(), |i| i + self.cursor),
-                shift,
-            ),
+            KeyCode::End => self.jump(self.line_end(), shift),
             KeyCode::Up | KeyCode::Down => {
                 let (row, col) = self.doc.position(self.cursor);
-                let next = if key.code == KeyCode::Up {
+                let next = if code == KeyCode::Up {
                     row.saturating_sub(1)
                 } else {
                     row + 1
@@ -235,7 +277,10 @@ impl Editor {
         let count = self.value.graphemes(true).count().min(width);
         frame.render_widget(Span::styled("•".repeat(count), fg(TEXT)), area);
         if focused {
-            let column = self.value[..self.cursor].graphemes(true).count().min(width - 1);
+            let column = self.value[..self.cursor]
+                .graphemes(true)
+                .count()
+                .min(width - 1);
             frame.set_cursor_position((area.x + column as u16, area.y));
         }
     }
@@ -251,9 +296,7 @@ impl Editor {
             self.reveal = false;
         }
         let top = self.scroll.top;
-        if self.value.is_empty() {
-            frame.render_widget(Span::styled("输入消息，或按 / 查看指令", fg(MUTED)), area);
-        } else {
+        if !self.value.is_empty() {
             self.doc.draw(frame, area, top, self.selection());
             self.scroll.draw(frame, area);
         }
@@ -297,5 +340,33 @@ mod tests {
         editor.insert("文");
         assert_eq!(editor.value, "one\n文");
         assert_eq!(editor.layout(3), 2);
+    }
+
+    #[test]
+    fn shell_editing_keys_respect_logical_lines_words_and_graphemes() {
+        let mut editor = Editor::default();
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        editor.insert("alpha β\n一二 👩‍💻三");
+        editor.layout(32);
+        editor.key(ctrl('a'));
+        editor.key(ctrl('p'));
+        assert_eq!(editor.cursor, 0);
+        editor.key(ctrl('n'));
+        assert_eq!(editor.cursor, "alpha β\n".len());
+        editor.key(alt('f'));
+        assert_eq!(editor.cursor, "alpha β\n一二".len());
+        editor.key(alt('b'));
+        editor.key(ctrl('w'));
+        assert_eq!(editor.value, "alpha 一二 👩‍💻三");
+        editor.key(alt('f'));
+        editor.key(ctrl('f'));
+        editor.key(ctrl('f'));
+        editor.key(ctrl('h'));
+        assert_eq!(editor.value, "alpha 一二 三");
+        editor.key(ctrl('k'));
+        assert_eq!(editor.value, "alpha 一二 ");
+        editor.key(ctrl('u'));
+        assert!(editor.value.is_empty());
     }
 }

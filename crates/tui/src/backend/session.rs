@@ -88,11 +88,11 @@ impl View {
         let caller = node.parent().and_then(|id| self.node(id));
         let request = caller.and_then(|parent| {
             parent.contexts().entries().iter().rev().find(|entry| {
-                entry.node == parent.id()
+                entry.node == parent.id() && entry.parent_id.as_deref() == node.anchor()
                     && entry.message_data().is_some_and(|message| {
-                        message.role.is_assistant() && message.content.iter().any(|part| {
-                        matches!(part, Content::ToolCallReq { call_id: id, .. } if id == call_id)
-                    })
+                        message.content.iter().any(|part| {
+                            matches!(part, Content::ToolCallReq { call_id: id, .. } if id == call_id)
+                        })
                     })
             })
         });
@@ -108,13 +108,9 @@ impl View {
                 call_id: call_id.into(),
             },
             path,
-            model: request
-                .and_then(Context::model_run)
-                .map(|run| &run.id)
-                .or_else(|| caller.and_then(Node::model))
-                .cloned(),
+            model: request.and_then(Context::model).cloned(),
             spawn: spawn.clone(),
-            at: request.map_or(0, |entry| entry.at),
+            at: node.created_at(),
         })
     }
 

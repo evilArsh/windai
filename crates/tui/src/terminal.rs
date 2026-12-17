@@ -4,10 +4,18 @@ use crate::backend::{Backend, Request, Update};
 use crate::logging::Logger;
 use crate::ui::{Action, App, is_interrupt};
 use crossterm::cursor::Show;
+#[cfg(windows)]
+use crossterm::event::EnableMouseCapture;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyEventKind, MouseEvent, MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, EventStream,
+    KeyEventKind, MouseEvent, MouseEventKind,
 };
+#[cfg(unix)]
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+#[cfg(unix)]
+use crossterm::style::Print;
 use crossterm::terminal::EndSynchronizedUpdate;
 use crossterm::{SynchronizedUpdate, execute};
 use futures::stream::FuturesUnordered;
@@ -15,23 +23,47 @@ use futures::{Stream, StreamExt};
 use ratatui::DefaultTerminal;
 use ratatui::text::Line;
 use std::collections::VecDeque;
-use std::io::{self, stdout};
+use std::io::{self, Write, stdout};
 use std::panic;
+use std::sync::Once;
 use std::time::Duration;
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
 
 struct Restore;
 
+#[cfg(unix)]
+const MOUSE_BUTTONS_AND_DRAG: &str = "\x1b[?1003l\x1b[?1002h\x1b[?1006h";
+
+fn enable_input(mut output: impl Write) -> io::Result<()> {
+    #[cfg(unix)]
+    execute!(
+        output,
+        Print(MOUSE_BUTTONS_AND_DRAG),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+        EnableBracketedPaste
+    )?;
+    #[cfg(windows)]
+    execute!(output, EnableMouseCapture, EnableBracketedPaste)?;
+    Ok(())
+}
+
 fn disable_input() {
-    let _ = execute!(
-        stdout(),
-        EndSynchronizedUpdate,
-        DisableMouseCapture,
-        DisableBracketedPaste,
-        Show
-    );
+    static DISABLE: Once = Once::new();
+    DISABLE.call_once(|| {
+        let _ = execute!(
+            stdout(),
+            EndSynchronizedUpdate,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            Show
+        );
+        #[cfg(unix)]
+        let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+    });
 }
 
 impl Drop for Restore {
@@ -47,21 +79,49 @@ pub enum Exit {
     Forced,
 }
 
+#[cfg(unix)]
+async fn exit_signal() -> io::Result<()> {
+    let mut hangup = signal(SignalKind::hangup())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut quit = signal(SignalKind::quit())?;
+    tokio::select! {
+        _ = hangup.recv() => (),
+        _ = interrupt.recv() => (),
+        _ = terminate.recv() => (),
+        _ = quit.recv() => (),
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn exit_signal() -> io::Result<()> {
+    tokio::signal::ctrl_c().await
+}
+
 pub async fn run(backend: Backend, logger: Logger) -> io::Result<Exit> {
+    let _restore = Restore;
+    let mut terminal = ratatui::try_init()?;
     let previous = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
         disable_input();
         previous(info);
     }));
-    let _restore = Restore;
-    let mut terminal = ratatui::try_init()?;
-    execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)?;
+    enable_input(stdout())?;
     let mut input = EventStream::new();
     let (requests, commands) = mpsc::channel(32);
     let (updates, events) = mpsc::channel(8);
     let worker = tokio::spawn(backend.run(commands, updates));
-    let result = run_app(&mut terminal, &mut input, requests, events, logger).await;
-    let wait = shutdown(worker, &mut input);
+    let result = tokio::select! {
+        result = run_app(&mut terminal, &mut input, requests, events, logger) => result,
+        signal = exit_signal() => signal,
+    };
+    let wait = async {
+        tokio::select! {
+            result = shutdown(worker, &mut input) => result,
+            signal = exit_signal() => signal.map(|()| Exit::Forced),
+        }
+    };
     tokio::pin!(wait);
     let exit = match timeout(Duration::from_millis(150), &mut wait).await {
         Ok(exit) => exit?,
@@ -70,7 +130,7 @@ pub async fn run(backend: Backend, logger: Logger) -> io::Result<Exit> {
                 let mut row = frame.area();
                 row.y += row.height / 2;
                 row.height = 1;
-                frame.render_widget(Line::from("正在退出 · Ctrl+C 强制退出").centered(), row);
+                frame.render_widget(Line::from("正在退出…").centered(), row);
             });
             wait.await?
         }
@@ -147,9 +207,8 @@ async fn run_app(
                         Action::LogLevel(level) => match logger.set_level(level) {
                             Ok(()) => {
                                 logger.refresh(&mut app.logs);
-                                app.notice(format!("运行日志等级已设为 {level}"));
                             }
-                            Err(error) => app.notice(format!("无法设置日志等级 · {error}")),
+                            Err(error) => app.error(error.to_string()),
                         },
                         Action::None if motion => {
                             scrolling = true;
@@ -166,8 +225,8 @@ async fn run_app(
                     continue;
                 }
                 Some(copied) = copies.next(), if !copies.is_empty() => match copied {
-                    Ok(message) => app.notice(message),
-                    Err(error) => app.notice(format!("复制失败 · {error}")),
+                    Ok(()) => continue,
+                    Err(error) => app.error(error.to_string()),
                 },
                 update = updates.recv() => {
                     let Some(update) = update else {return Err(io::Error::other("会话服务已关闭"))};

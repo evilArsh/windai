@@ -4,7 +4,6 @@ use super::scroll::{List, Scroll};
 use super::text::clean;
 use super::{Action, App, Request};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use unicode_segmentation::UnicodeSegmentation;
 
 fn navigation(code: KeyCode, height: usize) -> Option<isize> {
     let page = height.saturating_sub(1).max(1) as isize;
@@ -34,11 +33,12 @@ fn choose(list: &mut List, code: KeyCode) {
 impl App {
     fn selection(&self) -> Option<&str> {
         if let Some(popup) = &self.popup {
-            popup.transcript.pane.selected()
-        } else if let Some(range) = self.editor.selection() {
-            self.editor.value.get(range)
+            popup
+                .filter
+                .selected()
+                .or_else(|| popup.transcript.pane.selected())
         } else {
-            self.main.pane.selected()
+            self.editor.selected().or_else(|| self.main.pane.selected())
         }
     }
 
@@ -47,7 +47,7 @@ impl App {
             .map_or(Action::None, |s| Action::Copy(s.to_owned()))
     }
 
-    pub(super) fn navigate(&mut self, code: KeyCode) {
+    fn navigate(&mut self, code: KeyCode) {
         if let Some(popup) = &mut self.popup {
             if popup.is_list() {
                 choose(&mut popup.list, code);
@@ -67,7 +67,7 @@ impl App {
             && matches!(popup.kind, Dialog::Sessions(_))
             && self.draft.is_none()
         {
-            popup.filter.push_str(&clean(text).replace('\n', " "));
+            popup.filter.insert(&clean(text).replace('\n', " "));
             popup.list = List::default();
             return;
         }
@@ -93,7 +93,7 @@ impl App {
                 _ => return Action::None,
             };
             if !transcript.toggle_reasoning(&mut self.reasoning, None) {
-                self.notice("当前可见区域没有思考过程标题");
+                self.notice("没有可见的思考过程");
             }
             return Action::None;
         }
@@ -111,7 +111,7 @@ impl App {
                 if let Some(popup) = &mut self.popup
                     && matches!(popup.kind, Dialog::Sessions(_))
                 {
-                    popup.filter.push('/');
+                    popup.filter.insert("/");
                     popup.list = List::default();
                 } else {
                     self.popup = None;
@@ -179,6 +179,9 @@ impl App {
             return Action::None;
         };
         let tabs = popup.has_tabs();
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc if matches!(popup.kind, Dialog::Diagnostics) => self.open(Dialog::Manage),
             KeyCode::Esc => {
@@ -186,41 +189,53 @@ impl App {
                     self.popup = None;
                 }
             }
-            KeyCode::Enter if popup.is_list() => return self.popup_action(),
+            KeyCode::Enter if key.modifiers.is_empty() && popup.is_list() => {
+                return self.popup_action();
+            }
             KeyCode::Char(' ') if tabs && popup.is_list() => return self.popup_action(),
             KeyCode::Tab | KeyCode::Right if tabs => popup.change_tab(1),
             KeyCode::BackTab | KeyCode::Left if tabs => popup.change_tab(-1),
-            KeyCode::Char('d' | 'D') if matches!(popup.kind, Dialog::Manage) => {
+            KeyCode::Char('d' | 'D') if plain && matches!(popup.kind, Dialog::Manage) => {
                 self.open(Dialog::Diagnostics)
             }
-            KeyCode::Char('r' | 'R') if matches!(popup.kind, Dialog::Diagnostics) => {
+            KeyCode::Char('r' | 'R') if plain && matches!(popup.kind, Dialog::Diagnostics) => {
                 return Action::Request(Request::Reload);
             }
-            KeyCode::Char('n' | 'N') if matches!(popup.kind, Dialog::Manage) => {
+            KeyCode::Char('n' | 'N') if plain && matches!(popup.kind, Dialog::Manage) => {
                 return self.start_management(true);
             }
             KeyCode::Char('e' | 'E')
-                if matches!(popup.kind, Dialog::Manage | Dialog::Module(_)) =>
+                if plain && matches!(popup.kind, Dialog::Manage | Dialog::Module(_)) =>
             {
                 return self.start_management(false);
             }
-            KeyCode::Char(c) if matches!(popup.kind, Dialog::Sessions(_)) => {
-                if !key.modifiers.contains(KeyModifiers::CONTROL) {
-                    popup.filter.push(c);
-                    popup.list = List::default();
-                }
-            }
-            KeyCode::Backspace if matches!(popup.kind, Dialog::Sessions(_)) => {
-                if let Some((i, _)) = popup.filter.grapheme_indices(true).next_back() {
-                    popup.filter.truncate(i);
-                    popup.list = List::default();
-                }
-            }
+            KeyCode::Char('j')
+                if matches!(popup.kind, Dialog::Sessions(_))
+                    && key.modifiers.contains(KeyModifiers::CONTROL) => {}
             KeyCode::Char(_)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            | KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End
+                if matches!(popup.kind, Dialog::Sessions(_)) =>
             {
+                let len = popup.filter.value.len();
+                let selected = popup.filter.selection().is_some();
+                popup.filter.key(key);
+                if selected || popup.filter.value.len() != len {
+                    popup.list = List::default();
+                }
+            }
+            KeyCode::Enter
+                if key.modifiers.is_empty() || matches!(popup.kind, Dialog::Sessions(_)) => {}
+            KeyCode::Char(_)
+            | KeyCode::Enter
+            | KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::Left
+            | KeyCode::Right => {
                 self.popup = None;
                 self.editor.key(key);
             }

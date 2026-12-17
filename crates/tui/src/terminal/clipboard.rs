@@ -55,15 +55,14 @@ fn osc52(mut output: impl Write, text: &str) -> io::Result<()> {
     output.flush()
 }
 
-pub async fn copy(text: &str) -> io::Result<&'static str> {
+pub async fn copy(text: &str) -> io::Result<()> {
     if timeout(Duration::from_millis(600), native(text))
         .await
         .unwrap_or(false)
     {
-        Ok("已复制到系统剪贴板")
+        Ok(())
     } else {
-        osc52(stdout().lock(), text)?;
-        Ok("已向终端发送复制请求 · OSC 52")
+        osc52(stdout().lock(), text)
     }
 }
 

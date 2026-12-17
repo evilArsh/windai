@@ -1,5 +1,5 @@
 use super::{Job, TaskContext};
-use crate::context::Contexts;
+use crate::context::{Context, Contexts};
 use crate::error::{CoreError, Result};
 use crate::handler::Command;
 use crate::tools::ToolId;
@@ -180,9 +180,11 @@ impl Job for ToolCallJob {
         let result = self.call(&task, &event_tx).await;
         let event = match result {
             Ok(content) => Event::Completed {
-                node,
                 job,
-                result: Message::new(Role::Tool, vec![Content::new_tool_result(call_id, content)]),
+                result: Context::message(
+                    node,
+                    Message::new(Role::Tool, vec![Content::new_tool_result(call_id, content)]),
+                ),
                 plan: None,
             },
             Err(error) => {

@@ -19,6 +19,10 @@ log = { workspace = true }
 libc = { workspace = true }
 yaml-rust2 = { workspace = true }
 
+[target.'cfg(target_os = "android")'.dependencies]
+reqwest = { workspace = true }
+utils = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 async-trait = { workspace = true }

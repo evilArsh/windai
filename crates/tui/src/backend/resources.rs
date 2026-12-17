@@ -1,4 +1,4 @@
-use super::{Backend, Update};
+use super::{Backend, Refresh, Update};
 use agent::context::ModelId;
 use module::{ModInfo, ResourceInfo, ResourceKind};
 use topic::{Result, TopicSnapshot};
@@ -7,15 +7,6 @@ use topic::{Result, TopicSnapshot};
 pub enum Resource {
     Mod(String),
     Model(ModelId),
-}
-
-impl Resource {
-    pub fn label(&self) -> String {
-        match self {
-            Self::Mod(name) => format!("Mod {name}"),
-            Self::Model(id) => format!("模型 {}/{}", id.source, id.name),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -54,7 +45,7 @@ impl Catalog {
         self.snapshot
             .models
             .iter()
-            .filter(|m| m.is_llm && m.enabled && m.available)
+            .filter(|m| m.adapter.is_llm() && m.enabled && m.available)
             .count()
     }
 
@@ -72,7 +63,7 @@ impl Catalog {
                 .snapshot
                 .models
                 .iter()
-                .filter(|m| m.is_llm && m.enabled && m.available)
+                .filter(|m| m.adapter.is_llm() && m.enabled && m.available)
                 .all(|m| match item {
                     Resource::Mod(name) => &m.id.source == name,
                     Resource::Model(id) => &m.id == id,
@@ -92,7 +83,7 @@ impl Catalog {
 }
 
 impl Backend {
-    pub(super) async fn catalog(&self, change: Option<Resource>) -> Result<Update> {
+    pub(super) async fn catalog(&self, change: Refresh) -> Result<Update> {
         let snapshot = self.topic.snapshot().await?;
         let installed = snapshot.installed.iter().map(|m| m.name.clone()).collect();
         let catalog = Catalog {
@@ -105,35 +96,7 @@ impl Backend {
             usable_models = catalog.usable_models(),
             "Mod catalog refreshed"
         );
-        if let Some(item) = &change {
-            let enabled = catalog.selected(item);
-            match item {
-                Resource::Mod(name) => {
-                    tracing::info!(module = %name, enabled, "Mod selection changed")
-                }
-                Resource::Model(id) => tracing::info!(
-                    module = %id.source, model = %id.name, enabled, "Model selection changed"
-                ),
-            }
-        }
         Ok(Update::Resources(catalog, change))
-    }
-
-    pub(super) async fn set_enabled(&self, item: Resource, enabled: bool) -> Update {
-        let label = item.label();
-        let change = match &item {
-            Resource::Mod(name) if enabled => self.topic.enable_mod(name).await,
-            Resource::Mod(name) => self.topic.disable_mod(name).await,
-            Resource::Model(id) => self.topic.set_model_enabled(id.clone(), enabled).await,
-        };
-        let result = match change {
-            Ok(()) => self.catalog(Some(item)).await,
-            Err(error) => Err(error),
-        };
-        result.unwrap_or_else(|error| {
-            tracing::error!(resource = %label, %error, "Resource update failed");
-            Update::Notice(format!("更新 {label} 失败 · {error}"))
-        })
     }
 }
 
@@ -156,15 +119,14 @@ mod tests {
     }
 
     async fn toggle(app: &mut Backend, item: Resource, expected: bool) -> Catalog {
-        let label = item.label();
         let result = app
-            .request(Request::SetEnabled(item, expected))
+            .request(Request::SetEnabled(item.clone(), expected))
             .await
             .unwrap();
-        let Update::Resources(catalog, Some(changed)) = result else {
+        let Update::Resources(catalog, Refresh::Selection(changed)) = result else {
             panic!()
         };
-        assert_eq!(changed.label(), label);
+        assert_eq!(changed, item);
         assert_eq!(catalog.selected(&changed), expected);
         catalog
     }
@@ -205,25 +167,27 @@ mod tests {
             toggle(&mut app, model("two"), false).await.usable_models(),
             0
         );
-        let Update::Notice(error) = app
-            .request(Request::SetEnabled(model("one"), true))
-            .await
-            .unwrap()
+        let Err(topic::TopicError::UnknownModel(id)) =
+            app.request(Request::SetEnabled(model("one"), true)).await
         else {
-            panic!()
+            panic!("expected an unknown model error")
         };
-        assert!(error.contains("one/chat") && error.contains("unknown model"));
+        assert_eq!(Resource::Model(id), model("one"));
         let catalog = toggle(&mut app, Resource::Mod("one".into()), true).await;
         assert_eq!(catalog.snapshot.models.len(), 2);
         assert_eq!(catalog.usable_models(), 0);
         toggle(&mut app, model("one"), true).await;
-        let Update::Resources(catalog, None) = app.request(Request::Reload).await.unwrap() else {
+        let Update::Resources(catalog, Refresh::Reload) =
+            app.request(Request::Reload).await.unwrap()
+        else {
             panic!()
         };
         assert_eq!(catalog.usable_models(), 1);
         app.allocator.shutdown().await;
         let reopened = open().await.unwrap();
-        let Update::Resources(catalog, None) = reopened.catalog(None).await.unwrap() else {
+        let Update::Resources(catalog, Refresh::Sync) =
+            reopened.catalog(Refresh::Sync).await.unwrap()
+        else {
             panic!()
         };
         assert!(catalog.selected(&model("one")));
@@ -249,7 +213,9 @@ mod tests {
             .unwrap();
         let item = || Resource::Mod("demo".into());
         toggle(&mut app, item(), false).await;
-        let Update::Resources(catalog, None) = app.request(Request::Reload).await.unwrap() else {
+        let Update::Resources(catalog, Refresh::Reload) =
+            app.request(Request::Reload).await.unwrap()
+        else {
             panic!()
         };
         assert!(!catalog.selected(&item()));
@@ -279,6 +245,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resource_failure_reaches_the_ui_as_the_original_error() {
+        let tmp = TempDir::new().unwrap();
+        let dirs = AppDirs::under(tmp.path().join("data"));
+        let backend = Backend::open(dirs, tmp.path(), NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        let (tx, requests) = tokio::sync::mpsc::channel(1);
+        let (updates, mut rx) = tokio::sync::mpsc::channel(4);
+        let Resource::Model(id) = model("missing") else {
+            unreachable!()
+        };
+        let expected = topic::TopicError::UnknownModel(id.clone()).to_string();
+        tx.send(Request::SetEnabled(Resource::Model(id), true))
+            .await
+            .unwrap();
+        drop(tx);
+        backend.run(requests, updates).await;
+        while let Some(update) = rx.recv().await {
+            if let Update::Notice(message) = update {
+                assert_eq!(message, expected);
+                return;
+            }
+        }
+        panic!("expected an error notice");
+    }
+
+    #[tokio::test]
     async fn idle_ui_receives_external_install_update_and_topic_selection_changes() {
         use std::time::Duration;
         use tokio::sync::mpsc;
@@ -287,7 +280,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     match rx.recv().await.unwrap() {
-                        Update::Resources(catalog, None) if predicate(&catalog) => break,
+                        Update::Resources(catalog, Refresh::Sync) if predicate(&catalog) => break,
                         Update::Notice(text) => panic!("{text}"),
                         _ => (),
                     }

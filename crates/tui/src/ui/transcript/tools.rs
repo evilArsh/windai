@@ -1,7 +1,8 @@
 use super::{Transcript, pretty, render_part};
 use crate::ui::layout::fit;
 use crate::ui::text::Document;
-use crate::ui::theme::{IRIS, MUTED, RED, SKY, fg};
+use crate::ui::theme::{IRIS, MUTED, RED, fg};
+use crate::ui::tool_name;
 use agent::context::{Context, StopReason};
 use ai::{Content, Role};
 use ratatui::text::{Line, Span};
@@ -25,11 +26,7 @@ pub struct ToolItem {
 
 impl ToolItem {
     pub fn header(&self, width: usize) -> Line<'static> {
-        let (marker, action) = if self.expanded {
-            ("▾ ", " 收起")
-        } else {
-            ("▸ ", " 展开")
-        };
+        let marker = if self.expanded { "▾ " } else { "▸ " };
         let label = match (self.aborted, width >= 32) {
             (true, true) => "已中止 ",
             (true, false) => "×",
@@ -37,14 +34,12 @@ impl ToolItem {
             (false, false) => "",
         };
         let number = format!("#{} ", self.number);
-        let room =
-            width.saturating_sub(marker.width() + action.width() + label.width() + number.width());
+        let room = width.saturating_sub(marker.width() + label.width() + number.width());
         Line::from(vec![
             Span::styled(marker, fg(IRIS).bold()),
             Span::styled(label, fg(if self.aborted { RED } else { MUTED })),
             Span::styled(number, fg(MUTED)),
             Span::styled(fit(&self.name, room), fg(IRIS)),
-            Span::styled(action, fg(SKY)),
         ])
     }
 
@@ -78,7 +73,7 @@ impl Tools {
                             call_id, call_name, ..
                         } = part
                         {
-                            self.requests.insert(call_id.clone(), call_name.clone());
+                            self.requests.insert(call_id.clone(), tool_name(call_name));
                         }
                     }
                 }

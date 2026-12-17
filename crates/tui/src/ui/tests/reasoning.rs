@@ -48,15 +48,17 @@ fn reasoning_is_independent_per_block_and_remains_open_when_the_stream_finishes(
     draw(&mut app, 100, 24);
     assert!(app.main.pane.doc.text().contains("思路延续"));
     tree.reduce(event::Event::Completed {
-        node: 1,
         job: 1,
-        result: Message::new(
-            Role::Assistant,
-            vec![
-                reasoning("思路延续至终值"),
-                Content::new_text("正式回答"),
-                reasoning("另一段思考"),
-            ],
+        result: Context::message(
+            1,
+            Message::new(
+                Role::Assistant,
+                vec![
+                    reasoning("思路延续至终值"),
+                    Content::new_text("正式回答"),
+                    reasoning("另一段思考"),
+                ],
+            ),
         ),
         plan: None,
     });
@@ -97,11 +99,13 @@ fn child_popup_can_expand_streamed_reasoning_and_keep_it_across_reopening() {
             .contains("子节点推理")
     );
     tree.reduce(event::Event::Completed {
-        node: 2,
         job: 2,
-        result: Message::new(
-            Role::Assistant,
-            vec![reasoning("子节点推理"), Content::new_text("结果")],
+        result: Context::message(
+            2,
+            Message::new(
+                Role::Assistant,
+                vec![reasoning("子节点推理"), Content::new_text("结果")],
+            ),
         ),
         plan: None,
     });
@@ -169,14 +173,16 @@ fn toggling_one_reply_reuses_the_other_reasoning_headers_and_markdown() {
             });
         }
         tree.reduce(event::Event::Completed {
-            node: 1,
             job,
-            result: Message::new(
-                Role::Assistant,
-                vec![
-                    reasoning(&format!("推理 {job}")),
-                    Content::new_text("**正文**"),
-                ],
+            result: Context::message(
+                1,
+                Message::new(
+                    Role::Assistant,
+                    vec![
+                        reasoning(&format!("推理 {job}")),
+                        Content::new_text("**正文**"),
+                    ],
+                ),
             ),
             plan: None,
         });

@@ -52,10 +52,12 @@ impl From<SessionInfo> for SessionRow {
         for entry in Log::iter(&info.path) {
             match entry.data {
                 Kind::Spawn { parent: None, .. } => root = Some(entry.node),
-                Kind::Message { data, prompt_parts, .. }
-                    if Some(entry.node) == root && data.role.is_user() =>
-                {
-                    title = data.content.iter()
+                Kind::Message {
+                    data, prompt_parts, ..
+                } if Some(entry.node) == root && data.role.is_user() => {
+                    title = data
+                        .content
+                        .iter()
                         .skip(prompt_parts.unwrap_or_default())
                         .find_map(|part| match part {
                             Content::Text { content } => content.trim().lines().next(),
@@ -77,10 +79,17 @@ impl From<SessionInfo> for SessionRow {
 
 pub enum Update {
     Current(Current),
-    Resources(Catalog, Option<Resource>),
+    Resources(Catalog, Refresh),
     Sessions(Vec<SessionRow>),
     Notice(String),
     Edited(std::result::Result<EditReply, String>),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Refresh {
+    Sync,
+    Reload,
+    Selection(Resource),
 }
 
 #[derive(Default)]
@@ -113,7 +122,6 @@ impl Backend {
         })?;
         let hash = Sha256::digest(work.as_os_str().as_encoded_bytes());
         let id = nanoid::nanoid!(21, &nanoid::alphabet::SAFE, |size| hash[..size].to_vec());
-        tracing::info!(mods = %dirs.mods_root().display(), workspace = %work.display(), "Opening workspace");
         let mut allocator = Allocator::open(dirs.clone(), Default::default())?;
         let topic = match allocator.open_topic(&id).await {
             Err(TopicError::Io { path, source })
@@ -129,6 +137,7 @@ impl Backend {
                 reason: "the topic belongs to another workspace".into(),
             });
         }
+        tracing::info!(mods = %dirs.mods_root().display(), workspace = %work.display(), "Workspace opened");
         let cache = Cache::new(limit, session_id());
         Ok(Self {
             allocator,
@@ -176,13 +185,14 @@ impl Backend {
             }
             Request::List => {
                 let sessions = self.topic.list_sessions().await?;
-                let rows = spawn_blocking(move || sessions.into_iter().map(SessionRow::from).collect()).await?;
+                let rows =
+                    spawn_blocking(move || sessions.into_iter().map(SessionRow::from).collect())
+                        .await?;
                 return Ok(Update::Sessions(rows));
             }
             Request::Reload => {
-                tracing::info!("Reloading Mods");
                 self.allocator.rescan().await?;
-                return self.catalog(None).await;
+                return self.catalog(Refresh::Reload).await;
             }
             Request::Edit(operation) => {
                 let reply = operation
@@ -191,7 +201,16 @@ impl Backend {
                     .map_err(|e| e.to_string());
                 return Ok(Update::Edited(reply));
             }
-            Request::SetEnabled(item, enabled) => return Ok(self.set_enabled(item, enabled).await),
+            Request::SetEnabled(item, enabled) => {
+                match &item {
+                    Resource::Mod(name) if enabled => self.topic.enable_mod(name).await?,
+                    Resource::Mod(name) => self.topic.disable_mod(name).await?,
+                    Resource::Model(id) => {
+                        self.topic.set_model_enabled(id.clone(), enabled).await?
+                    }
+                }
+                return self.catalog(Refresh::Selection(item)).await;
+            }
             Request::Send(text) => {
                 tracing::trace!(session = %self.cache.current, "Enqueuing task");
                 self.cache
@@ -232,8 +251,9 @@ impl Backend {
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let notify = |result: Result<Update>| {
             updates.send(result.unwrap_or_else(|e| {
-                tracing::error!(error = %e, "Session operation failed");
-                Update::Notice(e.to_string())
+                let message = e.to_string();
+                tracing::error!("{message}");
+                Update::Notice(message)
             }))
         };
         let mut changes = self.allocator.subscribe_catalog();
@@ -248,7 +268,7 @@ impl Backend {
             let _ = notify(Err(error)).await;
             return;
         }
-        if notify(self.catalog(None).await).await.is_err()
+        if notify(self.catalog(Refresh::Sync).await).await.is_err()
             || notify(Ok(self.current())).await.is_err()
         {
             return;
@@ -261,10 +281,10 @@ impl Backend {
                 },
                 revision = changes.changed() => {
                     if revision.is_err() { break; }
-                    self.catalog(None).await
+                    self.catalog(Refresh::Sync).await
                 }
                 event = events.recv() => match event {
-                    Ok(TopicEvent::ResourcesChanged) => self.catalog(None).await,
+                    Ok(TopicEvent::ResourcesChanged) => self.catalog(Refresh::Sync).await,
                     Ok(TopicEvent::SessionClosed { session_id }) => {
                         if !self.cache.forget(&session_id) { continue; }
                         Ok(self.current())
@@ -275,7 +295,7 @@ impl Backend {
                     Err(RecvError::Lagged(_)) => {
                         let synced = self.cache.resync(&self.topic).await.map(|_| self.current());
                         if notify(synced).await.is_err() { break; }
-                        self.catalog(None).await
+                        self.catalog(Refresh::Sync).await
                     }
                     Err(RecvError::Closed) => break,
                     _ => continue,
@@ -297,9 +317,10 @@ impl Backend {
 
 #[cfg(test)]
 mod tests {
-    use super::{Backend, Current, Request, Resource, Update};
-    use agent::context::ModelId;
-    use ai::Content;
+    use super::{Backend, Current, Request, Resource, SessionRow, Update};
+    use agent::context::{Context, Kind, ModelId};
+    use agent::log::Log;
+    use ai::{Content, Message, Role};
     use serde_json::{Value, json};
     use std::fs;
     use std::net::Ipv4Addr;
@@ -310,7 +331,58 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::mpsc::{self, Receiver};
     use tokio::time::timeout;
+    use topic::{SessionInfo, TopicHandle};
     use utils::dirs::AppDirs;
+
+    #[test]
+    fn session_titles_use_the_first_root_input_and_exclude_merged_prompts() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("title.jsonl");
+        let mut log = Log::open(&path);
+        let row = || {
+            SessionRow::from(SessionInfo {
+                id: "title".to_owned(),
+                open: false,
+                modified_ms: 42,
+                path: path.clone(),
+            })
+        };
+        log.append(&Context::spawn(8, None, None)).unwrap();
+        log.append(&Context::message(
+            8,
+            Message::new(Role::System, vec![Content::new_text("x".repeat(100_000))]),
+        ))
+        .unwrap();
+        log.append(&Context::spawn(9, Some(8), None)).unwrap();
+        log.append(&Context::message(
+            9,
+            Message::new(Role::User, vec![Content::new_text("child")]),
+        ))
+        .unwrap();
+        assert!(row().title.is_none());
+        let mut input = Context::message(
+            8,
+            Message::new(
+                Role::User,
+                vec![
+                    Content::new_text("updated prompt"),
+                    Content::new_image("image"),
+                    Content::new_text("  "),
+                    Content::new_text(format!("  \n  {}\nsecond line", "文".repeat(100))),
+                ],
+            ),
+        );
+        if let Kind::Message { prompt_parts, .. } = &mut input.data {
+            *prompt_parts = Some(1);
+        }
+        log.append(&input).unwrap();
+        log.append(&Context::message(
+            8,
+            Message::new(Role::User, vec![Content::new_text("later")]),
+        ))
+        .unwrap();
+        assert_eq!(row().title, Some("文".repeat(80)));
+    }
 
     #[tokio::test]
     async fn evicts_least_recently_used_agent_and_recovers_messages_in_the_same_workspace() {
@@ -320,7 +392,11 @@ mod tests {
         let mut app = open(tmp.path()).await.unwrap();
         let topic_id = app.topic.id().to_owned();
         assert_eq!(topic_id.len(), 21);
-        assert!(topic_id.chars().all(|c| nanoid::alphabet::SAFE.contains(&c)));
+        assert!(
+            topic_id
+                .chars()
+                .all(|c| nanoid::alphabet::SAFE.contains(&c))
+        );
         app.request(Request::New).await.unwrap();
         assert!(app.topic.list_sessions().await.unwrap().is_empty());
         let first = app.cache.current.clone();
@@ -514,7 +590,12 @@ mod tests {
                 socket.shutdown().await.unwrap();
                 let state = until(&mut rx, |s| {
                     s.view.root().is_some_and(|node| {
-                        node.phase().is_done() && node.model().is_some_and(|id| id.source == source)
+                        node.phase().is_done()
+                            && node
+                                .contexts()
+                                .latest_reply(node.id())
+                                .and_then(Context::model)
+                                .is_some_and(|id| id.source == source)
                     })
                 })
                 .await;
@@ -541,10 +622,6 @@ mod tests {
 
     #[tokio::test]
     async fn approvals_for_sessions_opened_outside_the_ui_stay_isolated() {
-        use agent::context::Kind;
-        use ai::{Message, Role};
-        use topic::TopicHandle;
-
         async fn suspend(topic: &TopicHandle, listener: &TcpListener, id: &str) {
             let handle = topic.open_session(id).await.unwrap();
             let mut events = handle.subscribe();
@@ -576,6 +653,7 @@ mod tests {
             let (updates, mut rx) = mpsc::channel(16);
             let worker = tokio::spawn(backend.run(requests, updates));
             let state = until(&mut rx, |s| s.approvals.len() == 1).await;
+            assert_eq!(state.approvals[0].model.as_ref().unwrap().source, "demo");
             let first = state.approvals[0].id.clone();
             assert_eq!(first.session, "first");
             assert_eq!(first.topic, topic.id());

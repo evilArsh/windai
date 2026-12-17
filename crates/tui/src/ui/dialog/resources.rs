@@ -15,22 +15,19 @@ fn checkbox(width: u16, name: &str, checked: bool, available: bool) -> Line<'sta
     } else {
         ("○", MUTED)
     };
-    let (status, accent) = if !available {
-        ("配置不可用", RED)
-    } else if checked {
-        ("已启用", MINT)
-    } else {
-        ("未启用", MUTED)
-    };
+    let status = if available { "" } else { "配置不可用" };
     let room = usize::from(width).saturating_sub(status.width() + 6);
     let name = fit(name, room);
-    let gap = " ".repeat(room.saturating_sub(name.width()) + 1);
-    Line::from(vec![
+    let mut line = Line::from(vec![
         Span::styled(format!(" {mark} "), fg(color)),
         Span::styled(name, fg(if checked { TEXT } else { MUTED })),
-        Span::raw(gap),
-        Span::styled(status, fg(accent)),
-    ])
+    ]);
+    if !available {
+        let gap = " ".repeat(usize::from(width).saturating_sub(line.width() + status.width() + 2));
+        line.push_span(Span::raw(gap));
+        line.push_span(Span::styled(status, fg(RED)));
+    }
+    line
 }
 
 impl Popup {
@@ -38,10 +35,7 @@ impl Popup {
         let area = self.body;
         if catalog.installed.is_empty() {
             self.list.update(0, area.height);
-            frame.render_widget(
-                Span::styled("尚未加载 Mod · F4 查看运行日志", fg(GOLD)),
-                area,
-            );
+            frame.render_widget(Span::styled("没有 Mod", fg(GOLD)), area);
             return;
         }
         draw_list(frame, area, &mut self.list, catalog.installed.len(), |i| {
@@ -69,7 +63,7 @@ impl Popup {
             .collect();
         if self.visible.is_empty() {
             self.list.update(0, self.body.height);
-            frame.render_widget(Span::styled("当前范围内没有模型", fg(GOLD)), self.body);
+            frame.render_widget(Span::styled("没有模型", fg(GOLD)), self.body);
             return;
         }
         let height = if self.body.height >= 6 {
@@ -96,21 +90,15 @@ impl Popup {
         }
         let model = &models[self.visible[self.list.selected]];
         let preview = Rect::new(area.x, area.bottom() + 1, area.width, height - 1);
-        let mut title = format!("{}/{}", model.id.source, model.id.name);
+        let mut text = Vec::new();
         if let Some(window) = &model.context_window {
-            title.push_str(&format!(" · 上下文 {}", clean(window)));
+            text.push(Line::styled(format!("上下文 {}", clean(window)), fg(SKY)));
         }
-        let description = if model.description.is_empty() {
-            "暂无描述".into()
-        } else {
-            clean(&model.description)
-        };
-        let mut text = vec![
-            Line::styled(fit(&title, area.width.into()), fg(SKY).bold()),
-            Line::styled(description, fg(MUTED)),
-        ];
         if let Some(reason) = &model.unavailable_reason {
             text.push(Line::styled(clean(reason), fg(RED)));
+        }
+        if !model.description.is_empty() {
+            text.push(Line::styled(clean(&model.description), fg(MUTED)));
         }
         frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), preview);
     }

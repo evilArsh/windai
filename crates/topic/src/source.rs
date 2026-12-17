@@ -8,6 +8,7 @@ use agent::context::{Contexts, ModelId};
 use agent::handler::{PreparedPrompt, TaskSource};
 use agent::router::Router;
 use agent::tools::ToolId;
+use ai::AdapterType;
 use mcp::{BUILTIN_SOURCE, McpEvent, RegistryHandle};
 use module::{Loaded, ModInfo, ResourceInfo, View};
 use serde::Serialize;
@@ -33,7 +34,7 @@ pub struct ModelInfo {
     #[serde(flatten)]
     pub id: ModelId,
     pub description: String,
-    pub is_llm: bool,
+    pub adapter: AdapterType,
     pub context_window: Option<String>,
     /// Whether the user has enabled this model in the topic.
     pub enabled: bool,
@@ -174,7 +175,7 @@ impl Source {
                     available: unavailable_reason.is_none(),
                     unavailable_reason,
                     description: model.description.clone(),
-                    is_llm: model.adapter.is_llm(),
+                    adapter: model.adapter,
                     context_window: model.context_window.clone(),
                     id,
                 }

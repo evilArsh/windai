@@ -2,6 +2,7 @@ mod pages;
 mod resources;
 
 use super::Notice;
+use super::input::Editor;
 use super::layout::{centered, fit, inset, session_label};
 use super::logs::LogView;
 use super::scroll::{List, Scroll};
@@ -9,7 +10,7 @@ use super::sidebar::{name, status};
 use super::text::Document;
 use super::theme::{BG, GOLD, LINE, MINT, MUTED, PANEL, SKY, SURFACE, TEXT, fg};
 use super::transcript::{DisplayOptions, ToolItem, Transcript};
-use super::usage::UsageSummary;
+use super::usage;
 use crate::backend::{Catalog, Current, Request, Resource, SessionRow};
 use crate::logging::History;
 use agent::tree::NodeId;
@@ -41,7 +42,7 @@ pub struct Popup {
     pub tabs: Vec<Rect>,
     pub list: List,
     pub transcript: Transcript,
-    pub filter: String,
+    pub filter: Editor,
     visible: Vec<usize>,
     tab: usize,
 }
@@ -59,7 +60,7 @@ impl Popup {
             tabs: Vec::new(),
             list: List::default(),
             transcript,
-            filter: String::new(),
+            filter: Editor::default(),
             visible: Vec::new(),
             tab: 0,
         }
@@ -171,65 +172,12 @@ impl Popup {
         );
     }
 
-    pub fn draw(
-        &mut self,
-        frame: &mut Frame,
-        current: &Current,
-        catalog: &Catalog,
-        options: DisplayOptions<'_>,
-        logs: &History,
-        usage: &UsageSummary,
-    ) {
-        let screen = frame.area();
-        let (title, hint) = match &self.kind {
-            Dialog::Module(name) => (
-                format!("◇ {name}"),
-                if self.models() {
-                    "Tab 切换   Enter 勾选   E 编辑规则"
-                } else {
-                    "Tab 切换资源   E 编辑 Mod"
-                },
-            ),
-            Dialog::Sessions(_) => (
-                format!("切换会话   / {}", self.filter),
-                "输入搜索   ↑↓ 选择   Enter 打开",
-            ),
-            Dialog::Manage => (
-                "管理 Mod 和模型".into(),
-                if self.models() {
-                    "Tab 切换   Enter 勾选   E 编辑规则"
-                } else {
-                    "Tab 切换   Enter 启停   N 新建   E 编辑   D 诊断"
-                },
-            ),
-            Dialog::Tools(_) => ("工具结果".into(), "↑↓ 选择   Enter 展开或收起"),
-            Dialog::Logs(view) => (
-                view.title(logs, &self.transcript.pane),
-                "↑↓ 滚动   End 跟随   Ctrl+C 复制",
-            ),
-            Dialog::Diagnostics => ("Mod 扫描诊断".into(), "↑↓ 滚动   R 重新扫描"),
-            Dialog::Help => ("使用帮助".into(), "↑↓ 滚动"),
-            Dialog::Usage => ("Token 用量".into(), "↑↓ 滚动"),
-            Dialog::Node(id) => {
-                let Some(node) = current.view.node(*id) else {
-                    return;
-                };
-                let hint = if node.phase().is_suspended() {
-                    "/approvals 查看审批"
-                } else {
-                    "/context 上下文   /cancel 中止"
-                };
-                (
-                    format!("#{id}  {}   {}", name(node), status(node.phase()).0),
-                    hint,
-                )
-            }
-        };
+    pub fn layout(&mut self, screen: Rect, input: Rect, catalog: &Catalog) {
         let list_height = |count: usize| (count.clamp(4, 32) as u16) + 4;
         let (width, height) = match &self.kind {
             Dialog::Node(_) | Dialog::Logs(_) => (110, 44),
             Dialog::Module(_) => (78, 21),
-            Dialog::Sessions(items) => (90, list_height(items.len())),
+            Dialog::Sessions(items) => (90, list_height(items.len()) + 1),
             Dialog::Tools(items) => (72, list_height(items.len())),
             Dialog::Manage => {
                 let count = if self.models() {
@@ -240,24 +188,56 @@ impl Popup {
                 (78, list_height(count) + 5)
             }
             Dialog::Diagnostics | Dialog::Help => (78, 28),
-            Dialog::Usage => (48, 19),
+            Dialog::Usage => (48, 14),
         };
+        let mut bounds = screen;
+        let above_input = input.y.saturating_sub(screen.y);
+        if !matches!(self.kind, Dialog::Sessions(_)) && above_input >= 8 {
+            bounds.height = above_input;
+        }
         self.area = centered(
-            screen,
+            bounds,
             screen.width.saturating_sub(6).min(width),
             screen.height.saturating_sub(4).min(height),
         );
         if self.area.width < 26 || self.area.height < 8 {
-            self.area = screen;
+            self.area = bounds;
         }
+    }
+
+    pub fn draw(
+        &mut self,
+        frame: &mut Frame,
+        current: &Current,
+        catalog: &Catalog,
+        options: DisplayOptions<'_>,
+        logs: &History,
+    ) {
+        let screen = frame.area();
+        let title = match &self.kind {
+            Dialog::Module(name) => format!("◇ {name}"),
+            Dialog::Sessions(_) => "切换会话".into(),
+            Dialog::Manage => "Mod 管理".into(),
+            Dialog::Tools(_) => "工具结果".into(),
+            Dialog::Logs(view) => view.title(logs, &self.transcript.pane),
+            Dialog::Diagnostics => "Mod 扫描诊断".into(),
+            Dialog::Help => "使用帮助".into(),
+            Dialog::Usage => "Token 用量".into(),
+            Dialog::Node(id) => {
+                let Some(node) = current.view.node(*id) else {
+                    return;
+                };
+                let (icon, phase, _) = status(node.phase());
+                format!("#{id}  {}   {icon} {phase}", name(node))
+            }
+        };
         let title = fit(&title, self.area.width.saturating_sub(8).into());
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .style(fg(TEXT).bg(PANEL))
             .border_style(fg(LINE))
             .title(Span::styled(format!(" {title} "), fg(MINT).bold()))
-            .title(Line::styled(" × ", fg(MUTED)).right_aligned())
-            .title_bottom(Line::styled(format!(" {hint}   Esc 返回 "), fg(SKY)).centered());
+            .title(Line::styled(" × ", fg(MUTED)).right_aligned());
         frame.buffer_mut().set_style(screen, Style::new().dim());
         frame.render_widget(Clear, self.area);
         frame.render_widget(block, self.area);
@@ -273,7 +253,17 @@ impl Popup {
         match &mut self.kind {
             Dialog::Logs(view) => view.sync(&mut self.transcript.pane, width, logs),
             Dialog::Sessions(items) => {
-                let filter = self.filter.to_lowercase();
+                let row = Rect {
+                    height: 1,
+                    ..self.body
+                };
+                frame.render_widget(Span::styled("搜索 ", fg(SKY)), row);
+                let input = Rect::new(row.x + 5, row.y, row.width.saturating_sub(5), 1);
+                self.filter.layout(input.width.saturating_sub(1));
+                self.filter.draw(frame, input, true);
+                self.body.y += 1;
+                self.body.height = self.body.height.saturating_sub(1);
+                let filter = self.filter.value.to_lowercase();
                 self.visible = items
                     .iter()
                     .enumerate()
@@ -346,7 +336,7 @@ impl Popup {
                             pages::module(&mut pane.doc, name, catalog, self.tab)
                         }
                         Dialog::Diagnostics => pages::diagnostics(&mut pane.doc, catalog),
-                        Dialog::Usage => usage.details(&mut pane.doc),
+                        Dialog::Usage => usage::details(&mut pane.doc, &current.view, catalog),
                         _ => pages::help(&mut pane.doc),
                     }
                 }

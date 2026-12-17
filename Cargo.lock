@@ -1614,6 +1614,7 @@ dependencies = [
  "futures",
  "libc",
  "log",
+ "reqwest",
  "rmcp",
  "schemars",
  "serde",
@@ -1622,6 +1623,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "utils",
  "yaml-rust2",
 ]
 
@@ -3359,6 +3361,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "url",
+ "webpki-root-certs",
 ]
 
 [[package]]

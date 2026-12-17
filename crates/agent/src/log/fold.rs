@@ -13,7 +13,7 @@ pub fn fold(entries: Vec<Context>) -> Vec<Node> {
                 if nodes.contains_key(&id) {
                     continue;
                 }
-                let mut node = Node::new(id, parent, Phase::Idle);
+                let mut node = Node::new(id, parent, Phase::Idle, entry.at);
                 if let Some(parent_id) = parent {
                     let Some(parent) = nodes.get_mut(&parent_id) else {
                         log::warn!("[log] spawn of node {id} without parent {parent_id}");
@@ -22,7 +22,6 @@ pub fn fold(entries: Vec<Context>) -> Vec<Node> {
                     node.set_anchor(entry.parent_id.filter(|id| anchors.contains(id)));
                     parent.push_child(id);
                 }
-                node.started_at_ms = entry.at;
                 node.set_spawn(data.map(consumed));
                 node.mark_started();
                 nodes.insert(id, node);
@@ -48,14 +47,6 @@ pub fn fold(entries: Vec<Context>) -> Vec<Node> {
                 let prefix = entries[..end].to_vec();
                 if let Some(node) = nodes.get_mut(&id) {
                     node.extend_contexts(prefix);
-                }
-            }
-            Kind::Select { model } => {
-                if let Some(node) = nodes.get_mut(&id)
-                    && let Some(tool) = ToolId::model(&model.source, &model.name).declared_name()
-                {
-                    node.set_tool(tool);
-                    node.set_model(model);
                 }
             }
             Kind::Prompt { .. } => {
@@ -105,12 +96,21 @@ fn consumed(mut spawn: Spawn) -> Spawn {
 }
 
 fn settle(node: &mut Node) {
+    if node.parent().is_none()
+        && let Some(model) = node
+            .contexts()
+            .latest_reply(node.id())
+            .and_then(Context::model)
+        && let Some(tool) = ToolId::model(&model.source, &model.name).declared_name()
+    {
+        node.set_tool(tool);
+    }
     node.restore_child_order();
     node.contexts_mut().backfill();
     let done = node
-        .contexts()
-        .last_message()
-        .is_some_and(|(message, reason)| reason != StopReason::Aborted && !message.role.is_user());
+        .task_output()
+        .and_then(Context::stop_reason)
+        .is_some_and(|reason| reason != StopReason::Aborted);
     node.set_phase(if done { Phase::Done } else { Phase::Aborted });
     node.set_delivered(true);
 }
@@ -214,12 +214,13 @@ mod tests {
     fn a_result_in_the_next_task_cannot_answer_the_previous_tasks_call() {
         let user = || Context::message(1, Message::new(Role::User, vec![]));
         let call = |task: &Context| {
-            let mut entry = Context::message(
+            let mut entry = Context::message_with(
                 1,
                 Message::new(
                     Role::Assistant,
                     vec![Content::new_tool_req("shared", "tool", None::<String>)],
                 ),
+                StopReason::ToolCalls,
             );
             entry.parent_id = Some(task.id.clone());
             entry
@@ -251,16 +252,18 @@ mod tests {
         assert_eq!(history[2].parent_id.as_deref(), Some(first.id.as_str()));
         assert_eq!(history[3].id, second.id);
         assert_eq!(history[5].id, result.id);
-        assert_eq!(nodes[0].phase(), Phase::Done);
+        assert_eq!(nodes[0].phase(), Phase::Aborted);
+        assert!(nodes[0].task_result().output.is_none());
     }
 
     #[test]
-    fn the_last_accepted_message_determines_phase_despite_later_prompt_or_events() {
+    fn only_a_terminal_assistant_reply_finishes_a_task() {
         for (role, reason, phase) in [
             (Role::User, StopReason::End, Phase::Aborted),
             (Role::Assistant, StopReason::End, Phase::Done),
             (Role::Assistant, StopReason::Aborted, Phase::Aborted),
-            (Role::Tool, StopReason::End, Phase::Done),
+            (Role::Assistant, StopReason::ToolCalls, Phase::Aborted),
+            (Role::Tool, StopReason::End, Phase::Aborted),
             (Role::Tool, StopReason::Aborted, Phase::Aborted),
         ] {
             let user = Context::message(1, Message::new(Role::User, vec![]));

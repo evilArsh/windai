@@ -23,7 +23,6 @@ pub enum Command {
     Resume,
     Reload,
     LogLevel,
-    #[strum(serialize = "loglevel")]
     SetLevel(LevelFilter),
     Cancel,
     Close,
@@ -52,7 +51,7 @@ impl Command {
 
     pub fn name(&self) -> Cow<'_, str> {
         match self {
-            Self::SetLevel(level) => format!("{} {level}", self.as_ref()).into(),
+            Self::SetLevel(level) => format!("{} {level}", Self::LogLevel.as_ref()).into(),
             _ => self.as_ref().into(),
         }
     }
@@ -60,14 +59,14 @@ impl Command {
     pub fn description(self, popup: bool) -> (&'static str, &'static str) {
         match self {
             Self::Help => ("使用帮助", "F1"),
-            Self::Init => ("选择提供商并配置语言模型", ""),
+            Self::Init => ("配置语言模型", ""),
             Self::Mods => ("管理 Mod 和模型", "F2"),
-            Self::Context => ("展开或折叠系统上下文", "F3"),
-            Self::Logs => ("查看运行日志", "F4"),
-            Self::Usage => ("查看主节点用量及子模型合计", ""),
-            Self::Sidebar => ("显示或隐藏侧栏", "F7"),
-            Self::Tools => ("展开或收起工具结果", ""),
-            Self::New => ("新建会话，原任务继续", ""),
+            Self::Context => ("展开或折叠系统上下文和资源更新", "F3"),
+            Self::Logs => ("运行日志", "F4"),
+            Self::Usage => ("主节点最近一次请求的用量", ""),
+            Self::Sidebar => ("切换侧栏", "F7"),
+            Self::Tools => ("工具结果", ""),
+            Self::New => ("新建会话", ""),
             Self::Resume => ("切换会话", ""),
             Self::Reload => ("重新扫描 Mod", ""),
             Self::LogLevel => ("设置日志等级", ""),
@@ -85,7 +84,7 @@ impl Command {
             Self::Cancel if popup => ("中止当前实例", "Ctrl+X"),
             Self::Cancel => ("中止当前任务", "Esc / Ctrl+X"),
             Self::Close => ("关闭弹窗", "Esc"),
-            Self::Open if popup => ("执行所选操作", "Enter"),
+            Self::Open if popup => ("执行列表选中项", "Enter"),
             Self::Open => ("打开所选实例", ""),
             Self::Quit => ("停止并退出", "Ctrl+D"),
         }
@@ -109,8 +108,7 @@ impl Command {
 impl App {
     pub(super) fn begin_command(&mut self) {
         if self.draft.is_some()
-            || (self.popup.is_none()
-                && (self.editor.value.is_empty() || !self.editor.at_start()))
+            || (self.popup.is_none() && (self.editor.value.is_empty() || !self.editor.at_start()))
         {
             return;
         }
@@ -135,7 +133,7 @@ impl App {
         if popup.is_list() {
             commands.push(Open);
         }
-        commands.extend([Help, Mods, Logs, Sidebar, Quit]);
+        commands.extend([Help, Init, Mods, Logs, Sidebar, Quit]);
         commands
     }
 
@@ -156,7 +154,7 @@ impl App {
             Command::Tools => {
                 let items = self.main.tool_items();
                 if items.is_empty() {
-                    self.notice("当前会话暂无工具结果");
+                    self.notice("没有工具结果");
                 } else {
                     self.open(Dialog::Tools(items));
                 }
@@ -175,14 +173,14 @@ impl App {
                 if let Some(node) = node.filter(|node| !node.phase().is_terminal()) {
                     return Action::Request(Request::Cancel(node.id()));
                 }
-                self.notice("没有正在运行的任务");
+                self.notice("没有运行中的任务");
             }
             Command::Close => self.popup = None,
             Command::Open if self.popup.is_some() => return self.popup_action(),
             Command::Open => {
                 self.activate(0);
                 if self.popup.is_none() {
-                    self.notice("当前面板暂无可打开的条目");
+                    self.notice("没有实例");
                 }
             }
             Command::Quit => return Action::Quit,

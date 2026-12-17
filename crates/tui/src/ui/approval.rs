@@ -139,7 +139,7 @@ impl Approvals {
         );
         let inner = inset(area, if area.width >= 40 { 3 } else { 1 }, 1);
         let body = Rect {
-            height: inner.height.saturating_sub(3),
+            height: inner.height.saturating_sub(2),
             ..inner
         };
         let width = body.width.saturating_sub(1);
@@ -147,22 +147,12 @@ impl Approvals {
             review.pane.doc = details(item, width);
         }
         review.pane.draw(frame, body);
-        let buttons = Rect::new(inner.x, inner.bottom() - 2, inner.width, 1);
-        review.buttons.draw(frame, buttons);
-        let hint = if review.submitted {
-            "正在提交决定…"
-        } else if inner.width < 40 {
-            "← →  Enter  Esc"
+        let buttons = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
+        if review.submitted {
+            frame.render_widget(Line::styled("提交中…", fg(MUTED)).centered(), buttons);
         } else {
-            "← → 选择   Enter 确认   Esc 稍后   ↑ ↓ 滚动"
-        };
-        frame.render_widget(
-            Line::styled(hint, fg(MUTED)).centered(),
-            Rect {
-                y: buttons.y + 1,
-                ..buttons
-            },
-        );
+            review.buttons.draw(frame, buttons);
+        }
     }
 }
 
@@ -210,12 +200,10 @@ fn details(item: &Approval, width: u16) -> Document {
             if id.source == BUILTIN_SOURCE {
                 field("工具", &name);
                 match name.as_str() {
-                    "mods/write_rule" => {
-                        field("影响范围", "修改共享模型规则，影响使用该模型的所有话题")
-                    }
-                    "mods/update" => field("影响范围", "修改共享文件，影响使用该 Mod 的所有话题"),
-                    "mods/install" => field("影响范围", "写入共享 Mod 目录"),
-                    _ if id.server_name == "topic" => field("作用范围", "当前话题"),
+                    "mods/write_rule" => field("影响范围", "使用该模型的所有话题"),
+                    "mods/update" => field("影响范围", "使用该 Mod 的所有话题"),
+                    "mods/install" => field("影响范围", "共享 Mod 目录"),
+                    _ if id.server_name == "topic" => field("影响范围", "当前话题"),
                     _ => (),
                 }
             } else {

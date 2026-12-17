@@ -1,4 +1,4 @@
-use ai::{Content, Delta, FunctionCall, Meta, Role, Usage};
+use ai::{Content, Delta, FunctionCall, Meta, Role};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::mem::{Discriminant, discriminant};
@@ -259,10 +259,6 @@ impl BlockAbsorb {
 
     pub fn blocks(self) -> Vec<Block> {
         self.blocks
-    }
-
-    pub fn usage(&self) -> Option<Usage> {
-        self.meta.usage
     }
 
     pub fn finish(self) -> Message {

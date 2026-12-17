@@ -93,33 +93,34 @@ impl Tree {
                 effects
             }
 
-            Event::Select { node, model } => {
-                let Some(current) = self.node_mut(node) else {
-                    return vec![];
-                };
-                if current.model() == Some(&model) || current.spawn().is_some_and(Spawn::is_call) {
-                    return vec![];
-                }
-                current.set_model(model.clone());
-                let mut context = Context::select(node, model);
-                context.parent_id = current.anchor().map(str::to_owned);
-                self.emit(context)
-            }
-
             Event::Completed {
-                node,
                 job,
                 mut result,
                 plan,
             } => {
+                let node = result.node;
                 if !self.accepts_job(node, job) {
                     return vec![];
                 }
-                result.role = Role::Assistant;
-                let Some(plan) = plan.filter(|plan| !plan.steps.is_empty()) else {
-                    return self.finish_node(node, result, StopReason::End);
+                let Kind::Message {
+                    data, stop_reason, ..
+                } = &mut result.data
+                else {
+                    return self.fail_node(node, "expected a message".into(), StopReason::Failed);
                 };
-                self.dispatch_plan(node, result, plan)
+                data.role = Role::Assistant;
+                let Some(plan) = plan.filter(|plan| !plan.steps.is_empty()) else {
+                    return self.finish_node(result);
+                };
+                *stop_reason = StopReason::ToolCalls;
+                let Some(names) = match_requests(data, &plan) else {
+                    return self.fail_node(
+                        node,
+                        "the result repeats a tool call ID".into(),
+                        StopReason::Failed,
+                    );
+                };
+                self.dispatch_plan(result, plan, names)
             }
 
             Event::Failed { node, job, error } => {
@@ -135,15 +136,6 @@ impl Tree {
                 self.fail_node(node, error, StopReason::Failed)
             }
 
-            Event::Usage { node, job, usage } => {
-                if self.accepts_job(node, job)
-                    && let Some(current) = self.node_mut(node)
-                    && current.active_model.is_some()
-                {
-                    current.active_usage = Some(usage);
-                }
-                vec![]
-            }
             Event::ToolDelta {
                 node,
                 job,
@@ -156,7 +148,7 @@ impl Tree {
                 vec![]
             }
             Event::Delta { node, job, delta } => {
-                if self.accepts_job(node, job) {
+                if self.accepts_job(node, job) && !delta.is_empty() {
                     self.publish(&Context::delta(node, delta));
                 }
                 vec![]
@@ -191,15 +183,14 @@ impl Tree {
         })
     }
 
-    fn dispatch_plan(&mut self, node: NodeId, result: Message, plan: Plan) -> Vec<Effect> {
-        let Some(mut approval_names) = match_requests(&result, &plan) else {
-            return self.fail_node(
-                node,
-                "the result repeats a tool call ID".into(),
-                StopReason::Failed,
-            );
-        };
-        let mut effects = self.emit(Context::message(node, result));
+    fn dispatch_plan(
+        &mut self,
+        result: Context,
+        plan: Plan,
+        mut approval_names: HashMap<String, String>,
+    ) -> Vec<Effect> {
+        let node = result.node;
+        let mut effects = self.emit(result);
         self.clear_job(node);
         self.set_phase(node, Phase::Awaiting);
         for step in plan.steps {
@@ -236,12 +227,12 @@ impl Tree {
         let mut effects = self.ensure_spawn(node);
         effects.extend(self.emit(Context::fault(node, &error)));
         let output = Message::new(Role::Assistant, vec![Content::new_text(error)]);
-        effects.extend(self.finish_node(node, output, reason));
+        effects.extend(self.finish_node(Context::message_with(node, output, reason)));
         effects
     }
 
-    fn finish_node(&mut self, node: NodeId, result: Message, reason: StopReason) -> Vec<Effect> {
-        let context = Context::message_with(node, result, reason);
+    fn finish_node(&mut self, context: Context) -> Vec<Effect> {
+        let node = context.node;
         let mut effects = self.emit(context);
         self.clear_job(node);
         self.set_phase(node, Phase::Done);
@@ -419,8 +410,6 @@ impl Tree {
     fn clear_job(&mut self, node: NodeId) {
         if let Some(current) = self.node_mut(node) {
             current.set_job(None);
-            current.active_model = None;
-            current.active_usage = None;
         }
     }
 
@@ -432,7 +421,7 @@ impl Tree {
             return vec![];
         }
         let mut context = Context::spawn(node, current.parent(), current.spawn().cloned());
-        context.at = current.started_at_ms();
+        context.at = current.created_at();
         // The parent may have started another turn while approval was pending
         context.parent_id = current.anchor().map(str::to_owned);
         let mut effects = self.emit(context);
@@ -514,12 +503,6 @@ impl Tree {
         if context.is_request_context()
             && let Some(node) = self.node_mut(context.node)
         {
-            if let Kind::Message { data, model, .. } = &mut context.data
-                && data.role.is_assistant()
-            {
-                *model = node.active_model.clone();
-                data.meta.usage = data.meta.usage.or(node.active_usage);
-            }
             node.push_context(context.clone());
         }
         self.publish(&context);
@@ -548,9 +531,15 @@ impl Tree {
         let Some(parent) = current.parent() else {
             return vec![];
         };
-        let Some((output, reason)) = current.contexts().last_message() else {
+        let Some(Kind::Message {
+            data: output,
+            stop_reason,
+            ..
+        }) = current.task_output().map(|entry| &entry.data)
+        else {
             return vec![];
         };
+        let reason = *stop_reason;
         let detached = current.spawn().is_some_and(Spawn::is_detached);
         let call = current.spawn().is_some_and(Spawn::is_call);
         let call_id = current

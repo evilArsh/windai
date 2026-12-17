@@ -19,8 +19,7 @@ const HELP: &str = "Windai · 终端会话
   --cache-size N    空闲会话缓存上限，默认为 10，也可设置 WIND_TUI_CACHE_SIZE
   -h, --help        显示帮助
 
-当前目录为工作空间。WIND_ROOT_DIR 指定数据目录，默认使用 ~/.windai。
-输入 / 查看指令和快捷键，/help 查看帮助，/init 配置语言模型，/mods 管理 Mod 和模型，/logs 查看运行日志。";
+当前目录为工作空间。WIND_ROOT_DIR 指定数据目录，默认使用 ~/.windai。";
 
 fn cache_limit(
     mut args: impl Iterator<Item = String>,
@@ -31,7 +30,7 @@ fn cache_limit(
         match arg.as_str() {
             "-h" | "--help" => return Ok(None),
             "--cache-size" => size = args.next().ok_or("--cache-size 缺少数值")?,
-            _ => return Err(format!("未知选项 {arg}，请使用 --help 查看帮助")),
+            _ => return Err(format!("未知选项 {arg}")),
         }
     }
     size.parse()
@@ -47,7 +46,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     };
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err("请在交互式终端中运行 Windai".into());
+        return Err("需要交互式终端".into());
     }
     let logger = Logger::init()?;
     let backend = Backend::open(AppDirs::resolve(), &env::current_dir()?, limit).await?;

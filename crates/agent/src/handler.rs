@@ -344,7 +344,6 @@ impl Agent {
             && !node
                 .spawn()
                 .is_some_and(|spawn| router.available(spawn.tool()));
-        let select = is_model && (fallback || node.model().is_none());
         if fallback {
             if node.parent().is_some() {
                 let error = if node.spawn().is_some_and(|spawn| spawn.options.approval) {
@@ -368,9 +367,6 @@ impl Agent {
             self.tree.node_mut(node_id)?.set_tool(tool);
         }
         let node = self.tree.node_mut(node_id)?;
-        if is_model {
-            node.active_model = router.model_run(node.spawn()?.tool());
-        }
         let mut extensions = Extensions::default();
         if !is_model && let Some(model) = node.parent() {
             if let Some(session) = &self.session {
@@ -398,13 +394,7 @@ impl Agent {
         match router.build(node.spawn_mut()?, contexts) {
             Ok(task) => {
                 self.job.dispatch(ctx, task);
-                if !select {
-                    return None;
-                }
-                Some(Event::Select {
-                    node: node_id,
-                    model: node.active_model.as_ref()?.id.clone(),
-                })
+                None
             }
             Err(error) => Some(Event::Failed {
                 node: node_id,
@@ -641,12 +631,14 @@ mod tests {
         let ids = ["a", "b"];
         let job = agent.tree.node(1).unwrap().job().unwrap();
         agent.apply(Event::Completed {
-            node: 1,
             job,
-            result: Message::new(
-                Role::Assistant,
-                ids.map(|id| Content::new_tool_req(id, "missing-tool", None::<String>))
-                    .to_vec(),
+            result: Context::message(
+                1,
+                Message::new(
+                    Role::Assistant,
+                    ids.map(|id| Content::new_tool_req(id, "missing-tool", None::<String>))
+                        .to_vec(),
+                ),
             ),
             plan: Some(Plan {
                 steps: ids

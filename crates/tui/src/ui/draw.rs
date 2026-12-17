@@ -3,8 +3,9 @@ use super::dialog::Dialog;
 use super::layout::{Screen, centered, fit, inset, session_label};
 use super::logs;
 use super::sidebar::status;
-use super::theme::{BG, GOLD, IRIS, LINE, MINT, MUTED, PANEL, SKY, SURFACE, TEXT, fg};
+use super::theme::{BG, GOLD, LINE, MINT, MUTED, PANEL, SKY, SURFACE, TEXT, fg};
 use super::transcript::DisplayOptions;
+use super::usage;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -18,7 +19,7 @@ impl App {
         frame.render_widget(Block::new().style(fg(TEXT).bg(BG)), area);
         if area.width < 20 || area.height < 6 {
             self.screen = Screen::default();
-            frame.render_widget(Span::styled("请放大终端", fg(GOLD)), area);
+            frame.render_widget(Span::styled("终端过小", fg(GOLD)), area);
             return;
         }
         let (left, sidebar, log_bar) = Screen::split(area, self.sidebar.visible);
@@ -31,7 +32,7 @@ impl App {
         self.screen = Screen::new(left, sidebar, log_bar, rows, commands);
         self.header(frame);
         if !self.screen.main.is_empty() {
-            self.usage.draw(frame, &mut self.screen);
+            usage::draw(frame, &mut self.screen, &self.current.view, &self.catalog);
             self.content(frame);
         }
         self.sidebar.draw(frame, self.screen.sidebar);
@@ -40,6 +41,7 @@ impl App {
         }
         logs::bar(frame, self.screen.logs, &self.logs);
         if let Some(popup) = &mut self.popup {
+            popup.layout(area, self.screen.input_box, &self.catalog);
             popup.draw(
                 frame,
                 &self.current,
@@ -49,7 +51,6 @@ impl App {
                     reasoning: &self.reasoning,
                 },
                 &self.logs,
-                &self.usage,
             );
             if let Some(notice) = self.notice.as_ref() {
                 popup.feedback(frame, notice);
@@ -67,9 +68,9 @@ impl App {
     fn header(&self, frame: &mut Frame) {
         let area = self.screen.header;
         let view = &self.current.view;
-        let (phase, color) = view
+        let (icon, phase, color) = view
             .root()
-            .map_or(("○ 就绪", MINT), |node| status(node.phase()));
+            .map_or(("○", "就绪", MINT), |node| status(node.phase()));
         let name = self
             .catalog
             .snapshot
@@ -78,7 +79,7 @@ impl App {
             .and_then(|s| s.to_str())
             .unwrap_or("/");
         let session = session_label(&self.current.id);
-        let mut tag = phase.to_owned();
+        let mut tag = format!("{icon} {phase}");
         if !self.current.busy.is_empty() {
             tag.push_str(&format!(" · {} 活跃", self.current.busy.len()));
         }
@@ -118,38 +119,28 @@ impl App {
             self.main.pane.draw(frame, area);
         } else {
             let ready = self.catalog.usable_llms();
-            let (hint, color) = if ready > 0 {
+            let (status, color) = if ready > 0 {
                 (format!("{ready} 个可用模型"), SKY)
             } else if self.catalog.installed.is_empty() {
-                ("尚未加载 Mod  ·  /init 配置模型".into(), GOLD)
+                ("没有 Mod".into(), GOLD)
             } else {
-                ("暂无可用模型  ·  /mods 管理模型".into(), GOLD)
+                ("无可用语言模型".into(), GOLD)
             };
-            let welcome = centered(area, area.width, 8);
-            let lines = [
-                Line::styled("  ◇ ── ◇ ── ◆  ", fg(IRIS)),
-                Line::styled("W I N D A I", fg(MINT).bold()),
-                Line::default(),
-                Line::styled(hint, fg(color)),
-                Line::default(),
-                Line::from(vec![
-                    Span::styled("/new", fg(TEXT)),
-                    Span::styled(" 新建    ", fg(MUTED)),
-                    Span::styled("/resume", fg(TEXT)),
-                    Span::styled(" 继续", fg(MUTED)),
-                ]),
-                Line::styled("/help 帮助    /mods 管理模型", fg(MUTED)),
-            ];
-            for (row, line) in welcome.rows().zip(lines) {
-                frame.render_widget(line.centered(), row);
-            }
+            frame.render_widget(
+                Line::styled(status, fg(color)).centered(),
+                centered(area, area.width, 1),
+            );
         }
     }
 
     fn composer(&mut self, frame: &mut Frame) {
-        let focused = self.management.is_none() && !self.approvals.visible()
+        let focused = self.management.is_none()
+            && !self.approvals.visible()
             && (self.draft.is_some()
-                || !self.popup.as_ref().is_some_and(|popup| matches!(popup.kind, Dialog::Sessions(_))));
+                || !self
+                    .popup
+                    .as_ref()
+                    .is_some_and(|popup| matches!(popup.kind, Dialog::Sessions(_))));
         if self.draft.is_some() {
             frame.render_widget(Clear, self.screen.input_box);
         }
@@ -218,23 +209,12 @@ impl App {
         {
             let selected = self.editor.choice == i;
             let prefix = if selected { "›" } else { " " };
-            let (hint, shortcut) = command.description(self.popup.is_some());
+            let (hint, _) = command.description(self.popup.is_some());
             let label = format!("{prefix} {:<width$} ", command.name());
             let room = usize::from(row.width).saturating_sub(label.width() + 1);
-            let shortcut = fit(shortcut, room);
-            let remaining = room.saturating_sub(shortcut.width());
-            let hint = if remaining > 4 {
-                fit(hint, remaining - 1)
-            } else {
-                String::new()
-            };
-            let gap = " ".repeat(remaining.saturating_sub(hint.width()));
             let line = Line::from(vec![
                 Span::styled(label, fg(if selected { MINT } else { SKY }).bold()),
-                Span::styled(hint, fg(if selected { TEXT } else { MUTED })),
-                Span::raw(gap),
-                Span::styled(shortcut, fg(if selected { MINT } else { MUTED })),
-                Span::raw(" "),
+                Span::styled(fit(hint, room), fg(if selected { TEXT } else { MUTED })),
             ]);
             frame.render_widget(
                 if selected {

@@ -9,8 +9,22 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
 static HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 
+pub fn builder() -> Result<ClientBuilder, reqwest::Error> {
+    let builder = ClientBuilder::new();
+    // Termux runs a standalone process without the JVM required by the Android verifier.
+    #[cfg(target_os = "android")]
+    let builder = {
+        let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .map(|cert| reqwest::Certificate::from_der(cert.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        builder.tls_certs_only(roots)
+    };
+    Ok(builder)
+}
+
 pub fn create_new() -> Result<Client, reqwest::Error> {
-    ClientBuilder::new().read_timeout(DEFAULT_TIMEOUT).build()
+    builder()?.read_timeout(DEFAULT_TIMEOUT).build()
 }
 
 pub fn get() -> Result<Client, reqwest::Error> {
@@ -52,4 +66,21 @@ pub fn endpoint_url(base_url: &str, path: &str) -> Result<String, ParseError> {
 pub struct StatusError {
     pub code: u16,
     pub body: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires HTTPS access to example.com"]
+    async fn verifies_public_https_from_a_standalone_process() {
+        get()
+            .expect("build the HTTP client")
+            .head("https://example.com/")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .expect("complete the TLS handshake without an Android application context");
+    }
 }

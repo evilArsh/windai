@@ -2,7 +2,7 @@
 //!
 //! Logs are written to `~/.windai_test`:
 //!
-//! - `<file>` records every event, including Select/Phase/Prompt/Fork
+//! - `<file>` records every event, including Phase/Prompt/Fork
 //! - `<stem>.session.jsonl` is the agent session log, holding only restorable events
 //!
 //! Environment variables:

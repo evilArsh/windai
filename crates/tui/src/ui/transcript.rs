@@ -7,6 +7,7 @@ use super::scroll::Scroll;
 use super::tests::MARKDOWN_PARSES;
 use super::text::{Document, clean};
 use super::theme::{GOLD, IRIS, MINT, MUTED, Markdown, RED, SKY, TEXT, USER_BG, fg};
+use super::tool_name;
 use crate::backend::Stream;
 use agent::block::Block;
 use agent::context::{Context, Contexts, Kind, StopReason};
@@ -264,12 +265,9 @@ impl Transcript {
         let doc = &mut self.pane.doc;
         self.headings.clear_from(self.context_rows.len());
         if node.phase().is_suspended() {
-            doc.push(Span::styled(
-                "◇ 等待审批    /approvals 查看",
-                fg(GOLD).bold(),
-            ));
+            doc.push(Span::styled("◆ 等待审批", fg(GOLD).bold()));
             if let Some(call) = node.spawn() {
-                doc.raw(call.tool(), fg(SKY));
+                doc.raw(&tool_name(call.tool()), fg(SKY));
             }
         } else if let Some(live) = stream {
             let start = *self.live_start.get_or_insert(doc.len());
@@ -400,7 +398,7 @@ fn render_message(
         Role::User | Role::Assistant => (),
         Role::Tool => doc.push(Span::styled("↳ 工具结果", fg(IRIS))),
         Role::System if !details => {
-            doc.push(Span::styled("▸ 系统上下文    /context", fg(MUTED)));
+            doc.push(Span::styled("▸ 系统上下文", fg(MUTED)));
             doc.push("");
             return;
         }
@@ -425,7 +423,7 @@ fn render_message(
     );
     for (index, part) in message.content.iter().enumerate() {
         if index == 0 && updates && !details {
-            doc.push(Span::styled("▸ 资源已更新    /context", fg(MUTED)));
+            doc.push(Span::styled("▸ 资源已更新", fg(MUTED)));
         } else if let Content::Reasoning { content, .. } = part {
             reasoning::render(doc, content, expanded(index, doc.len()));
         } else if message.role.is_assistant()
@@ -478,7 +476,7 @@ fn render_part(doc: &mut Document, part: &Content, markdown: bool) {
             call_arguments,
             ..
         } => {
-            doc.raw(&format!("↳ {call_name}"), fg(IRIS).bold());
+            doc.raw(&format!("🔧 {}", tool_name(call_name)), fg(IRIS).bold());
             if let Some(args) = call_arguments.as_deref().and_then(display_arguments) {
                 doc.raw(&args, fg(MUTED));
             }

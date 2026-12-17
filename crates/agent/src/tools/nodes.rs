@@ -1,10 +1,11 @@
 use super::SessionIdentity;
-use crate::context::ModelId;
+use crate::context::{Context, ModelId};
 use crate::error::{CoreError, Result};
 use crate::handler::{AgentHandle, Caller, CancelReport, WaitResult};
 use crate::router::{Catalog, CatalogQuery};
-use crate::tree::{Node, NodeId, NodeStatus, Spawn, TaskResult, TaskSnapshot, TokenUsage};
+use crate::tree::{NodeId, NodeStatus, Spawn, TaskResult, TaskSnapshot};
 use ::tools::{ToolRequest, tool, tool_router};
+use ai::Usage;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Weak};
@@ -72,13 +73,6 @@ pub struct Identity {
     pub model: Option<ModelId>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct UsageReport {
-    pub node_id: Option<NodeId>,
-    pub node: Option<TokenUsage>,
-    pub subtree: TokenUsage,
-}
-
 fn wait_timeout(request: &ToolRequest) -> Duration {
     let timeout = request.arguments["timeout_ms"].as_u64().unwrap_or_default();
     Duration::from_millis(timeout.saturating_add(2_000))
@@ -98,7 +92,11 @@ impl AgentTools {
             node_id: node.id(),
             parent_id: node.parent(),
             executor_id: actor.executor_id(),
-            model: node.model().cloned(),
+            model: node
+                .contexts()
+                .latest_reply(node.id())
+                .and_then(Context::model)
+                .cloned(),
         })
     }
 
@@ -193,22 +191,20 @@ impl AgentTools {
     }
 
     #[tool(
-        description = "Report LLM calls, input, output, cache reads, writes and hit rate for a node and its subtree. Omit node_id for session totals. Missing measurements remain unknown."
+        description = "Read token usage from the latest completed model reply, or null if unreported. Omit node_id to query the calling node."
     )]
     pub async fn usage(
         &self,
         args: Scope,
         #[context] actor: Arc<AgentCaller>,
-    ) -> Result<UsageReport> {
-        let snapshot = actor.snapshot().await?;
-        Ok(UsageReport {
-            node_id: args.node_id,
-            node: args
-                .node_id
-                .map(|id| snapshot.node(id).map(Node::usage))
-                .transpose()?,
-            subtree: TokenUsage::collect(snapshot.subtree(args.node_id)?),
-        })
+    ) -> Result<Option<Usage>> {
+        let id = args.node_id.unwrap_or_else(|| actor.node_id());
+        let node = actor.handle()?.node(id).await?;
+        Ok(node
+            .contexts()
+            .latest_reply(id)
+            .and_then(Context::message_data)
+            .and_then(|message| message.meta.usage))
     }
 
     #[tool(

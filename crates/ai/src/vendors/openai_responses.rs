@@ -48,7 +48,7 @@ fn message_item(role: Role, content: Vec<InputContent>) -> InputItem {
 }
 
 fn output_text(text: &str) -> InputContent {
-    InputContent::ResponseOutputText(ResponseOutputText {
+    InputContent::OutputText(ResponseOutputText {
         annotations: Some(Vec::new()),
         logprobs: None,
         text: text.to_owned(),
@@ -57,7 +57,7 @@ fn output_text(text: &str) -> InputContent {
 }
 
 fn input_text(text: &str) -> InputContent {
-    InputContent::ResponseInputText(ResponseInputText {
+    InputContent::InputText(ResponseInputText {
         text: text.to_owned(),
         r#type: String::from("input_text"),
         prompt_cache_breakpoint: None,
@@ -147,7 +147,7 @@ fn input_content(ctx: &Message) -> Result<Vec<InputContent>, AdapterError> {
         match content {
             Content::Text { content } => contents.push(input_text(content)),
             Content::Image { content } => {
-                contents.push(InputContent::ResponseInputImage(ResponseInputImage {
+                contents.push(InputContent::InputImage(ResponseInputImage {
                     detail: None,
                     r#type: String::from("input_image"),
                     file_id: None,
@@ -175,7 +175,7 @@ fn input_content(ctx: &Message) -> Result<Vec<InputContent>, AdapterError> {
 }
 
 fn input_file(data: &str, filename: Option<&str>) -> InputContent {
-    InputContent::ResponseInputFile(ResponseInputFile {
+    InputContent::InputFile(ResponseInputFile {
         r#type: String::from("input_file"),
         file_data: Some(data.to_owned()),
         file_id: None,

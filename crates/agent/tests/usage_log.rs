@@ -1,7 +1,7 @@
 use agent::context::Kind;
 use agent::handler::{Agent, AgentOptions};
 use agent::router::Router;
-use agent::tree::{Node, Phase, TokenUsage};
+use agent::tree::{Node, Phase};
 use ai::{AdapterType, Content, Message, Model, Role, Tools, Usage};
 use serde_json::{Value, json};
 use std::net::Ipv4Addr;
@@ -117,28 +117,18 @@ async fn streamed_usage_stays_with_each_model_message_across_delegation_and_repl
             panic!("expected a root and one child");
         };
         assert_eq!(child.parent(), Some(root.id()));
-        for node in nodes {
-            for entry in node.model_replies() {
-                let model = entry.model_run().unwrap();
-                assert!(model.is_llm);
-                assert_eq!(&model.id, node.model().unwrap());
-            }
+        for (node, expected) in [(root, resumed), (child, delegated)] {
+            let reply = node.contexts().latest_reply(node.id()).unwrap();
+            assert_eq!(reply.model().unwrap().name, "chat");
+            assert!(matches!(
+                reply.data,
+                Kind::Message {
+                    adapter: Some(AdapterType::OpenAICompletion),
+                    ..
+                }
+            ));
+            assert_eq!(reply.message_data().unwrap().meta.usage, Some(expected));
         }
-        let usage = root.usage();
-        assert_eq!(usage.model_calls, 3);
-        assert_eq!(usage.measured_calls, 3);
-        assert_eq!(usage.input_tokens, 19_000);
-        assert_eq!(usage.output_tokens, 1_580);
-        assert_eq!(usage.cached_input_tokens, None);
-        assert_eq!(usage.net_tokens, None);
-        let usage = child.usage();
-        assert_eq!(usage.model_calls, 1);
-        assert_eq!(usage.cache_hit_rate, Some(0.75));
-        assert_eq!(usage.uncached_input_tokens, Some(1_000));
-        assert_eq!(usage.net_tokens, Some(1_300));
-        let usage = TokenUsage::collect(nodes);
-        assert_eq!(usage.model_calls, 4);
-        assert_eq!(usage.total_tokens, 24_880);
         assert!(child.contexts().entries().iter().any(|entry| {
             entry.node == root.id()
                 && entry

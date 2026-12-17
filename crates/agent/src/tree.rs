@@ -3,7 +3,6 @@ mod node;
 pub mod phase;
 mod reduce;
 mod report;
-mod usage;
 
 use crate::context::Context;
 use crate::handler::TaskSource;
@@ -13,7 +12,6 @@ pub use report::{NodeStatus, TaskResult, TaskSnapshot, WaitingFor};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::broadcast;
-pub use usage::TokenUsage;
 
 pub type NodeId = i64;
 pub type JobId = i64;
@@ -153,7 +151,12 @@ impl Tree {
         }
         let node_id = self.next_node_id();
         let fork = spawn.as_ref().is_some_and(|spawn| spawn.options.fork);
-        let mut node = Node::new(node_id, parent, phase);
+        let mut node = Node::new(
+            node_id,
+            parent,
+            phase,
+            chrono::Utc::now().timestamp_millis(),
+        );
         if phase.is_suspended() || spawn.as_ref().is_some_and(Spawn::is_call) {
             node.set_anchor(
                 parent

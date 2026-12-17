@@ -1,6 +1,6 @@
 use super::{MODEL_SOURCE, Router, ToolId};
 use ::tools::Capability;
-use ai::Tools;
+use ai::{AdapterType, Tools};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,7 +43,7 @@ pub struct CatalogEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_llm: Option<bool>,
+    pub adapter: Option<AdapterType>,
 }
 
 #[derive(Debug, Serialize)]
@@ -76,10 +76,10 @@ impl Router {
                     .map(|capability| capability.as_ref().to_owned())
                     .collect(),
                 parameters: tool.parameters.filter(|_| query.include_schema),
-                is_llm: self
+                adapter: self
                     .models
                     .get(&declared.id)
-                    .map(|registered| registered.model().adapter.is_llm()),
+                    .map(|registered| registered.model().adapter),
                 id: declared.id,
             };
             if entry.id.host_source == MODEL_SOURCE {

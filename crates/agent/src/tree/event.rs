@@ -1,7 +1,7 @@
 use super::{JobId, NodeId, Plan};
 use crate::block::BlockDelta;
-use crate::context::{Context, ModelId};
-use ai::{Message, Usage};
+use crate::context::Context;
+use ai::Message;
 use tools::ToolDelta;
 
 #[derive(Debug)]
@@ -32,25 +32,15 @@ pub enum Event {
     Abort {
         node: NodeId,
     },
-    Select {
-        node: NodeId,
-        model: ModelId,
-    },
     Completed {
-        node: NodeId,
         job: JobId,
-        result: Message,
+        result: Context,
         plan: Option<Plan>,
     },
     Failed {
         node: NodeId,
         job: Option<JobId>,
         error: String,
-    },
-    Usage {
-        node: NodeId,
-        job: JobId,
-        usage: Usage,
     },
     ToolDelta {
         node: NodeId,

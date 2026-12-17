@@ -180,7 +180,7 @@ impl Fs {
         blocking(move || scan_blocking(root, args, limit)).await
     }
 
-    /// Run a non-interactive program without a shell. Only params.command is required. Streams stdout and stderr.
+    /// Run a non-interactive program without a shell. Only params.command is required. Streams both outputs and returns stdout plus diagnostics on failure.
     #[tool(stream, timeout = exec_timeout)]
     fn exec(&self, mut args: ExecArgs) -> ToolStream<'_> {
         Box::pin(try_stream! {
@@ -376,7 +376,6 @@ async fn exec(args: ExecArgs, tx: mpsc::Sender<ToolDelta>) -> Result<Value> {
     command
         .args(&args.args)
         .envs(&args.env)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -393,14 +392,10 @@ async fn exec(args: ExecArgs, tx: mpsc::Sender<ToolDelta>) -> Result<Value> {
     let stderr = Arc::new(Mutex::new(Capture::default()));
     let mut pipes = JoinSet::new();
     if let Some(pipe) = child.stdout().take() {
-        pipes.spawn(read_pipe(pipe, stdout.clone(), tx.clone(), |text| {
-            ToolDelta::Stdout { text }
-        }));
+        pipes.spawn(read_pipe(pipe, stdout.clone(), tx.clone(), Capture::stdout));
     }
     if let Some(pipe) = child.stderr().take() {
-        pipes.spawn(read_pipe(pipe, stderr.clone(), tx, |text| {
-            ToolDelta::Stderr { text }
-        }));
+        pipes.spawn(read_pipe(pipe, stderr.clone(), tx, Capture::stderr));
     }
 
     let (status, timed_out) = match timeout(Duration::from_millis(ms), child.wait()).await {
@@ -436,46 +431,67 @@ async fn exec(args: ExecArgs, tx: mpsc::Sender<ToolDelta>) -> Result<Value> {
         }
         Err(_) => true,
     };
-    Ok(json!({
+    let stdout = stdout.lock().unwrap_or_else(|error| error.into_inner());
+    let mut result = json!({
         "code": status.code(),
         "timed_out": timed_out,
-        "truncated": incomplete || stdout.truncated() || stderr.truncated(),
-        "stdout": stdout.text(),
-        "stderr": stderr.text(),
-    }))
+        "truncated": incomplete || stdout.truncated,
+        "stdout": stdout.text,
+    });
+    if timed_out || !status.success() {
+        let stderr = stderr.lock().unwrap_or_else(|error| error.into_inner());
+        let (diagnostics, truncated) = stderr.diagnostics();
+        result["stderr"] = json!(diagnostics);
+        if truncated {
+            result["truncated"] = Value::Bool(true);
+        }
+    }
+    Ok(result)
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Capture {
-    bytes: Arc<Mutex<Vec<u8>>>,
-    truncated: Arc<AtomicBool>,
+    text: String,
+    truncated: bool,
 }
 
 impl Capture {
-    fn append(&self, chunk: &[u8]) {
-        let mut bytes = self.bytes.lock().unwrap_or_else(|error| error.into_inner());
-        let room = OUTPUT_LIMIT.saturating_sub(bytes.len());
-        if chunk.len() > room {
-            self.truncated.store(true, Ordering::Relaxed);
+    fn stdout(&mut self, text: String) -> ToolDelta {
+        if !self.truncated {
+            let room = OUTPUT_LIMIT - self.text.len();
+            self.text.push_str(&text[..text.floor_char_boundary(room)]);
+            self.truncated = text.len() > room;
         }
-        bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        ToolDelta::Stdout { text }
     }
 
-    fn text(&self) -> String {
-        let bytes = self.bytes.lock().unwrap_or_else(|error| error.into_inner());
-        String::from_utf8_lossy(&bytes).into_owned()
+    fn stderr(&mut self, text: String) -> ToolDelta {
+        self.text.push_str(&text);
+        if self.text.len() > OUTPUT_LIMIT {
+            let start = self.text.ceil_char_boundary(self.text.len() - OUTPUT_LIMIT);
+            self.text.drain(..start);
+            self.truncated = true;
+        }
+        ToolDelta::Stderr { text }
     }
 
-    fn truncated(&self) -> bool {
-        self.truncated.load(Ordering::Relaxed)
+    fn diagnostics(&self) -> (&str, bool) {
+        // A bare CR rewrites the line, including across pipe reads
+        for (index, _) in self.text.rmatch_indices('\r') {
+            let line = &self.text[index..];
+            if !line.starts_with("\r\n") {
+                return (line.split_once('\n').map_or("", |(_, tail)| tail), false);
+            }
+        }
+        (&self.text, self.truncated)
     }
 }
 
 async fn read_pipe(
     mut pipe: impl AsyncRead + Unpin,
-    capture: Capture,
+    capture: Arc<Mutex<Capture>>,
     tx: mpsc::Sender<ToolDelta>,
-    delta: fn(String) -> ToolDelta,
+    delta: fn(&mut Capture, String) -> ToolDelta,
 ) -> Result<()> {
     let mut decoder = UTF_8.new_decoder_without_bom_handling();
     let mut buffer = [0u8; 8192];
@@ -485,13 +501,16 @@ async fn read_pipe(
             .await
             .map_err(|e| ToolError::Internal(format!("cannot read process output: {e}")))?;
         let chunk = &buffer[..n];
-        capture.append(chunk);
         let mut text =
             String::with_capacity(decoder.max_utf8_buffer_length(n).unwrap_or(3 * (n + 4)));
         let _ = decoder.decode_to_string(chunk, &mut text, n == 0);
         if !text.is_empty() {
+            let delta = delta(
+                &mut capture.lock().unwrap_or_else(|error| error.into_inner()),
+                text,
+            );
             // Only live updates are dropped when the queue fills
-            let _ = tx.try_send(delta(text));
+            let _ = tx.try_send(delta);
         }
         if n == 0 {
             return Ok(());
@@ -504,6 +523,8 @@ mod tests {
     use super::{Capture, Fs, OUTPUT_LIMIT, ReadArgs, read_pipe};
     use futures::StreamExt;
     use serde_json::{Value, json};
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use std::{env, fs};
     use tempfile::tempdir;
@@ -543,16 +564,55 @@ mod tests {
         let mut input = "x".repeat(8191);
         input.push('你');
         let (tx, mut rx) = mpsc::channel(2);
-        read_pipe(input.as_bytes(), Capture::default(), tx, |text| {
-            ToolDelta::Stdout { text }
-        })
-        .await
-        .expect("read");
+        read_pipe(input.as_bytes(), Default::default(), tx, Capture::stdout)
+            .await
+            .expect("read");
         let mut result = String::new();
         while let Some(ToolDelta::Stdout { text }) = rx.recv().await {
             result.push_str(&text);
         }
         assert_eq!(result, input);
+    }
+
+    #[tokio::test]
+    async fn progress_only_reaches_the_live_stream() {
+        let input = format!("starting\n{}\nfailure\ndetails", "\rworking".repeat(8192));
+        let capture = Arc::new(Mutex::new(Capture::default()));
+        let (tx, mut rx) = mpsc::channel(32);
+        read_pipe(input.as_bytes(), capture.clone(), tx, Capture::stderr)
+            .await
+            .unwrap();
+        let mut live = String::new();
+        while let Some(ToolDelta::Stderr { text }) = rx.recv().await {
+            live.push_str(&text);
+        }
+        assert_eq!(live, input);
+        assert_eq!(
+            capture.lock().unwrap().diagnostics(),
+            ("failure\ndetails", false)
+        );
+    }
+
+    #[test]
+    fn diagnostics_keep_the_end_of_stderr_and_preserve_crlf_across_reads() {
+        let mut capture = Capture::default();
+        capture.stderr("before\r".into());
+        capture.stderr("\nwarning".into());
+        assert_eq!(capture.diagnostics(), ("before\r\nwarning", false));
+        capture.stderr("你".repeat(OUTPUT_LIMIT));
+        capture.stderr("\nfinal error".into());
+        let (error, truncated) = capture.diagnostics();
+        assert!(truncated && error.len() <= OUTPUT_LIMIT);
+        assert!(error.ends_with("\nfinal error"));
+        capture.stderr("\rworking".into());
+        assert_eq!(capture.diagnostics(), ("", false));
+
+        let mut stdout = Capture::default();
+        stdout.stdout("before\rafter\r\n".into());
+        assert_eq!(stdout.text, "before\rafter\r\n");
+        stdout.stdout("你".repeat(OUTPUT_LIMIT));
+        assert!(stdout.truncated && stdout.text.len() <= OUTPUT_LIMIT);
+        assert!(stdout.text.ends_with('你'));
     }
 
     #[tokio::test]
@@ -605,22 +665,54 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    fn script(unix: &str, windows: &str) -> Value {
+        if cfg!(windows) {
+            json!({"command":"powershell.exe","args":["-NoProfile","-NonInteractive","-Command",windows]})
+        } else {
+            json!({"command":"/bin/sh","args":["-c",unix]})
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_only_requires_a_program_and_does_not_inherit_the_terminal() {
+        let host = Fs(env::current_dir().unwrap());
+        let actual = finish(call(&host, "exec", json!({"command":"whoami"}))).await;
+        assert_eq!(actual["code"], 0);
+        assert!(!actual["stdout"].as_str().unwrap().trim().is_empty());
+        for params in [
+            json!({}),
+            json!({"command":""}),
+            json!({"command":"pwd","args":true}),
+        ] {
+            assert!(call(&host, "exec", params).next().await.unwrap().is_err());
+        }
+        let args = script(
+            "if ( : </dev/tty ) 2>/dev/null || read -r line; then exit 1; fi",
+            "if (-not [Console]::IsInputRedirected) {exit 1}",
+        );
+        let result = finish(call(&host, "exec", args)).await;
+        assert_eq!(result["code"], 0);
+    }
+
     #[tokio::test]
     async fn exec_uses_optional_cwd_and_streams_before_exit() {
         let dir = tempdir().expect("dir");
         let host = Fs(env::current_dir().unwrap());
-        let actual = finish(call(&host, "exec", json!({"command":"/bin/pwd"}))).await;
+        let actual = finish(call(&host, "exec", script("pwd", "(Get-Location).Path"))).await;
         assert_eq!(
-            actual["stdout"].as_str().expect("directory").trim(),
-            env::current_dir().expect("cwd").to_string_lossy()
+            Path::new(actual["stdout"].as_str().expect("directory").trim())
+                .canonicalize()
+                .unwrap(),
+            env::current_dir().unwrap().canonicalize().unwrap()
         );
-        let mut stream = call(
-            &host,
-            "exec",
-            json!({"command":"/bin/sh","cwd":dir.path(),"args":["-c","printf 'tick\\r' >&2; while [ ! -e release ]; do sleep 0.02; done; pwd"],"timeout_ms":4000}),
+        let mut args = script(
+            r#"printf 'tick\r' >&2; while [ ! -e release ]; do sleep 0.02; done; pwd"#,
+            r#"[Console]::Error.Write('tick' + [char]13); while (!(Test-Path release)) {Start-Sleep -Milliseconds 20}; (Get-Location).Path"#,
         );
-        let first = timeout(Duration::from_secs(2), stream.next())
+        args["cwd"] = json!(dir.path());
+        args["timeout_ms"] = json!(10_000);
+        let mut stream = call(&host, "exec", args);
+        let first = timeout(Duration::from_secs(5), stream.next())
             .await
             .expect("live output")
             .expect("chunk")
@@ -634,27 +726,48 @@ mod tests {
         );
         let result = finish(stream).await;
         assert_eq!(result["timed_out"], false);
+        assert!(result.get("stderr").is_none());
         assert_eq!(
-            result["stdout"].as_str().expect("stdout").trim(),
-            dir.path().canonicalize().expect("cwd").to_string_lossy()
+            Path::new(result["stdout"].as_str().expect("stdout").trim())
+                .canonicalize()
+                .unwrap(),
+            dir.path().canonicalize().expect("cwd")
         );
     }
 
-    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_returns_diagnostics_only_on_failure() {
+        let host = Fs(env::current_dir().unwrap());
+        let args = script(
+            "printf '%0100000d' 0 >&2; printf result",
+            "[Console]::Error.Write('0' * 100000); [Console]::Write('result')",
+        );
+        let result = finish(call(&host, "exec", args)).await;
+        assert_eq!(result["stdout"], "result");
+        assert_eq!(result["truncated"], false);
+        assert!(result.get("stderr").is_none());
+
+        let args = script(
+            r#"printf 'partial'; printf 'status\rprogress\nerror\ndetails' >&2; exit 2"#,
+            r#"[Console]::Write('partial'); [Console]::Error.Write("status`rprogress`nerror`ndetails"); exit 2"#,
+        );
+        let result = finish(call(&host, "exec", args)).await;
+        assert_eq!(result["code"], 2);
+        assert_eq!(result["stdout"], "partial");
+        assert_eq!(result["stderr"], "error\ndetails");
+    }
+
     #[tokio::test]
     async fn exec_times_out_and_drains_past_the_capture_limit() {
         let host = Fs(env::current_dir().unwrap());
-        let result = finish(call(
-            &host,
-            "exec",
-            json!({"command":"/bin/sleep","args":["5"],"timeout_ms":30}),
-        ))
-        .await;
+        let mut args = script("sleep 5", "Start-Sleep -Seconds 5");
+        args["timeout_ms"] = json!(30);
+        let result = finish(call(&host, "exec", args)).await;
         assert_eq!(result["timed_out"], true);
         let result = finish(call(
             &host,
             "exec",
-            json!({"command":"/bin/sh","args":["-c","printf '%0100000d' 0"]}),
+            script("printf '%0100000d' 0", "[Console]::Write('0' * 100000)"),
         ))
         .await;
         assert_eq!(result["truncated"], true);

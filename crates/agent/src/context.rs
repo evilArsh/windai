@@ -1,7 +1,7 @@
 use crate::block::BlockDelta;
 use crate::tools::CallOptions;
 use crate::tree::{NodeId, Phase, Spawn};
-use ai::{Content, Message, Model, Role};
+use ai::{AdapterType, Content, Message, Model, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -16,21 +16,6 @@ pub type PromptChanges = BTreeMap<String, Option<[u8; 32]>>;
 pub struct ModelId {
     pub source: String,
     pub name: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelRun {
-    pub id: ModelId,
-    pub is_llm: bool,
-}
-
-impl From<&Model> for ModelRun {
-    fn from(model: &Model) -> Self {
-        Self {
-            id: model.into(),
-            is_llm: model.adapter.is_llm(),
-        }
-    }
 }
 
 impl From<&Model> for ModelId {
@@ -76,8 +61,11 @@ pub enum Kind {
         stop_reason: StopReason,
         #[serde(skip_serializing_if = "Option::is_none")]
         updates: Option<PromptChanges>,
+        /// Present only on a completed model response
         #[serde(skip_serializing_if = "Option::is_none")]
-        model: Option<ModelRun>,
+        model: Option<ModelId>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        adapter: Option<AdapterType>,
         #[serde(skip_serializing_if = "Option::is_none")]
         prompt_parts: Option<usize>,
     },
@@ -97,8 +85,6 @@ pub enum Kind {
         #[serde(default)]
         options: CallOptions,
     },
-    /// Selected model
-    Select { model: ModelId },
     /// Phase transition
     Phase { to: Phase },
     /// Streaming delta
@@ -131,6 +117,7 @@ impl Kind {
 pub enum StopReason {
     #[default]
     End,
+    ToolCalls,
     Failed,
     Denied,
     Aborted,
@@ -194,6 +181,7 @@ impl Context {
                     stop_reason,
                     updates: None,
                     model: None,
+                    adapter: None,
                     prompt_parts: None,
                 },
             )
@@ -248,10 +236,6 @@ impl Context {
         )
     }
 
-    pub fn select(node: NodeId, model: ModelId) -> Self {
-        Self::new(node, Kind::Select { model })
-    }
-
     pub fn phase(node: NodeId, to: Phase) -> Self {
         Self::new(node, Kind::Phase { to })
     }
@@ -273,8 +257,7 @@ impl Context {
     pub fn should_record(&self) -> bool {
         matches!(
             self.data,
-            Kind::Select { .. }
-                | Kind::Spawn { .. }
+            Kind::Spawn { .. }
                 | Kind::Fork { .. }
                 | Kind::Message { .. }
                 | Kind::Prompt { .. }
@@ -316,7 +299,7 @@ impl Context {
         }
     }
 
-    pub fn model_run(&self) -> Option<&ModelRun> {
+    pub fn model(&self) -> Option<&ModelId> {
         match &self.data {
             Kind::Message { model, .. } => model.as_ref(),
             _ => None,
@@ -351,6 +334,13 @@ impl Contexts {
         &self.entries
     }
 
+    // pub fn latest_reply(&self, node: NodeId) -> Option<&Context> {
+    //     self.entries
+    //         .iter()
+    //         .rev()
+    //         .find(|entry| entry.node == node && entry.model().is_some())
+    // }
+
     /// Markers are indexed only within the effective history, including inherited prefixes
     pub fn marked_entries(&self) -> impl DoubleEndedIterator<Item = &Context> {
         self.marked
@@ -378,22 +368,22 @@ impl Contexts {
         true
     }
 
-    pub fn last(&self) -> Option<&Message> {
-        self.last_message().map(|(message, _)| message)
-    }
+    // pub fn last(&self) -> Option<&Message> {
+    //     self.last_message().map(|(message, _)| message)
+    // }
 
-    /// Last message and its stop reason
-    pub fn last_message(&self) -> Option<(&Message, StopReason)> {
-        self.entries
-            .iter()
-            .rev()
-            .find_map(|context| match &context.data {
-                Kind::Message {
-                    data, stop_reason, ..
-                } => Some((data, *stop_reason)),
-                _ => None,
-            })
-    }
+    // /// Last message and its stop reason
+    // pub fn last_message(&self) -> Option<(&Message, StopReason)> {
+    //     self.entries
+    //         .iter()
+    //         .rev()
+    //         .find_map(|context| match &context.data {
+    //             Kind::Message {
+    //                 data, stop_reason, ..
+    //             } => Some((data, *stop_reason)),
+    //             _ => None,
+    //         })
+    // }
 
     /// History projected for a model request
     pub fn messages(&self) -> Vec<Message> {
@@ -475,7 +465,7 @@ impl Contexts {
 
 #[cfg(test)]
 mod tests {
-    use super::{Context, Contexts, Kind, ModelId, StopReason};
+    use super::{Context, Contexts, Kind, StopReason};
     use crate::tree::Phase;
     use ai::{Content, Message, Role};
     use serde_json::json;
@@ -554,13 +544,6 @@ mod tests {
             Context::message(2, user.clone()),
             Context::prompt(2, user).unwrap(),
             Context::fault(2, "failed"),
-            Context::select(
-                2,
-                ModelId {
-                    source: "demo".into(),
-                    name: "chat".into(),
-                },
-            ),
         ] {
             assert!(entry.should_record(), "{:?}", entry.data);
         }

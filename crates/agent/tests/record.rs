@@ -21,7 +21,7 @@ use agent::context::{Contexts, StopReason};
 use agent::log::fold;
 use agent::tools::{CallOptions, Mode};
 use agent::tree::event::{Effect, Event};
-use agent::tree::{NodeId, Outcome, Phase, Plan, Spawn, SpawnTarget, Step, Tree};
+use agent::tree::{NodeId, Outcome, Phase, Plan, Spawn, SpawnTarget, Step, TaskSnapshot, Tree};
 use serde_json::json;
 use std::collections::{HashSet, VecDeque};
 use tokio::sync::broadcast;
@@ -103,9 +103,8 @@ impl Session {
     fn complete(&mut self, node: NodeId, result: Message, plan: Option<Plan>) {
         let job = self.tree.node(node).unwrap().job().unwrap();
         self.apply(Event::Completed {
-            node,
             job,
-            result,
+            result: Context::message(node, result),
             plan,
         });
     }
@@ -148,8 +147,8 @@ impl Session {
             let node = restored.node(live.id()).unwrap();
             assert_eq!(node.phase(), live.phase());
             assert_eq!(node.outcome(), live.outcome());
-            assert_eq!(node.started_at_ms(), live.started_at_ms());
-            assert_eq!(node.finished_at_ms(), live.finished_at_ms());
+            assert_eq!(node.created_at(), live.created_at());
+            assert_eq!(node.task_result().output, live.task_result().output);
             assert_eq!(node.anchor(), live.anchor());
             assert_eq!(node.children(), live.children());
             assert!(
@@ -668,9 +667,8 @@ fn late_job_events_are_ignored_while_the_next_task_is_running() {
         error: "late failure".into(),
     });
     s.apply(Event::Completed {
-        node: 1,
         job: old_job,
-        result: text(Role::Assistant, "late answer"),
+        result: Context::message(1, text(Role::Assistant, "late answer")),
         plan: None,
     });
     assert!(matches!(
@@ -1080,12 +1078,46 @@ fn log_iterator_preserves_the_boundary_between_updates_and_user_input() {
     });
     let (data, prefix) = Log::iter(&s.path)
         .find_map(|entry| match entry.data {
-            Kind::Message { data, prompt_parts, .. } if data.role.is_user() => Some((data, prompt_parts)),
+            Kind::Message {
+                data, prompt_parts, ..
+            } if data.role.is_user() => Some((data, prompt_parts)),
             _ => None,
         })
         .unwrap();
     assert_eq!(prefix, Some(1));
-    assert_eq!(data.content[1..], [Content::new_text(input), Content::new_image("abc"), Content::new_text("more")]);
+    assert_eq!(
+        data.content[1..],
+        [
+            Content::new_text(input),
+            Content::new_image("abc"),
+            Content::new_text("more")
+        ]
+    );
     s.complete(1, text(Role::Assistant, "ok"), None);
     s.verify_restore();
+}
+
+#[test]
+fn task_status_uses_local_timestamps_and_ignores_late_records_for_an_older_task() {
+    let mut spawn = Context::spawn(1, None, None);
+    spawn.at = 10;
+    let first = Context::message(1, text(Role::User, "first"));
+    let mut second = Context::message(1, text(Role::User, "second"));
+    second.at = 80;
+    let mut answer = Context::message(1, text(Role::Assistant, "second answer"));
+    answer.parent_id = Some(second.id.clone());
+    answer.at = 100;
+    let mut stale =
+        Context::message_with(1, text(Role::Assistant, "first failed"), StopReason::Failed);
+    stale.parent_id = Some(first.id.clone());
+    stale.at = 120;
+    let snapshot = TaskSnapshot::new(fold(vec![spawn, first, second, answer, stale]));
+    let node = snapshot.node(1).unwrap();
+    let status = snapshot.status(node);
+    assert_eq!(node.created_at(), 10);
+    assert_eq!(status.started_at_ms, 80);
+    assert_eq!(status.finished_at_ms, Some(100));
+    assert_eq!(status.elapsed_ms, 20);
+    assert_eq!(status.outcome, Some(Outcome::Succeeded));
+    assert_eq!(node.task_result().output, Some(json!("second answer")));
 }

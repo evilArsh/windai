@@ -53,6 +53,7 @@ impl History {
 #[derive(Default)]
 struct Fields {
     text: String,
+    after_message: bool,
     breaks: usize,
     truncated: bool,
 }
@@ -93,9 +94,10 @@ impl Fields {
             return Ok(());
         }
         if !self.text.is_empty() {
-            self.write_char(' ')?;
+            self.write_char(if self.after_message { '\n' } else { ' ' })?;
         }
-        if name != "message" {
+        self.after_message = name == "message";
+        if !self.after_message {
             write!(self, "{name}=")?;
             if matches!(
                 name.to_ascii_lowercase().as_str(),
@@ -163,7 +165,6 @@ impl Logger {
 
     pub fn init() -> Result<Self, TryInitError> {
         let (subscriber, logger) = Self::subscriber();
-        // The tracing-log feature installs LogTracer here, before Mod discovery
         subscriber.try_init()?;
         Ok(logger)
     }
@@ -221,7 +222,7 @@ mod tests {
         tracing::trace!("hidden");
         logger.refresh(&mut history);
         assert_eq!(history.total, 7);
-        assert_eq!(history.entries[3].message, "debug value count=2");
+        assert_eq!(history.entries[3].message, "debug value\ncount=2");
         assert_eq!(history.entries[4].message, "debug 3");
         logger.set_level(LevelFilter::TRACE).unwrap();
         let dispatcher = tracing::dispatcher::get_default(Clone::clone);
@@ -234,7 +235,10 @@ mod tests {
         .join()
         .unwrap();
         logger.refresh(&mut history);
-        assert_eq!(history.entries[7].message, "from worker api_key=[redacted]");
+        assert_eq!(
+            history.entries[7].message,
+            "from worker\napi_key=[redacted]"
+        );
         assert_eq!(history.entries[8].message, "worker log");
         assert!(!logger.refresh(&mut history));
     }
@@ -251,7 +255,7 @@ mod tests {
         let mut history = History::default();
         logger.refresh(&mut history);
         assert_eq!(history.entries.len(), CAPACITY);
-        assert_eq!(history.entries[0].message, "entry index=2");
+        assert_eq!(history.entries[0].message, "entry\nindex=2");
         assert_eq!(history.total, CAPACITY as u64 + 2);
         let long = &history.entries[CAPACITY - 2].message;
         assert!(long.len() <= MESSAGE_BYTES && long.ends_with('…'));

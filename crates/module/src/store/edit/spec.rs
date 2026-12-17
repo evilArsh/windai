@@ -1,5 +1,5 @@
-use crate::manifest::{MOD_MANIFEST, MOD_PROMPT_EXTS};
 use crate::ModuleStore;
+use crate::manifest::{MOD_MANIFEST, MOD_PROMPT_EXTS};
 use serde_json::{Value, json};
 
 impl ModuleStore {

@@ -6,7 +6,7 @@ use self::names::ToolNames;
 use super::error::{CoreError, Result};
 use super::jobs::{Job, model::ModelJob, toolcall::ToolCallJob};
 use super::tree::{Plan, Spawn, SpawnTarget, Step};
-use crate::context::{Context, Contexts, ModelRun};
+use crate::context::{Context, Contexts};
 use crate::rule::{context_of, rules_of};
 use crate::tools::{self, MODEL_SOURCE, ToolArg, ToolId};
 use ::tools::{Tool, ToolCapabilities, ToolHost};
@@ -150,12 +150,6 @@ impl Router {
             }
         }
         request
-    }
-
-    pub(crate) fn model_run(&self, tool: &str) -> Option<ModelRun> {
-        self.models
-            .get(&ToolId::from_full_name(tool)?)
-            .map(|registered| registered.model().into())
     }
 
     pub fn available(&self, tool: &str) -> bool {
@@ -500,8 +494,8 @@ mod tests {
             };
             let expected = json!([source, "demo", "echoes", "echo", "hello", false]);
             assert_eq!(
-                result,
-                Message::new(Role::Tool, vec![Content::new_tool_result("c", expected)])
+                result.message_data().unwrap(),
+                &Message::new(Role::Tool, vec![Content::new_tool_result("c", expected)])
             );
         }
     }
@@ -559,7 +553,7 @@ mod tests {
                 panic!("expected result for {name}");
             };
             assert_eq!(
-                result.content,
+                result.message_data().unwrap().content,
                 [Content::new_tool_result(
                     "c",
                     json!(["mcp", source, "fetch", "read", "hello", true])
@@ -729,8 +723,8 @@ mod tests {
                 panic!("result")
             };
             assert_eq!(
-                result,
-                Message::new(Role::Tool, vec![Content::new_tool_result("c", expected)])
+                result.message_data().unwrap(),
+                &Message::new(Role::Tool, vec![Content::new_tool_result("c", expected)])
             );
         }
     }

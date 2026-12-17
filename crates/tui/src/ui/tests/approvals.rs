@@ -1,4 +1,4 @@
-use super::{App, DOWN, Dialog, Focus, command, draw, key, line, mouse};
+use super::{App, DOWN, Dialog, draw, key, line, mouse};
 use crate::backend::{Approval, ApprovalId, Current, Request, Update};
 use crate::ui::Action;
 use agent::context::ModelId;
@@ -56,7 +56,6 @@ fn queue_uses_the_originating_session_and_preserves_the_interrupted_popup_and_dr
     let mut app = App::default();
     update(&mut app, &[]);
     app.event(Event::Paste("保存草稿".into()));
-    app.focus = Focus::Main;
     app.open(Dialog::Help);
     key(&mut app, KeyCode::Char('/'));
     key(&mut app, KeyCode::Char('c'));
@@ -115,7 +114,6 @@ fn queue_uses_the_originating_session_and_preserves_the_interrupted_popup_and_dr
     assert_eq!(app.editor.value, "/c");
     key(&mut app, KeyCode::Esc);
     assert_eq!(app.editor.value, "保存草稿");
-    assert_eq!(app.focus, Focus::Main);
 }
 
 #[test]
@@ -123,6 +121,10 @@ fn deferring_one_approval_allows_the_next_and_does_not_reopen_on_each_refresh() 
     let mut app = App::default();
     let pending = [request("first"), request("second")];
     update(&mut app, &pending);
+    let frame = draw(&mut app, 84, 24);
+    let text = (0..24).map(|row| line(&frame, row)).collect::<String>();
+    assert!(text.contains("允许本次") && text.contains("拒绝"));
+    assert!(!text.contains("Enter") && !text.contains("Esc"));
     draw(&mut app, 20, 6);
     key(&mut app, KeyCode::Esc);
     assert!(app.approvals.visible());
@@ -136,7 +138,7 @@ fn deferring_one_approval_allows_the_next_and_does_not_reopen_on_each_refresh() 
     );
     update(&mut app, &pending[..1]);
     assert!(!app.approvals.visible());
-    command(&mut app, "/approvals");
+    key(&mut app, KeyCode::F(6));
     assert!(app.approvals.visible());
     key(&mut app, KeyCode::Left);
     assert_eq!(

@@ -1,5 +1,5 @@
 use super::{Node, NodeId, Outcome, Phase, Spawn};
-use crate::context::ModelId;
+use crate::context::{Context, ModelId};
 use crate::error::{CoreError, Result};
 use ai::Content;
 use serde::Serialize;
@@ -50,7 +50,9 @@ impl Node {
             output: None,
             error: None,
         };
-        if let Some(message) = self.result() {
+        if self.phase().is_terminal()
+            && let Some(message) = self.task_output().and_then(Context::message_data)
+        {
             if outcome == Some(Outcome::Succeeded) {
                 result.output = Some(match message.content.as_slice() {
                     [Content::ToolCallRes { content, .. }] => content.clone(),
@@ -138,12 +140,24 @@ impl TaskSnapshot {
             }),
             _ => None,
         };
-        let finished_at_ms = node.finished_at_ms();
+        let started_at_ms = node
+            .task_messages()
+            .rev()
+            .find(|entry| entry.parent_id.is_none())
+            .map_or(node.created_at(), |entry| entry.at);
+        let finished_at_ms = node
+            .phase()
+            .is_terminal()
+            .then(|| node.task_output().map_or(started_at_ms, |entry| entry.at));
         NodeStatus {
             node_id: node.id(),
             parent_id: node.parent(),
             children: node.children().to_vec(),
-            model: node.model().cloned(),
+            model: node
+                .contexts()
+                .latest_reply(node.id())
+                .and_then(Context::model)
+                .cloned(),
             tool: node.spawn().map(|spawn| spawn.tool().to_owned()),
             call_id: node.spawn().and_then(Spawn::call_id).map(str::to_owned),
             phase: node.phase(),
@@ -151,11 +165,11 @@ impl TaskSnapshot {
             waiting_for,
             background: node.spawn().is_some_and(Spawn::is_detached),
             pending_count: node.pending().len(),
-            started_at_ms: node.started_at_ms(),
+            started_at_ms,
             finished_at_ms,
             elapsed_ms: finished_at_ms
                 .unwrap_or(self.at_ms)
-                .saturating_sub(node.started_at_ms())
+                .saturating_sub(started_at_ms)
                 .max(0),
         }
     }
