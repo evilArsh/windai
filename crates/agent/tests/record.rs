@@ -1355,9 +1355,11 @@ fn delayed_background_fork_keeps_the_dispatch_turn_and_its_prompt_boundary() {
     assert_eq!(child.by_turn(), Some(&dispatch));
     assert!(child.current_turn().is_empty());
     assert!(child.turn_output().is_none());
+    assert!(child.spawn().unwrap().options.fork);
     let status = serde_json::to_value(child).unwrap();
     assert_eq!(status["phase"], "suspended");
-    assert_eq!(status["spawn"]["options"]["fork"], true);
+    assert_eq!(status["background"], true);
+    assert!(status.get("spawn").is_none());
     assert!(status.get("contexts").is_none() && status.get("pending").is_none());
     assert!(!status.to_string().contains("child input"));
     assert!(!status.to_string().contains("previous"));

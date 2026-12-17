@@ -10,10 +10,11 @@ use tools::{
     once, tool, tool_router,
 };
 
+/// Message to echo
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Args {
-    /// Input text
+    /// Text to return unchanged
     text: String,
 }
 
@@ -21,13 +22,13 @@ struct Demo;
 
 #[tool_router(host, source = "demo", server = "echo", capabilities = ToolCapabilities::NONE)]
 impl Demo {
-    /// Echo the input
+    /// Echo the message with the call ID.
     #[tool(name = "repeat")]
     async fn echo(&self, args: Args, #[context] ctx: CallCtx) -> Result<Value> {
         Ok(json!([args.text, ctx.call_id]))
     }
 
-    #[tool(stream, description = "A stream", capabilities = ToolCapabilities::STANDARD.with(Capability::Fork))]
+    #[tool(stream, description = "Check service availability.", capabilities = ToolCapabilities::STANDARD.with(Capability::Fork))]
     fn ping(&self) -> ToolStream<'_> {
         once(async { Ok(json!(true)) })
     }
@@ -58,14 +59,18 @@ async fn methods_describe_and_dispatch_the_same_tools() {
     let echo = &tools[1];
     assert!(echo.matches("_builtin", "echo", "repeat"));
     assert_eq!(echo.capabilities, ToolCapabilities::NONE);
-    assert_eq!(echo.description, "Echo the input");
+    assert_eq!(echo.description, "Echo the message with the call ID.");
     let schema = echo.input.as_ref().expect("schema").as_value();
+    assert_eq!(schema["description"], "Message to echo");
     assert_eq!(schema["required"], json!(["text"]));
     assert!(schema["properties"].get("ctx").is_none());
-    assert_eq!(schema["properties"]["text"]["description"], "Input text");
+    assert_eq!(
+        schema["properties"]["text"]["description"],
+        "Text to return unchanged"
+    );
     assert!(tools[0].capabilities.contains(Capability::Approval));
     assert!(tools[0].capabilities.contains(Capability::Fork));
-    assert_eq!(tools[0].description, "A stream");
+    assert_eq!(tools[0].description, "Check service availability.");
     assert_eq!(
         call("repeat", json!({"text":"hi"})).await.expect("echo"),
         ToolChunk::Finish(json!(["hi", "id"]))

@@ -11,23 +11,31 @@ use tools::{tool, tool_router};
 #[derive(Clone)]
 pub struct Modules(Weak<Coordinator>);
 
+/// An installed Mod
 #[derive(Deserialize, JsonSchema, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct ModName {
+    /// Mod name from its manifest
     pub name: String,
 }
 
+/// A model provided by an installed Mod
 #[derive(Deserialize, JsonSchema, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct ModelKey {
+    /// Name of the Mod that provides the model
     pub source: String,
+    /// Model name within the Mod
     pub model: String,
 }
 
+/// A proposed rewrite rule and a sample request
 #[derive(Deserialize, JsonSchema, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct RuleExample {
+    /// Model rule to apply to the sample
     pub change: ModelRule,
+    /// Sample JSON request body before rewriting
     pub body: Value,
 }
 
@@ -60,54 +68,44 @@ impl Modules {
 
 #[tool_router(host, source = "mods")]
 impl Modules {
-    #[tool(
-        description = "Show Mod format, field meanings, defaults, resource directories and working examples. Use before creating Mods."
-    )]
+    #[tool(description = "Show the Mod format, defaults and examples.")]
     pub fn mod_spec(&self) -> Result<Value> {
         Ok(self.coordinator()?.store.mod_spec())
     }
 
-    #[tool(description = "List all installed Mods, including those disabled in this topic.")]
+    #[tool(description = "List installed Mods, including disabled ones.")]
     pub fn list_mods(&self) -> Result<Vec<ModInfo>> {
         Ok(self.coordinator()?.store.list())
     }
 
-    #[tool(
-        description = "Inspect Mod scan failures by relative path, including whether the last valid package is still active."
-    )]
+    #[tool(description = "Show Mod scan errors and whether the last valid version remains active.")]
     pub fn diagnostics(&self) -> Result<Vec<module::ModDiagnostic>> {
         Ok(self.coordinator()?.store.diagnostics())
     }
 
-    #[tool(description = "Read a Mod and revision for editing. Keep secret placeholders intact.")]
+    #[tool(description = "Read a Mod's editable files and revision with secrets masked.")]
     pub async fn read_mod(&self, args: ModName) -> Result<ModFiles> {
         self.read(move |s| s.read_mod(&args.name)).await
     }
 
     #[tool(
-        description = "Validate a proposed install or update without publishing. Review affected files and available models."
+        description = "Validate a Mod installation or update and preview affected files and models."
     )]
     pub async fn preview_mod(&self, args: ModFiles) -> Result<ModPreview> {
         self.read(move |s| s.preview_mod(&args)).await
     }
 
-    #[tool(
-        description = "Install a new Mod. Pass complete files without a revision. Enable it separately for this topic."
-    )]
+    #[tool(description = "Install a new Mod without enabling it in this topic.")]
     pub async fn install(&self, args: ModFiles) -> Result<ModInfo> {
         self.change(false, move |s| s.install(args)).await
     }
 
-    #[tool(
-        description = "Update shared Mod files with the revision from read_mod. Affects every topic using the Mod."
-    )]
+    #[tool(description = "Update shared Mod files for all topics using the Mod.")]
     pub async fn update(&self, args: ModFiles) -> Result<ModInfo> {
         self.change(false, move |s| s.update(args)).await
     }
 
-    #[tool(
-        description = "Rescan installed Mods and retry failed MCP services. Does not change per-topic selections."
-    )]
+    #[tool(description = "Rescan installed Mods and retry failed MCP services.")]
     pub async fn rescan(&self) -> Result<Vec<ModInfo>> {
         self.change(true, |s| {
             s.rescan()?;
@@ -116,37 +114,29 @@ impl Modules {
         .await
     }
 
-    #[tool(
-        description = "Explain model request rewrite rules, paths, operations, expressions and conditions with examples."
-    )]
+    #[tool(description = "Show model request rewrite syntax and examples.")]
     pub fn rule_spec(&self) -> Result<Value> {
         Ok(self.coordinator()?.store.rule_spec())
     }
 
-    #[tool(description = "Read a shared model rule and revision. Source is the Mod name.")]
+    #[tool(description = "Read a model's request rewrite rule and Mod revision.")]
     pub async fn read_rule(&self, args: ModelKey) -> Result<ModelRule> {
         self.read(move |s| s.read_rule(&args.source, &args.model))
             .await
     }
 
-    #[tool(
-        description = "Validate an ordered request rewrite rule with the runtime compiler. No write."
-    )]
+    #[tool(description = "Check a model's request rewrite rule without saving it.")]
     pub async fn validate_rule(&self, args: ModelRule) -> Result<()> {
         self.read(move |s| s.validate_rule(&args)).await
     }
 
-    #[tool(
-        description = "Preview a model rule against a sample JSON body. Does not make a provider request."
-    )]
+    #[tool(description = "Preview a request rewrite without contacting the provider.")]
     pub async fn preview_rule(&self, args: RuleExample) -> Result<RulePreview> {
         self.read(move |s| s.preview_rule(&args.change, args.body))
             .await
     }
 
-    #[tool(
-        description = "Create or replace a shared model rule using read_rule revision. Set rule to null to delete. All topics using this model are affected."
-    )]
+    #[tool(description = "Set or remove a model's request rewrite rule across all topics.")]
     pub async fn write_rule(&self, args: ModelRule) -> Result<ModInfo> {
         self.change(false, move |s| s.write_rule(args)).await
     }

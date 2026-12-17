@@ -45,22 +45,29 @@ impl AgentCaller {
     }
 }
 
+/// A model or tool node in this session
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
+    /// ID of the target node
     pub node_id: NodeId,
 }
 
+/// Optional node selection in this session
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Scope {
+    /// Node ID. Omit to list all nodes or read the caller's token usage
     pub node_id: Option<NodeId>,
 }
 
+/// Background task and wait duration
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitArgs {
+    /// Background task node ID, excluding the current call and its ancestors
     pub node_id: NodeId,
+    /// Maximum wait in milliseconds. Use 0 to check immediately
     pub timeout_ms: u32,
 }
 
@@ -82,9 +89,7 @@ pub struct AgentTools;
 
 #[tool_router(host, source = "nodes")]
 impl AgentTools {
-    #[tool(
-        description = "Identify the current topic, session, calling model node, parent and executing tool node."
-    )]
+    #[tool(description = "Identify the current topic, session, calling model and executing node.")]
     pub async fn identity(&self, #[context] actor: Arc<AgentCaller>) -> Result<Identity> {
         let node = actor.handle()?.node(actor.node_id()).await?;
         Ok(Identity {
@@ -96,19 +101,17 @@ impl AgentTools {
         })
     }
 
-    #[tool(
-        description = "Inspect a node's children, tool, call ID, spawn options, execution phase, background mode and creation time."
-    )]
+    #[tool(description = "Inspect a node's execution state and children.")]
     pub async fn status(&self, args: Target, #[context] actor: Arc<AgentCaller>) -> Result<Node> {
         actor.handle()?.node(args.node_id).await
     }
 
-    #[tool(description = "Inspect all nodes in this session or the subtree rooted at node_id.")]
+    #[tool(description = "Inspect the session's execution tree or a subtree.")]
     pub async fn tree(&self, args: Scope, #[context] actor: Arc<AgentCaller>) -> Result<Vec<Node>> {
         actor.snapshot().await?.into_subtree(args.node_id)
     }
 
-    #[tool(description = "List all background tasks in this session, including completed tasks.")]
+    #[tool(description = "List this session's background tasks in all states.")]
     pub async fn background(&self, #[context] actor: Arc<AgentCaller>) -> Result<Vec<Node>> {
         Ok(actor
             .handle()?
@@ -119,9 +122,7 @@ impl AgentTools {
             .collect())
     }
 
-    #[tool(
-        description = "List calls waiting for approval with node IDs, tools, call IDs and spawn options."
-    )]
+    #[tool(description = "List calls awaiting approval in this session.")]
     pub async fn approvals(&self, #[context] actor: Arc<AgentCaller>) -> Result<Vec<Node>> {
         Ok(actor
             .handle()?
@@ -132,7 +133,7 @@ impl AgentTools {
             .collect())
     }
 
-    #[tool(description = "Read a node's execution outcome, returned value or error.")]
+    #[tool(description = "Read a node's outcome, output or error.")]
     pub async fn result(
         &self,
         args: Target,
@@ -141,9 +142,7 @@ impl AgentTools {
         Ok(actor.handle()?.node(args.node_id).await?.task_result())
     }
 
-    #[tool(
-        description = "Cancel an active descendant and its subtree. Reports the IDs actually cancelled. You cannot cancel yourself, your ancestors or sibling branches."
-    )]
+    #[tool(description = "Cancel an active descendant and its subtree.")]
     pub async fn cancel(
         &self,
         args: Target,
@@ -152,7 +151,10 @@ impl AgentTools {
         actor.cancel(args.node_id).await
     }
 
-    #[tool(description = "Wait up to timeout_ms for a background task to finish and return its result. Zero checks immediately. Timeout leaves it running.", timeout = wait_timeout)]
+    #[tool(
+        description = "Wait for a background task's result without cancelling it on timeout.",
+        timeout = wait_timeout
+    )]
     pub async fn wait(
         &self,
         args: WaitArgs,
@@ -174,9 +176,7 @@ impl AgentTools {
             .await
     }
 
-    #[tool(
-        description = "Read token usage from the latest completed model reply, or null if unreported. Omit node_id to query the calling node."
-    )]
+    #[tool(description = "Read token usage for the latest model reply, or null if unreported.")]
     pub async fn usage(
         &self,
         args: Scope,
@@ -190,9 +190,7 @@ impl AgentTools {
             .and_then(|message| message.meta.usage))
     }
 
-    #[tool(
-        description = "List tool hosts, callable models and tools visible to model nodes in this session. Filter by host_source, source, server_name or tool_name. Set include_schema to inspect parameters."
-    )]
+    #[tool(description = "List tool hosts, callable models and tools available in this session.")]
     pub async fn catalog(
         &self,
         args: CatalogQuery,

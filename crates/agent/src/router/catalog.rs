@@ -6,13 +6,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strum::IntoEnumIterator;
 
+/// Exact-match filters for model and tool entries
 #[derive(Deserialize, Default, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CatalogQuery {
+    /// Host name, such as "nodes" or "mcp". Use "agent" for models
     pub host_source: Option<String>,
+    /// Mod name or "_builtin" for built-in tools
     pub source: Option<String>,
+    /// Server name. Use "model" for callable models
     pub server_name: Option<String>,
+    /// Tool or model name without the routing prefix
     pub tool_name: Option<String>,
+    /// Include each matching entry's input schema
     pub include_schema: bool,
 }
 

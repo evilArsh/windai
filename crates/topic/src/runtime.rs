@@ -76,16 +76,12 @@ pub struct Runtime {
 
 #[tool_router(host, source = "runtime")]
 impl Runtime {
-    #[tool(
-        description = "Inspect Windai version, OS, architecture, current topic and data paths with their purposes."
-    )]
+    #[tool(description = "Show the Windai version, system details and data paths.")]
     pub fn environment(&self) -> &RuntimeInfo {
         &self.info
     }
 
-    #[tool(
-        description = "List MCP services visible to this topic, connection status, failure stage and available tools."
-    )]
+    #[tool(description = "List this topic's MCP services, connection status and tools.")]
     pub fn services(&self) -> Vec<McpEvent> {
         self.registry.services()
     }

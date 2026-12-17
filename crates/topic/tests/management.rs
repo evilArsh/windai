@@ -86,7 +86,7 @@ struct Application;
 
 #[tool_router(host, source = "application")]
 impl Application {
-    #[tool(description = "Show application help.")]
+    #[tool(description = "Read application help.")]
     fn help(&self) -> &'static str {
         "Application help"
     }

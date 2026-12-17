@@ -46,14 +46,15 @@ fn absolute_path(path: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// File and byte range to read
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ReadArgs {
-    /// Absolute path of the file to read.
+    /// Absolute path to the input file
     path: String,
-    /// Byte offset to start reading from. Defaults to 0.
+    /// Starting byte offset. Defaults to 0
     offset: Option<u64>,
-    /// Maximum number of bytes to read. Defaults to 1 MiB; larger values are capped.
+    /// Byte limit, at least 1. Default and maximum are 1 MiB
     limit: Option<u64>,
 }
 
@@ -67,14 +68,15 @@ struct ReadResult {
     content: Option<String>,
 }
 
+/// Destination file and text to write
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WriteArgs {
-    /// Absolute path of the file to write.
+    /// Absolute path to the output file
     path: String,
-    /// Text to write.
+    /// UTF-8 text to write
     data: String,
-    /// Append to the file instead of replacing it. Defaults to false.
+    /// Append to existing contents. Defaults to false (overwrite)
     #[serde(default)]
     append: bool,
 }
@@ -89,17 +91,18 @@ fn default_true() -> bool {
     true
 }
 
+/// Directory and traversal limits
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ScanArgs {
-    /// Absolute path of the directory to scan.
+    /// Absolute path to the directory to scan
     path: String,
-    /// Whether to scan subdirectories. Defaults to true.
+    /// Descend into subdirectories. Defaults to true
     #[serde(default = "default_true")]
     recursive: bool,
-    /// Maximum depth of subdirectories to list. 0 lists direct children only.
+    /// Recursion depth, unlimited by default. Use 0 for direct children only
     max_depth: Option<u32>,
-    /// Maximum number of entries to return. Must be positive; defaults to 2000.
+    /// Maximum entries to return, at least 1. Defaults to 2000
     #[schemars(range(min = 1))]
     limit: Option<usize>,
 }
@@ -119,21 +122,22 @@ struct ScanEntry {
     size: Option<u64>,
 }
 
+/// Program and execution settings
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ExecArgs {
-    /// Executable name or path, without shell syntax or arguments.
+    /// Executable name or path without arguments or shell syntax
     #[schemars(length(min = 1))]
     command: String,
-    /// Command-line arguments, one string per argument. Omit for a program with no arguments.
+    /// Arguments in order, one string each. Defaults to an empty list
     #[serde(default)]
     args: Vec<String>,
-    /// Working directory. Defaults to the topic's working directory.
+    /// Override the topic's working directory for this process
     cwd: Option<String>,
-    /// Environment variables to add or override.
+    /// Environment variables to add or override
     #[serde(default)]
     env: BTreeMap<String, String>,
-    /// Timeout in milliseconds. Must be positive; defaults to 30000.
+    /// Positive timeout in milliseconds. Defaults to 30000
     #[schemars(range(min = 1))]
     timeout_ms: Option<u64>,
 }
@@ -154,22 +158,19 @@ fn io_error(path: &Path, error: std::io::Error) -> ToolError {
 
 #[tool_router(host, source = "fs")]
 impl Fs {
-    /// Read a file. Returns the file size and the requested text slice; binary content is not returned.
-    #[tool]
+    #[tool(description = "Read a file's size and text, omitting binary content.")]
     async fn read(&self, args: ReadArgs) -> Result<ReadResult> {
         let path = absolute_path(&args.path)?;
         blocking(move || read_blocking(path, args)).await
     }
 
-    /// Write text to a file, creating parent directories as needed.
-    #[tool]
+    #[tool(description = "Write text to a file and create missing parent directories.")]
     async fn write(&self, args: WriteArgs) -> Result<WriteResult> {
         let path = absolute_path(&args.path)?;
         blocking(move || write_blocking(path, args)).await
     }
 
-    /// List a directory tree.
-    #[tool]
+    #[tool(description = "List directory entries without following symbolic links.")]
     async fn scan(&self, args: ScanArgs) -> Result<ScanResult> {
         let limit = match args.limit {
             Some(0) => return Err(ToolError::Denied("limit must be positive".into())),
@@ -180,8 +181,11 @@ impl Fs {
         blocking(move || scan_blocking(root, args, limit)).await
     }
 
-    /// Run a non-interactive program without a shell. Only params.command is required. Streams both outputs and returns stdout plus diagnostics on failure.
-    #[tool(stream, timeout = exec_timeout)]
+    #[tool(
+        stream,
+        description = "Run a non-interactive program without a shell and stream stdout and stderr.",
+        timeout = exec_timeout
+    )]
     fn exec(&self, mut args: ExecArgs) -> ToolStream<'_> {
         Box::pin(try_stream! {
             args.cwd.get_or_insert_with(|| self.0.to_string_lossy().into_owned());

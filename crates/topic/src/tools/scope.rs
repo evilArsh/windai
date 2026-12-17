@@ -8,26 +8,36 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tools::{tool, tool_router};
 
+/// Model selection for this topic
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSelection {
+    /// Name of the Mod that provides the model
     pub source: String,
+    /// Model name within the Mod
     pub model: String,
+    /// Whether to enable the model in this topic
     pub enabled: bool,
 }
 
+/// A session in this topic
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionKey {
+    /// Session ID, unique within the topic and valid as a file name
     pub id: String,
 }
 
+/// A page of conversation excerpts
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionPage {
+    /// ID of the session to read in this topic
     pub id: String,
+    /// Number of messages to skip. Defaults to 0
     #[serde(default)]
     pub offset: usize,
+    /// Maximum messages to return, from 1 to 50. Defaults to 10
     #[schemars(range(min = 1, max = 50))]
     pub limit: Option<usize>,
 }
@@ -54,28 +64,22 @@ fn excerpt(text: &str) -> String {
 
 #[tool_router(host, source = "topic")]
 impl Scope {
-    #[tool(
-        description = "Inspect the current topic, working directory, installed and enabled Mods, resources, model selections, availability and context limits."
-    )]
+    #[tool(description = "Inspect this topic's settings, Mods, resources and model availability.")]
     pub async fn inspect(&self) -> Result<TopicSnapshot> {
         self.handle()?.snapshot().await
     }
 
-    #[tool(description = "Enable an installed Mod for this topic only.")]
+    #[tool(description = "Enable an installed Mod in this topic.")]
     pub async fn enable_mod(&self, args: ModName) -> Result<()> {
         self.handle()?.enable_mod(args.name).await
     }
 
-    #[tool(
-        description = "Unload a Mod from this topic by disabling it. Keeps the installed files and all other topics unchanged."
-    )]
+    #[tool(description = "Disable a Mod in this topic without uninstalling it.")]
     pub async fn disable_mod(&self, args: ModName) -> Result<()> {
         self.handle()?.disable_mod(args.name).await
     }
 
-    #[tool(
-        description = "Enable or disable one model in this topic. Other model selections remain unchanged."
-    )]
+    #[tool(description = "Enable or disable a model in this topic.")]
     pub async fn set_model_enabled(&self, args: ModelSelection) -> Result<()> {
         let id = ModelId {
             source: args.source,
@@ -84,24 +88,18 @@ impl Scope {
         self.handle()?.set_model_enabled(id, args.enabled).await
     }
 
-    #[tool(
-        description = "List saved sessions of this topic with their open state and modification time. Use session_history to read messages."
-    )]
+    #[tool(description = "List this topic's saved sessions, most recently modified first.")]
     pub async fn sessions(&self) -> Result<Vec<SessionInfo>> {
         self.handle()?.list_sessions().await
     }
 
-    #[tool(
-        description = "Create and open a new, empty session with a unique ID in this topic. Leaves the UI selection unchanged."
-    )]
+    #[tool(description = "Create and open an empty session without switching the UI to it.")]
     pub async fn create_session(&self, args: SessionKey) -> Result<SessionReport> {
         self.handle()?.create_session(&args.id).await?;
         self.session_status(args).await
     }
 
-    #[tool(
-        description = "Open an existing session in this topic without switching the foreground UI."
-    )]
+    #[tool(description = "Open a saved session without switching the UI to it.")]
     pub async fn open_session(&self, args: SessionKey) -> Result<SessionReport> {
         let topic = self.handle()?;
         if !topic.list_sessions().await?.iter().any(|s| s.id == args.id) {
@@ -111,7 +109,7 @@ impl Scope {
         self.session_status(args).await
     }
 
-    #[tool(description = "Close another idle session in this topic. Preserves its saved history.")]
+    #[tool(description = "Close another idle session while preserving its history.")]
     pub async fn close_session(
         &self,
         args: SessionKey,
@@ -124,9 +122,7 @@ impl Scope {
         topic.close_idle_session(args.id).await
     }
 
-    #[tool(
-        description = "Inspect saved or running session state without opening a closed session."
-    )]
+    #[tool(description = "Check a session's state without opening it.")]
     pub async fn session_status(&self, args: SessionKey) -> Result<SessionReport> {
         let topic = self.handle()?;
         let open = topic.active_session(&args.id).await?.is_some();
@@ -141,7 +137,7 @@ impl Scope {
     }
 
     #[tool(
-        description = "Read paged root conversation excerpts in this topic. Offset is zero-based, limit defaults to 10. Omits reasoning, tools and system instructions."
+        description = "Read user and assistant text excerpts from a session's root conversation."
     )]
     pub async fn session_history(&self, args: SessionPage) -> Result<Vec<SessionMessage>> {
         let nodes = self.handle()?.session_history(&args.id).await?;

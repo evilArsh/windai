@@ -825,22 +825,25 @@ async fn node_tools_observe_trusted_session_pending_background_calls_and_actual_
     assert_eq!(who["parent_id"], Value::Null);
     assert_eq!(who["executor_id"], 3);
     assert_eq!(who["model"]["name"], "chat");
+    let child = handle.node(2).await.unwrap();
+    assert_eq!(
+        json!(child.spawn().unwrap()),
+        json!({
+            "tool": "agent_m_demo_m_model_m_chat",
+            "kind": "model_run",
+            "call_id": "later",
+            "options": {"mode": "background", "approval": true, "fork": false}
+        })
+    );
     let status = tool_reply(&next, "inspect");
-    assert!(status["created_at"].is_i64());
     assert_eq!(
         status,
         json!({
             "node_id": 2,
             "children": [],
-            "spawn": {
-                "tool": "agent_m_demo_m_model_m_chat",
-                "kind": "model_run",
-                "call_id": "later",
-                "options": {"mode": "background", "approval": true, "fork": false}
-            },
             "phase": "suspended",
             "background": true,
-            "created_at": status["created_at"]
+            "created_at": child.created_at()
         })
     );
     for id in ["pending", "background", "subtree"] {
@@ -952,9 +955,15 @@ async fn delegated_models_can_read_the_whole_tree_and_only_cancel_descendants() 
     assert_eq!(tree[0]["children"], json!([2, 3]));
     assert_eq!(tree[0]["phase"], "awaiting");
     assert_eq!(tree[2]["phase"], "suspended");
-    assert_eq!(tree[4]["spawn"]["kind"], "tool_call");
-    assert_eq!(tree[4]["spawn"]["call_id"], "own");
-    assert!(tree[4]["spawn"].get("params").is_none());
+    assert!(tree[4].get("spawn").is_none());
+    let node = handle
+        .node(tree[4]["node_id"].as_i64().unwrap())
+        .await
+        .unwrap();
+    let spawn = node.spawn().unwrap();
+    assert!(spawn.is_call());
+    assert_eq!(spawn.call_id(), Some("own"));
+    assert!(json!(spawn).get("params").is_none());
     let branch = tool_reply(&next, "branch");
     let ids: Vec<_> = branch
         .as_array()

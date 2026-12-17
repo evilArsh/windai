@@ -339,7 +339,7 @@ mod tests {
     use super::{Backend, Current, Reason, Request, Resource, SessionRow, Update};
     use agent::context::{Context, Kind, ModelId, TurnId};
     use agent::log::Log;
-    use ai::{Content, Message, Role};
+    use ai::{Content, Message, Role, Tools};
     use serde_json::{Value, json};
     use std::fs;
     use std::net::Ipv4Addr;
@@ -352,6 +352,47 @@ mod tests {
     use tokio::time::timeout;
     use topic::{SessionInfo, TopicHandle};
     use utils::dirs::AppDirs;
+
+    #[tokio::test]
+    async fn builtin_tools_describe_their_arguments_and_fields() {
+        fn check_schema(path: &str, schema: &Value) {
+            assert!(
+                schema["description"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "missing description for {path}"
+            );
+            for key in ["properties", "$defs"] {
+                if let Some(fields) = schema[key].as_object() {
+                    for (name, field) in fields {
+                        check_schema(&format!("{path}.{name}"), field);
+                    }
+                }
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let app = Backend::open(AppDirs::under(tmp.path()), tmp.path(), NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        let session = app.topic.open_session("tools").await.unwrap();
+        let tools = session.router().await.unwrap().tools();
+        assert!(!tools.is_empty());
+        for Tools::Function(tool) in tools {
+            assert!(
+                tool.description.is_some_and(|s| !s.trim().is_empty()),
+                "missing description for {}",
+                tool.name
+            );
+            let parameters = tool.parameters.unwrap();
+            let fields = &parameters["properties"];
+            check_schema(&format!("{}.params", tool.name), &fields["params"]);
+            if let Some(options) = fields.get("options") {
+                check_schema(&format!("{}.options", tool.name), options);
+            }
+        }
+        app.allocator.shutdown().await;
+    }
 
     #[test]
     fn session_titles_use_the_first_root_input_and_exclude_merged_prompts() {

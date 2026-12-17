@@ -11,9 +11,11 @@ use tools::{
     ToolRequest, ToolRouter, ToolStream, tool, tool_handler, tool_router,
 };
 
+/// A new Mod to install
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct InstallArgs {
+    /// Mod name. The name builtin is reserved
     #[schemars(length(min = 1))]
     name: String,
 }
@@ -40,7 +42,7 @@ struct Service {
 
 #[tool_router(router = modules, server = "mods")]
 impl Service {
-    #[tool]
+    #[tool(description = "Install a Mod.")]
     async fn install(&self, args: InstallArgs) -> Result<ModInfo> {
         if args.name == "builtin" {
             return Err(ReservedName);
@@ -48,7 +50,7 @@ impl Service {
         Ok(ModInfo { name: args.name })
     }
 
-    #[tool]
+    #[tool(description = "Identify the service owner.")]
     fn owner(&self, #[context] state: Arc<State>) -> String {
         state.owner.clone()
     }
@@ -56,7 +58,7 @@ impl Service {
 
 #[tool_router(router = events, server = "jobs")]
 impl Service {
-    #[tool(stream)]
+    #[tool(stream, description = "Stream job progress until completion.")]
     fn watch(&self) -> ToolStream<'_> {
         stream::iter(["starting", "running"])
             .map(|text| Ok(ToolChunk::Delta(ToolDelta::Text { text: text.into() })))

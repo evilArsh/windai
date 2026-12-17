@@ -18,6 +18,7 @@ pub mod private {
     use schemars::JsonSchema;
     use serde::Deserialize;
 
+    /// Pass an empty object
     #[derive(Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     pub struct Empty {}

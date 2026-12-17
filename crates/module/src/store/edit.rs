@@ -16,13 +16,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use utils::name::is_file_component;
 
+/// Files for a Mod installation or update
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModFiles {
+    /// Mod name as declared in mod.json
     pub name: String,
-    /// Complete UTF-8 files keyed by slash-separated paths relative to the mod root
+    /// Full UTF-8 text keyed by slash-separated paths relative to the Mod root. Keep secret placeholders
     pub files: BTreeMap<String, String>,
-    /// Omit to install. Updates require the revision returned by read_mod
+    /// Revision from read_mod for updates. Omit for new installations
     #[serde(default)]
     pub revision: Option<String>,
 }

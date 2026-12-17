@@ -19,8 +19,7 @@ struct SkillInfo {
 
 #[tool_router(host, source = "skills")]
 impl Skills {
-    /// List skills available in this topic.
-    #[tool]
+    #[tool(description = "List this topic's skills and their SKILL.md paths.")]
     fn list(&self) -> SkillList {
         let skills = self
             .0

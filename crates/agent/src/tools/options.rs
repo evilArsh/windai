@@ -26,10 +26,10 @@ use tools::{Capability, ToolCapabilities};
 #[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    /// Execute the tool call synchronously.
+    /// Wait for the result
     #[default]
     Sync,
-    /// Execute the tool call in the background (non-blocking).
+    /// Return immediately while the task runs
     Background,
 }
 
@@ -42,14 +42,15 @@ impl Mode {
     }
 }
 
+/// Execution options for this call
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CallOptions {
-    /// Wait for the result (sync) or continue while the task runs in the background.
+    /// When to return control to the caller
     pub mode: Mode,
-    /// Inherit completed conversation rounds before the current user request.
+    /// Inherit completed conversation rounds before the current user request
     pub fork: bool,
-    /// Request human approval before starting this call.
+    /// Request human approval before starting the call
     pub approval: bool,
 }
 

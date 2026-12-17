@@ -45,7 +45,7 @@ pub struct TuiTools;
 
 #[tool_router(host, source = "tui")]
 impl TuiTools {
-    #[tool(description = "Read Windai terminal commands, key bindings and setup instructions.")]
+    #[tool(description = "Show Windai terminal commands, shortcuts and setup help.")]
     pub fn help(&self) -> String {
         dialog::help_text()
     }

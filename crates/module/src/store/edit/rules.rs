@@ -9,15 +9,19 @@ use serde_json::Value;
 use std::fmt;
 use std::path::Path;
 
+/// A model's request rewrite rule
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModelRule {
+    /// Name of the Mod that provides the model
     pub source: String,
+    /// Model name within the Mod
     pub model: String,
-    /// A single operation, an ordered array, or null to remove the rule
+    /// One operation, an ordered array of operations, or null to remove the rule
     #[serde(deserialize_with = "Deserialize::deserialize")]
     #[schemars(required)]
     pub rule: Option<Value>,
+    /// Current Mod revision returned by read_rule
     pub revision: String,
 }
 
