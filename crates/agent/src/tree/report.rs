@@ -12,7 +12,6 @@ impl Serialize for Node {
         let mut state = serializer.serialize_struct("Node", 6)?;
         state.serialize_field("node_id", &self.id())?;
         state.serialize_field("children", self.children())?;
-        state.serialize_field("spawn", &self.spawn())?;
         state.serialize_field("phase", &self.phase())?;
         state.serialize_field("background", &self.spawn().is_some_and(Spawn::is_detached))?;
         state.serialize_field("created_at", &self.created_at())?;
