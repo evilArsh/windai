@@ -90,6 +90,7 @@ fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) -> Action {
 fn running(text: &str, children: i64) -> Tree {
     let mut tree = Tree::new(broadcast::channel(64).0);
     tree.reduce(event::Event::Enqueue {
+        config: None,
         node: None,
         input: Message::new(Role::User, vec![Content::new_text(text)]),
     });
@@ -99,7 +100,7 @@ fn running(text: &str, children: i64) -> Tree {
                 Step::Spawn(Spawn {
                     tool: format!("child{i}"),
                     options: Default::default(),
-                    target: SpawnTarget::Model {
+                    target: SpawnTarget::ModelRun {
                         call_id: Some(format!("call{i}")),
                         input: vec![Content::new_text("子任务")],
                     },
@@ -144,7 +145,61 @@ fn present(app: &mut App, tree: &Tree, partial: Option<(i64, &str)>) {
 }
 
 #[test]
-fn usage_bar_and_details_use_only_the_latest_root_reply() {
+fn usage_bar_and_cache_details_match_reported_tokens() {
+    let mut app = App::default();
+    let mut tree = running("task", 0);
+    let id = ModelId {
+        source: "demo".into(),
+        name: "chat".into(),
+    };
+    app.catalog.snapshot.models.push(ModelInfo {
+        id: id.clone(),
+        enabled: true,
+        available: true,
+        unavailable_reason: None,
+        description: String::new(),
+        adapter: AdapterType::OpenAICompletion,
+        context_window: Some("1m".into()),
+    });
+    let mut answer = Message::new(Role::Assistant, vec![Content::new_text("answer")]);
+    answer.meta.usage = Some(Usage {
+        input_tokens: 91_915,
+        output_tokens: 1_958,
+        cached_input_tokens: Some(89_088),
+        cache_write_tokens: Some(100),
+    });
+    let mut result = Kind::message(answer);
+    if let Kind::Message { model, adapter, .. } = &mut result {
+        *model = Some(id);
+        *adapter = Some(AdapterType::OpenAICompletion);
+    }
+    tree.reduce(event::Event::Completed {
+        node: 1,
+        job: 1,
+        result,
+        plan: None,
+    });
+    present(&mut app, &tree, None);
+    let frame = draw(&mut app, 88, 24);
+    let bar = line(&frame, app.screen.usage.y);
+    assert!(bar.contains("↑91.9k ↓2k │ 9%/1m │ 93.9k"), "{bar}");
+    assert_eq!(app.main.pane.doc.text().matches('↑').count(), 0);
+    command(&mut app, "/usage");
+    draw(&mut app, 88, 24);
+    let text = app.popup.as_ref().unwrap().transcript.pane.doc.text();
+    for value in [
+        "总量  93873",
+        "缓存命中率  96.9%",
+        "未缓存输入  2827",
+        "实际消耗  4785",
+        "上下文剩余约 906127",
+    ] {
+        assert!(text.contains(value), "{value} missing from {text}");
+    }
+}
+
+#[test]
+fn usage_sums_root_replies_but_context_uses_one_request() {
     let id = ModelId {
         source: "demo".into(),
         name: "chat".into(),
@@ -177,6 +232,7 @@ fn usage_bar_and_details_use_only_the_latest_root_reply() {
     let previous = Usage {
         input_tokens: 8000,
         output_tokens: 500,
+        cached_input_tokens: Some(1000),
         ..Default::default()
     };
     let latest = Usage {
@@ -220,29 +276,31 @@ fn usage_bar_and_details_use_only_the_latest_root_reply() {
     let hit = app.screen.usage;
     assert_eq!(hit.y + 1, app.screen.input_box.y);
     let bar = line(&frame, hit.y);
-    assert!(bar.contains("实际消耗 3000"), "{bar}");
-    assert!(!bar.contains(['↑', '↓', '%', 'Σ']));
+    assert!(bar.contains("↑18k ↓1.5k │ 实际消耗 10500 │ 19.5k"), "{bar}");
+    assert!(!bar.contains('%'));
     mouse(&mut app, DOWN, hit.x, hit.y);
     draw(&mut app, 100, 28);
     let text = app.popup.as_ref().unwrap().transcript.pane.doc.text();
     for value in [
-        "总量  11000",
-        "缓存命中率  80.0%",
-        "未缓存输入  2000",
-        "缓存读取  8000",
-        "输出  1000",
-        "实际消耗  3000",
+        "总量  19500",
+        "缓存命中率  50.0%",
+        "未缓存输入  9000",
+        "缓存读取  9000",
+        "输出  1500",
+        "实际消耗  10500",
     ] {
         assert!(text.contains(value), "{value} missing from {text}");
     }
-    assert!(!text.contains("子模型"));
+    assert!(text.contains("子模型合计  ↑8000 ↓500"));
+    assert!(!text.contains("最近一次请求") && !text.contains("本次"));
+    assert!(!app.main.pane.doc.text().contains('↑'));
     key(&mut app, KeyCode::Esc);
     app.update(Update::Resources(catalog, Refresh::Sync));
     let frame = draw(&mut app, 100, 28);
     let bar = line(&frame, app.screen.usage.y);
-    assert!(bar.contains("↑10k ↓1k │ 11%/100k │ 本次 11k"), "{bar}");
+    assert!(bar.contains("↑18k ↓1.5k │ 11%/100k │ 19.5k"), "{bar}");
     let narrow = draw(&mut app, 20, 10);
-    assert!(line(&narrow, app.screen.usage.y).contains("本次 11k"));
+    assert!(line(&narrow, app.screen.usage.y).contains("19.5k"));
     command(&mut app, "/usage");
     draw(&mut app, 100, 28);
     assert!(
@@ -257,18 +315,25 @@ fn usage_bar_and_details_use_only_the_latest_root_reply() {
     );
 
     log.extend(turn(1, None));
+    app.update(snapshot(log.clone()));
+    draw(&mut app, 100, 28);
+    assert!(!app.screen.usage.is_empty());
+    let text = app.popup.as_ref().unwrap().transcript.pane.doc.text();
+    assert!(text.contains("总量  19500") && !text.contains("上下文剩余"));
+    log.extend(turn(
+        1,
+        Some(Usage {
+            cached_input_tokens: None,
+            ..latest
+        }),
+    ));
     app.update(snapshot(log));
     draw(&mut app, 100, 28);
-    assert!(app.screen.usage.is_empty());
+    let text = app.popup.as_ref().unwrap().transcript.pane.doc.text();
     assert!(
-        app.popup
-            .as_ref()
-            .unwrap()
-            .transcript
-            .pane
-            .doc
-            .text()
-            .contains("暂无有效计量")
+        text.contains("总量  30500")
+            && text.contains("缓存命中率  —")
+            && text.contains("实际消耗  —")
     );
 }
 
@@ -418,6 +483,10 @@ fn help_lists_the_same_commands_as_the_menu_and_explains_stopping() {
         assert!(text.contains(key), "missing {key} in help");
     }
     assert!(!text.contains("/deny") && !text.contains("/approve "));
+    assert!(text.contains("Shift+Tab"));
+    let help = super::TuiTools.help();
+    assert!(help.contains("Shift+Tab") && help.contains("/init"));
+    assert!(!help.contains("/open") && !help.contains("/tools"));
 }
 
 #[test]
@@ -450,6 +519,7 @@ fn slash_commands_open_the_same_panels_as_function_keys() {
 fn clicking_or_selecting_outside_the_input_keeps_the_ime_cursor_on_the_draft() {
     let mut app = App::default();
     present(&mut app, &running("原文", 1), None);
+    key(&mut app, KeyCode::F(7));
     app.event(Event::Paste("保留".into()));
     let mut terminal = Terminal::new(TestBackend::new(108, 25)).unwrap();
     let mut cursor = |app: &mut App| {
@@ -492,8 +562,15 @@ fn sidebar_toggle_gives_space_to_the_transcript_and_keeps_input_on_narrow_termin
     let mut app = App::default();
     present(&mut app, &running("任务", 2), None);
     draw(&mut app, 104, 25);
+    assert!(app.screen.sidebar.is_empty());
+    assert_eq!(app.screen.main.y, 0);
+    key(&mut app, KeyCode::F(7));
+    let frame = draw(&mut app, 104, 25);
     let w = app.screen.main.width;
     let sidebar = app.screen.sidebar.width;
+    assert!(sidebar > 0);
+    assert_eq!(app.sidebar.layers[0].area.y, 0);
+    assert!(line(&frame, 0).contains("#1"));
     key(&mut app, KeyCode::F(7));
     draw(&mut app, 104, 25);
     assert!(app.screen.sidebar.is_empty());
@@ -594,6 +671,8 @@ fn escape_can_cancel_a_submission_before_the_first_snapshot() {
 fn retired_commands_are_unavailable_on_the_main_screen_and_in_popups() {
     let mut app = App::default();
     let removed = [
+        "/open",
+        "/tools",
         "/copy",
         "/approvals",
         "/top",
@@ -623,6 +702,33 @@ fn retired_commands_are_unavailable_on_the_main_screen_and_in_popups() {
 }
 
 #[test]
+fn shift_tab_requests_a_persisted_level_without_editing_the_draft() {
+    let mut app = App::default();
+    app.event(Event::Paste("中文草稿".into()));
+    assert_eq!(app.catalog.reason().label(), "medium");
+    for level in ["high", "xhigh", "max", "none", "low", "medium"] {
+        assert_eq!(
+            key(&mut app, KeyCode::BackTab),
+            Action::Request(Request::NextReason)
+        );
+        let mut catalog = Catalog::default();
+        catalog.snapshot.config = app.catalog.reason().next().config();
+        app.update(Update::Resources(catalog, Refresh::Sync));
+        let frame = draw(&mut app, 60, 18);
+        assert!(line(&frame, app.screen.input_box.bottom() - 1).contains(level));
+        assert_eq!(app.editor.value, "中文草稿");
+    }
+    assert_eq!(
+        app.event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT))),
+        Action::Request(Request::NextReason)
+    );
+    assert_eq!(
+        key(&mut app, KeyCode::Enter),
+        Action::Request(Request::Send("中文草稿".into()))
+    );
+}
+
+#[test]
 fn shell_movement_preserves_graphemes_and_shift_enter_inserts_a_new_line() {
     let mut app = App::default();
     app.event(Event::Paste("中文".into()));
@@ -637,7 +743,7 @@ fn shell_movement_preserves_graphemes_and_shift_enter_inserts_a_new_line() {
     ctrl(&mut app, 'b');
     key(&mut app, KeyCode::Char('后'));
     draw(&mut app, 100, 25);
-    assert!(!app.screen.sidebar.is_empty());
+    assert!(app.screen.sidebar.is_empty());
     ctrl(&mut app, 'j');
     app.event(modified(KeyCode::Enter, KeyModifiers::ALT));
     assert_eq!(
@@ -773,7 +879,8 @@ fn tree_selection_keeps_the_draft_active_and_survives_resize() {
     app.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
     draw(&mut app, 96, 25);
     assert!(!app.screen.sidebar.is_empty());
-    command(&mut app, "/open");
+    assert_eq!(app.sidebar.layers[0].list.selected, 1);
+    key(&mut app, KeyCode::Enter);
     assert!(matches!(
         app.popup.as_ref().map(|p| &p.kind),
         Some(Dialog::Node(2))
@@ -924,6 +1031,7 @@ fn log_popup_follows_events_and_freezes_selection_until_end() {
 fn node_popup_tracks_live_context_while_the_root_stays_pinned() {
     let mut app = App::default();
     let mut tree = running("根任务", 1);
+    key(&mut app, KeyCode::F(7));
     present(&mut app, &tree, Some((2, "## 片段")));
     draw(&mut app, 100, 25);
     let layer = app.sidebar.layers[0].area;
@@ -998,6 +1106,13 @@ fn abort_displays_one_status_instead_of_repeating_the_agent_marker() {
     draw(&mut app, 80, 18);
     let text = app.main.pane.doc.text();
     assert!(text.contains("已中止") && !text.contains("aborted"));
+}
+
+fn toggle_result(app: &mut App, number: usize) {
+    let doc = &app.main.pane.doc;
+    let at = doc.text().find(&format!("#{number} ")).unwrap();
+    let (row, _) = doc.position(at);
+    assert!(app.main.toggle_tool_at(row));
 }
 
 fn tool_results() -> Tree {
@@ -1113,31 +1228,18 @@ fn repeated_tool_calls_have_distinct_headers_even_on_narrow_screens() {
         rows.iter()
             .all(|row| row.contains("很长") && !row.contains("展开"))
     );
-    command(&mut app, "/tools");
-    let frame = draw(&mut app, 22, 14);
-    let y = app.popup.as_ref().unwrap().body.y;
-    assert!(line(&frame, y).contains("#2"));
-    assert!(line(&frame, y + 1).contains("#1"));
-    key(&mut app, KeyCode::Down);
-    key(&mut app, KeyCode::Enter);
-    draw(&mut app, 22, 14);
+    toggle_result(&mut app, 1);
     assert!(app.main.pane.doc.text().contains("first result"));
     assert!(!app.main.pane.doc.text().contains("second result"));
 }
 
 #[test]
-fn tool_picker_opens_the_chosen_result_and_preserves_it_on_reflow() {
+fn expanded_result_survives_reflow() {
     let mut app = App::default();
     let tree = tool_results();
     present(&mut app, &tree, None);
     draw(&mut app, 100, 24);
-    command(&mut app, "/tools");
-    let frame = draw(&mut app, 100, 24);
-    let body = app.popup.as_ref().unwrap().body;
-    assert!(line(&frame, body.y).contains("read_file"));
-    key(&mut app, KeyCode::Enter);
-    assert!(app.popup.is_none());
-    draw(&mut app, 100, 24);
+    toggle_result(&mut app, 2);
     key(&mut app, KeyCode::F(3));
     draw(&mut app, 44, 18);
     let text = app.main.pane.doc.text();
@@ -1150,14 +1252,13 @@ fn tool_replacement_keeps_following_results_and_live_content_aligned() {
     let tree = tool_results();
     present(&mut app, &tree, Some((1, "## 实时")));
     draw(&mut app, 100, 24);
-    let tools = app.main.tool_items();
     for (which, first, second) in [
         (1, true, false),
         (0, true, true),
         (1, false, true),
         (0, false, false),
     ] {
-        app.main.toggle_tool_id(&tools[which].id);
+        toggle_result(&mut app, 2 - which);
         let tail = format!("## 实时 {which} {first} {second}");
         present(&mut app, &tree, Some((1, &tail)));
         key(&mut app, KeyCode::End);
@@ -1171,7 +1272,7 @@ fn tool_replacement_keeps_following_results_and_live_content_aligned() {
         let (row, col) = doc.position(at);
         assert_eq!(doc.hit(row, col).start, at);
     }
-    app.main.toggle_tool_id(&tools[0].id);
+    toggle_result(&mut app, 2);
     app.update(Update::Current(Current {
         id: "different".into(),
         ..Current::default()
@@ -1286,6 +1387,7 @@ fn finishing_a_stream_and_toggling_context_details_reuse_assistant_markdown() {
         prompt: Message::new(Role::System, vec![Content::new_text("系统指令")]),
     });
     tree.reduce(event::Event::Enqueue {
+        config: None,
         node: None,
         input: Message::new(Role::User, vec![Content::new_text("任务")]),
     });
@@ -1342,6 +1444,7 @@ fn reading_history_defers_offscreen_deltas_until_the_live_block_is_visible() {
 #[test]
 fn local_scrollbars_and_splitter_do_not_scroll_the_root() {
     let mut app = App::default();
+    key(&mut app, KeyCode::F(7));
     let tree = running(&"内容\n".repeat(100), 35);
     present(&mut app, &tree, None);
     draw(&mut app, 110, 25);
@@ -1461,6 +1564,7 @@ async fn mod_tabs_and_local_scroll_use_only_the_chosen_mod() {
         },
         Refresh::Sync,
     ));
+    key(&mut app, KeyCode::F(7));
     draw(&mut app, 110, 24);
     let a = app.sidebar.layers[1].area;
     mouse(&mut app, MouseEventKind::ScrollDown, a.x, a.y);
@@ -1621,7 +1725,7 @@ fn small_terminal_and_resize_keep_the_sidebar_accessible() {
         key(&mut app, KeyCode::Esc);
     }
     let frame = draw(&mut app, 52, 15);
-    assert_eq!(frame[(1, 0)].bg, MINT);
+    assert!(line(&frame, 0).contains("中文内容"));
     assert!(app.screen.sidebar.is_empty());
     key(&mut app, KeyCode::F(7));
     draw(&mut app, 52, 15);
@@ -1678,6 +1782,7 @@ fn denying_a_fork_can_remove_the_entire_inherited_prefix_while_the_popup_is_open
         plan: None,
     });
     tree.reduce(event::Event::Enqueue {
+        config: None,
         node: None,
         input: Message::new(Role::User, vec![Content::new_text("任务")]),
     });
@@ -1696,7 +1801,7 @@ fn denying_a_fork_can_remove_the_entire_inherited_prefix_while_the_popup_is_open
                     approval: true,
                     ..Default::default()
                 },
-                target: SpawnTarget::Model {
+                target: SpawnTarget::ModelRun {
                     call_id: Some("call".into()),
                     input: vec![Content::new_text("审批任务")],
                 },

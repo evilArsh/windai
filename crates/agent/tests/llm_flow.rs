@@ -107,7 +107,7 @@ async fn drive(
     outputs: &mut BTreeMap<NodeId, Message>,
 ) -> Message {
     handle
-        .enqueue(None, common::user(task))
+        .enqueue(None, common::user(task), None)
         .await
         .expect("enqueue the user task");
     loop {

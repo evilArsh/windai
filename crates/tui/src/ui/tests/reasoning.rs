@@ -191,6 +191,7 @@ fn toggling_one_reply_reuses_the_other_reasoning_headers_and_markdown() {
     for job in 1..=2 {
         if job == 2 {
             tree.reduce(event::Event::Enqueue {
+                config: None,
                 node: None,
                 input: Message::new(Role::User, vec![Content::new_text("二")]),
             });

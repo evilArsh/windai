@@ -76,7 +76,14 @@ impl Router {
         Ok(self)
     }
 
-    pub fn model(&mut self, model: Model) -> Result<&mut Self> {
+    pub fn model(&mut self, mut model: Model) -> Result<&mut Self> {
+        if model.adapter.is_llm() {
+            model
+                .config
+                .get_or_insert_default()
+                .entry("stream")
+                .or_insert(Value::Bool(true));
+        }
         let id = ToolId::model(&model.source, &model.name);
         if self.models.contains_key(&id) {
             return Err(CoreError::ToolNameConflict { name: model.name });
@@ -188,7 +195,7 @@ impl Router {
         let id = ToolId::from_full_name(tool_name)
             .ok_or_else(|| CoreError::Denied(format!("invalid tool address: {tool_name}")))?;
         match &mut spawn.target {
-            SpawnTarget::Model { .. } => {
+            SpawnTarget::ModelRun { .. } => {
                 let model = self
                     .models
                     .get(&id)
@@ -199,7 +206,7 @@ impl Router {
                     Arc::clone(self),
                 )))
             }
-            SpawnTarget::Tool { call_id, params } => {
+            SpawnTarget::ToolCall { call_id, params } => {
                 let host = self
                     .host(&id.host_source)
                     .ok_or_else(|| CoreError::Denied(format!("unknown tool: {}", spawn.tool)))?;
@@ -259,12 +266,12 @@ impl RequestTools {
             .declared_name()
             .ok_or_else(|| CoreError::Denied(format!("invalid tool address: {tool}")))?;
         let target = if declared.id.host_source == MODEL_SOURCE {
-            SpawnTarget::Model {
+            SpawnTarget::ModelRun {
                 call_id: Some(call_id.to_owned()),
                 input: content_input(arg.params)?,
             }
         } else {
-            SpawnTarget::Tool {
+            SpawnTarget::ToolCall {
                 call_id: call_id.to_owned(),
                 params: Some(arg.params),
             }
@@ -461,6 +468,7 @@ mod tests {
 
     fn task_context() -> TaskContext {
         TaskContext {
+            config: None,
             node: 2,
             job: 1,
             cancel: CancellationToken::new(),
@@ -682,7 +690,7 @@ mod tests {
         };
         assert_eq!(unknown, "unknown");
         assert_eq!(empty, "empty");
-        let SpawnTarget::Model { input, .. } = &run.target else {
+        let SpawnTarget::ModelRun { input, .. } = &run.target else {
             panic!("expected model")
         };
         assert_eq!(run.call_id(), Some("child"));
@@ -824,7 +832,9 @@ mod tests {
             );
             assert_eq!(call.tool, tool);
             assert_eq!(call.call_id(), Some("c"));
-            assert!(matches!(call.target,SpawnTarget::Tool{params:Some(ref v),..} if v == "hello"));
+            assert!(
+                matches!(call.target,SpawnTarget::ToolCall{params:Some(ref v),..} if v == "hello")
+            );
         }
     }
 
@@ -926,7 +936,7 @@ mod tests {
         };
         let build = |params: &Value| {
             let mut input = call.clone();
-            let SpawnTarget::Tool { params: stored, .. } = &mut input.target else {
+            let SpawnTarget::ToolCall { params: stored, .. } = &mut input.target else {
                 panic!("tool")
             };
             *stored = Some(params.clone());
@@ -939,7 +949,7 @@ mod tests {
         assert!(
             matches!(empty_rx.recv().await, Some(Command::Event(Event::Failed { error, .. })) if error.contains("without a result"))
         );
-        let SpawnTarget::Tool {
+        let SpawnTarget::ToolCall {
             params: Some(params),
             ..
         } = &call.target

@@ -5,59 +5,17 @@ use ai::Content;
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "reason", rename_all = "snake_case")]
-enum WaitingFor<'a> {
-    Approval,
-    Children { node_ids: &'a [NodeId] },
-}
+use std::iter;
 
 impl Serialize for Node {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let waiting = match self.phase() {
-            Phase::Suspended => Some(WaitingFor::Approval),
-            Phase::Awaiting => Some(WaitingFor::Children {
-                node_ids: self.waiting_children(),
-            }),
-            _ => None,
-        };
-        let started = self
-            .current_turn()
-            .first()
-            .filter(|entry| {
-                entry
-                    .message_data()
-                    .is_some_and(|message| message.role.is_user())
-            })
-            .map_or(self.created_at(), |entry| entry.at);
-        let finished = self
-            .phase()
-            .is_terminal()
-            .then(|| self.turn_output().map_or(started, |entry| entry.at));
-        let elapsed = finished
-            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
-            .saturating_sub(started)
-            .max(0);
-        let mut state = serializer.serialize_struct("Node", 17)?;
+        let mut state = serializer.serialize_struct("Node", 6)?;
         state.serialize_field("node_id", &self.id())?;
-        state.serialize_field("parent_id", &self.parent())?;
         state.serialize_field("children", self.children())?;
-        state.serialize_field("turn_id", self.turn_id())?;
-        state.serialize_field("by_turn", &self.by_turn())?;
-        state.serialize_field("model", &self.latest_model_reply().and_then(Context::model))?;
-        state.serialize_field("tool", &self.spawn().map(Spawn::tool))?;
-        state.serialize_field("call_id", &self.spawn().and_then(Spawn::call_id))?;
+        state.serialize_field("spawn", &self.spawn())?;
         state.serialize_field("phase", &self.phase())?;
-        state.serialize_field("outcome", &self.outcome())?;
-        state.serialize_field("waiting_for", &waiting)?;
         state.serialize_field("background", &self.spawn().is_some_and(Spawn::is_detached))?;
-        state.serialize_field("pending_count", &self.pending().len())?;
         state.serialize_field("created_at", &self.created_at())?;
-        state.serialize_field("started_at_ms", &started)?;
-        state.serialize_field("finished_at_ms", &finished)?;
-        state.serialize_field("elapsed_ms", &elapsed)?;
         state.end()
     }
 }
@@ -106,50 +64,49 @@ impl Node {
 }
 
 pub struct TaskSnapshot {
-    nodes: BTreeMap<NodeId, Node>,
+    nodes: Vec<Node>,
 }
 
 impl TaskSnapshot {
-    pub fn new(nodes: Vec<Node>) -> Self {
-        Self {
-            nodes: nodes.into_iter().map(|node| (node.id(), node)).collect(),
-        }
+    pub fn new(mut nodes: Vec<Node>) -> Self {
+        nodes.sort_unstable_by_key(Node::id);
+        Self { nodes }
+    }
+
+    fn find(&self, id: NodeId) -> Option<&Node> {
+        let index = self.nodes.binary_search_by_key(&id, Node::id).ok()?;
+        self.nodes.get(index)
     }
 
     pub fn node(&self, node_id: NodeId) -> Result<&Node> {
-        self.nodes
-            .get(&node_id)
+        self.find(node_id)
             .ok_or_else(|| CoreError::Denied(format!("unknown node {node_id}")))
     }
 
     pub fn ancestors(&self, id: NodeId) -> impl Iterator<Item = &Node> {
-        std::iter::successors(self.nodes.get(&id), |node| {
-            node.parent().and_then(|parent| self.nodes.get(&parent))
-        })
+        iter::successors(self.find(id), |node| self.find(node.parent()?))
     }
 
     pub fn nodes(&self) -> impl Iterator<Item = &Node> {
-        self.nodes.values()
+        self.nodes.iter()
     }
 
-    pub fn into_subtree(mut self, root: Option<NodeId>) -> Result<Vec<Node>> {
+    pub fn into_subtree(self, root: Option<NodeId>) -> Result<Vec<Node>> {
         let Some(id) = root else {
-            return Ok(self.nodes.into_values().collect());
+            return Ok(self.nodes);
         };
-        let mut ids = BTreeSet::new();
-        let mut stack = vec![self.node(id)?];
-        while let Some(node) = stack.pop() {
-            if ids.insert(node.id()) {
-                stack.extend(
-                    node.children()
-                        .iter()
-                        .filter_map(|child| self.nodes.get(child)),
-                );
+        self.node(id)?;
+        // Node IDs follow creation order, so the parent precedes every descendant.
+        let mut subtree = Vec::new();
+        for node in self.nodes {
+            if node.id() == id
+                || node
+                    .parent()
+                    .is_some_and(|parent| subtree.binary_search_by_key(&parent, Node::id).is_ok())
+            {
+                subtree.push(node);
             }
         }
-        Ok(ids
-            .into_iter()
-            .filter_map(|id| self.nodes.remove(&id))
-            .collect())
+        Ok(subtree)
     }
 }

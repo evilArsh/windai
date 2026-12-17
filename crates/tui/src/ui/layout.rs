@@ -4,7 +4,6 @@ use unicode_width::UnicodeWidthStr;
 
 #[derive(Default)]
 pub struct Screen {
-    pub header: Rect,
     pub main: Rect,
     pub usage: Rect,
     pub input_box: Rect,
@@ -17,12 +16,12 @@ pub struct Screen {
 impl Screen {
     const SPLIT_WIDTH: u16 = 68;
 
-    pub fn split(mut area: Rect, visible: Option<bool>) -> (Rect, Rect, Rect) {
+    pub fn split(mut area: Rect, visible: bool) -> (Rect, Rect, Rect) {
         let log_height = u16::from(area.height >= 10);
         area.height -= log_height;
         let logs = Rect::new(area.x, area.bottom(), area.width, log_height);
         let wide = area.width >= Self::SPLIT_WIDTH;
-        let sidebar = if !visible.unwrap_or(wide) {
+        let sidebar = if !visible {
             Rect::ZERO
         } else if wide {
             let width = (area.width / 3).clamp(29, 46);
@@ -35,10 +34,6 @@ impl Screen {
     }
 
     pub fn new(left: Rect, mut sidebar: Rect, logs: Rect, rows: usize, commands: usize) -> Self {
-        let header = Rect {
-            height: left.height.min(1),
-            ..left
-        };
         let reserved = if commands > 0 { 3 } else { 2 };
         let height = (rows.clamp(1, 6) as u16 + 2).min(left.height.saturating_sub(reserved));
         let input_box = Rect::new(
@@ -55,12 +50,11 @@ impl Screen {
         );
         let mut main = Rect::new(
             left.x.saturating_add(2),
-            header.bottom().saturating_add(1),
+            left.y,
             left.width.saturating_sub(3),
-            input_box.y.saturating_sub(header.bottom() + 1),
+            input_box.y.saturating_sub(left.y),
         );
         if sidebar == left {
-            sidebar.y = header.bottom();
             sidebar.height = input_box.y.saturating_sub(sidebar.y);
             main = Rect::ZERO;
         }
@@ -78,7 +72,6 @@ impl Screen {
             menu_height,
         );
         Self {
-            header,
             main,
             usage: Rect::ZERO,
             input_box,

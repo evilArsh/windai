@@ -18,7 +18,6 @@ pub enum Command {
     Logs,
     Usage,
     Sidebar,
-    Tools,
     New,
     Resume,
     Reload,
@@ -26,7 +25,6 @@ pub enum Command {
     SetLevel(LevelFilter),
     Cancel,
     Close,
-    Open,
     Quit,
 }
 
@@ -38,7 +36,6 @@ impl Command {
         Self::Context,
         Self::Logs,
         Self::Sidebar,
-        Self::Tools,
         Self::New,
         Self::Resume,
         Self::Cancel,
@@ -46,7 +43,6 @@ impl Command {
         Self::Reload,
         Self::LogLevel,
         Self::Usage,
-        Self::Open,
     ];
 
     pub fn name(&self) -> Cow<'_, str> {
@@ -63,9 +59,8 @@ impl Command {
             Self::Mods => ("管理 Mod 和模型", "F2"),
             Self::Context => ("展开或折叠系统上下文和资源更新", "F3"),
             Self::Logs => ("运行日志", "F4"),
-            Self::Usage => ("主节点最近一次请求的用量", ""),
+            Self::Usage => ("查看会话用量和缓存命中率", ""),
             Self::Sidebar => ("切换侧栏", "F7"),
-            Self::Tools => ("工具结果", ""),
             Self::New => ("新建会话", ""),
             Self::Resume => ("切换会话", ""),
             Self::Reload => ("重新扫描 Mod", ""),
@@ -84,8 +79,6 @@ impl Command {
             Self::Cancel if popup => ("中止当前实例", "Ctrl+X"),
             Self::Cancel => ("中止当前任务", "Esc / Ctrl+X"),
             Self::Close => ("关闭弹窗", "Esc"),
-            Self::Open if popup => ("执行列表选中项", "Enter"),
-            Self::Open => ("打开所选实例", ""),
             Self::Quit => ("停止并退出", "Ctrl+D"),
         }
     }
@@ -130,9 +123,6 @@ impl App {
         if let Dialog::Node(_) = popup.kind {
             commands.extend([Context, Cancel]);
         }
-        if popup.is_list() {
-            commands.push(Open);
-        }
         commands.extend([Help, Init, Mods, Logs, Sidebar, Quit]);
         commands
     }
@@ -151,14 +141,6 @@ impl App {
             Command::Logs => self.open_logs(),
             Command::Usage => self.open(Dialog::Usage),
             Command::Sidebar => self.toggle_sidebar(),
-            Command::Tools => {
-                let items = self.main.tool_items();
-                if items.is_empty() {
-                    self.notice("没有工具结果");
-                } else {
-                    self.open(Dialog::Tools(items));
-                }
-            }
             Command::New => return Action::Request(Request::New),
             Command::Resume => return Action::Request(Request::List),
             Command::Reload => return Action::Request(Request::Reload),
@@ -176,13 +158,6 @@ impl App {
                 self.notice("没有运行中的任务");
             }
             Command::Close => self.popup = None,
-            Command::Open if self.popup.is_some() => return self.popup_action(),
-            Command::Open => {
-                self.activate(0);
-                if self.popup.is_none() {
-                    self.notice("没有实例");
-                }
-            }
             Command::Quit => return Action::Quit,
         }
         Action::None
@@ -190,6 +165,6 @@ impl App {
 
     fn toggle_sidebar(&mut self) {
         self.mouse = Mouse::default();
-        self.sidebar.visible = Some(self.screen.sidebar.is_empty());
+        self.sidebar.visible = !self.sidebar.visible;
     }
 }

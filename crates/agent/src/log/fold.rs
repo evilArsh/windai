@@ -1,6 +1,6 @@
 use crate::context::{Context, Kind, StopReason};
 use crate::tools::ToolId;
-use crate::tree::{Node, NodeId, Phase};
+use crate::tree::{Node, NodeId, Phase, Turn};
 use std::collections::BTreeMap;
 
 pub fn fold(entries: impl IntoIterator<Item = Context>) -> Vec<Node> {
@@ -12,15 +12,8 @@ pub fn fold(entries: impl IntoIterator<Item = Context>) -> Vec<Node> {
                 if nodes.contains_key(&id) {
                     continue;
                 }
-                let mut node = Node::new(
-                    id,
-                    parent,
-                    Phase::Idle,
-                    entry.at,
-                    entry.turn_id,
-                    entry.by_turn,
-                    data,
-                );
+                let turn = Turn::new(entry.turn_id, entry.by_turn);
+                let mut node = Node::new(id, parent, entry.at, turn, data);
                 if let Some(parent_id) = parent {
                     let Some(parent) = nodes.get_mut(&parent_id) else {
                         log::warn!("[log] spawn of node {id} without parent {parent_id}");
@@ -29,7 +22,6 @@ pub fn fold(entries: impl IntoIterator<Item = Context>) -> Vec<Node> {
                     node.inherit(parent);
                     parent.push_child(id);
                 }
-                node.mark_started();
                 nodes.insert(id, node);
             }
             Kind::Prompt { .. } | Kind::Message { .. } => {
@@ -52,13 +44,11 @@ fn settle(mut node: Node) -> Node {
         node.set_tool(tool);
     }
     node.restore_child_order();
-    node.backfill();
     let done = node
         .turn_output()
         .and_then(Context::stop_reason)
         .is_some_and(|reason| reason != StopReason::Aborted);
     node.set_phase(if done { Phase::Done } else { Phase::Aborted });
-    node.set_delivered(true);
     node
 }
 
@@ -98,7 +88,7 @@ mod tests {
                         fork: true,
                         ..Default::default()
                     },
-                    target: SpawnTarget::Model {
+                    target: SpawnTarget::ModelRun {
                         call_id: Some(format!("call-{node}")),
                         input: vec![],
                     },
@@ -147,9 +137,11 @@ mod tests {
         assert_eq!(inherited[2].id, answer.id);
         assert_eq!(nodes[0].latest_model_reply().unwrap().id, answer.id);
         assert!(nodes[2].latest_model_reply().is_none());
-        assert_eq!(
-            serde_json::to_value(&nodes[2]).unwrap()["model"],
-            json!(null)
+        assert!(
+            serde_json::to_value(&nodes[2])
+                .unwrap()
+                .get("model")
+                .is_none()
         );
         assert!(nodes[2].turn_output().is_none());
         assert_eq!(nodes[2].phase(), Phase::Aborted);
@@ -165,7 +157,7 @@ mod tests {
         let model = Spawn {
             tool: "model".into(),
             options,
-            target: SpawnTarget::Model {
+            target: SpawnTarget::ModelRun {
                 call_id: Some("run".into()),
                 input: vec![Content::new_text("private input")],
             },
@@ -173,7 +165,7 @@ mod tests {
         let tool = Spawn {
             tool: "tool".into(),
             options,
-            target: SpawnTarget::Tool {
+            target: SpawnTarget::ToolCall {
                 call_id: "call".into(),
                 params: Some(json!({"private input": 1})),
             },
@@ -202,10 +194,12 @@ mod tests {
             let nodes = fold(records);
             let model = nodes[0].spawn().unwrap();
             let tool = nodes[1].spawn().unwrap();
-            assert!(matches!(&model.target, SpawnTarget::Model { input, .. } if input.is_empty()));
+            assert!(
+                matches!(&model.target, SpawnTarget::ModelRun { input, .. } if input.is_empty())
+            );
             assert!(matches!(
                 tool.target,
-                SpawnTarget::Tool { params: None, .. }
+                SpawnTarget::ToolCall { params: None, .. }
             ));
             for (spawn, name, id) in [(model, "model", "run"), (tool, "tool", "call")] {
                 assert_eq!(spawn.tool(), name);
@@ -249,17 +243,20 @@ mod tests {
             result.clone(),
         ]);
         let history = nodes[0].contexts().entries();
-        assert_eq!(history.len(), 6);
-        assert_eq!(history[2].stop_reason(), Some(StopReason::Aborted));
-        assert_eq!(history[2].turn_id, first);
-        assert_eq!(history[3].turn_id, second);
-        assert_eq!(history[5].id, result.id);
+        assert_eq!(history.len(), 5);
+        assert_eq!(history[1].turn_id, first);
+        assert_eq!(history[2].turn_id, second);
+        assert_eq!(history[4].id, result.id);
+        let body = nodes[0].contexts().messages();
+        assert_eq!(body.len(), 4);
+        assert!(body[0].role.is_user() && body[1].role.is_user());
+        assert_eq!(body[3], *result.message_data().unwrap());
         assert_eq!(nodes[0].phase(), Phase::Aborted);
         assert!(nodes[0].task_result().output.is_none());
     }
 
     #[test]
-    fn only_an_accepted_message_can_close_an_incomplete_tool_batch() {
+    fn rejected_records_do_not_split_a_tool_batch() {
         let turn = TurnId::generate();
         let user = message(&turn, Role::User);
         let request = Context::new(
@@ -283,32 +280,71 @@ mod tests {
         );
         let mut wrong_origin = message(&TurnId::generate(), Role::User);
         wrong_origin.by_turn = Some(TurnId::generate());
-        let mut entries = vec![
+        let nodes = fold([
             root(&turn),
             user.clone(),
             request,
             user,
             wrong_origin,
             message(&TurnId::generate(), Role::Assistant),
-        ];
-        let mut complete = entries.clone();
-        complete.push(result.clone());
-        complete.push(message(&turn, Role::Assistant));
-        let nodes = fold(complete);
+            result.clone(),
+            message(&turn, Role::Assistant),
+        ]);
         let history = nodes[0].current_turn();
         assert_eq!(history.len(), 4);
         assert_eq!(history[2].id, result.id);
 
-        entries.push(message(&turn, Role::Assistant));
-        let nodes = fold(entries);
-        let history = nodes[0].current_turn();
-        assert_eq!(history.len(), 4);
-        assert_eq!(history[2].stop_reason(), Some(StopReason::Aborted));
-        assert_eq!(
-            history[2].message_data().unwrap().content,
-            [Content::new_tool_result("call", json!("interrupted"))]
-        );
+        assert_eq!(nodes[0].contexts().messages().len(), 4);
         assert_eq!(nodes[0].phase(), Phase::Done);
+    }
+
+    #[test]
+    fn a_queued_user_survives_partial_or_missing_tool_results() {
+        let turn = TurnId::generate();
+        let calls =
+            ["saved", "missing"].map(|id| Content::new_tool_req(id, "tool", None::<String>));
+        let request = Context::new(
+            1,
+            turn.clone(),
+            Kind::message_with(
+                Message::new(Role::Assistant, calls.to_vec()),
+                StopReason::ToolCalls,
+            ),
+        );
+        let result = Context::new(
+            1,
+            turn.clone(),
+            Kind::message(Message::new(
+                Role::Tool,
+                vec![Content::new_tool_result("saved", json!("ok"))],
+            )),
+        );
+        let queued = message(&turn, Role::User);
+        for saved in [Some(result), None] {
+            let mut records = vec![root(&turn), message(&turn, Role::User), request.clone()];
+            records.extend(saved);
+            records.extend([
+                message(&turn, Role::System),
+                queued.clone(),
+                message(&turn, Role::Assistant),
+            ]);
+            let nodes = fold(records.iter().cloned());
+            let history = nodes[0].current_turn();
+            assert!(
+                history
+                    .iter()
+                    .map(|e| &e.id)
+                    .eq(records[1..].iter().map(|e| &e.id))
+            );
+            let body = nodes[0].contexts().messages();
+            assert!(body.iter().map(|msg| msg.role).eq([
+                Role::User,
+                Role::System,
+                Role::User,
+                Role::Assistant
+            ]));
+            assert_eq!(nodes[0].phase(), Phase::Done);
+        }
     }
 
     #[test]
@@ -333,7 +369,8 @@ mod tests {
             child_message(Role::Assistant, None),
             reply.clone(),
         ]);
-        assert_eq!(nodes[1].by_turn(), Some(&dispatch));
+        assert_eq!(nodes[1].turn().id(), &turn);
+        assert_eq!(nodes[1].turn().by(), Some(&dispatch));
         assert_eq!(nodes[1].current_turn()[0].id, user.id);
         assert_eq!(nodes[1].turn_output().unwrap().id, reply.id);
     }
@@ -374,7 +411,6 @@ mod tests {
             ]);
             assert_eq!(nodes[0].phase(), phase, "{role:?} {reason:?}");
             assert_eq!(nodes[0].contexts().last_message().unwrap().id, last.id);
-            assert!(nodes[0].delivered());
         }
     }
 }

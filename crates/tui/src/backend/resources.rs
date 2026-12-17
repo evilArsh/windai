@@ -1,4 +1,5 @@
 use super::{Backend, Refresh, Update};
+use crate::ui::Reason;
 use agent::context::ModelId;
 use module::{ModInfo, ResourceInfo, ResourceKind};
 use topic::{Result, TopicSnapshot};
@@ -23,6 +24,10 @@ pub struct ModResources<'a> {
 }
 
 impl Catalog {
+    pub fn reason(&self) -> Reason {
+        Reason::selected(&self.snapshot.config).unwrap_or_default()
+    }
+
     pub fn module(&self, name: &str) -> Option<ModResources<'_>> {
         let info = self.snapshot.mods.iter().find(|m| m.name == name)?;
         let mut resources = ModResources {

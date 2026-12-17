@@ -8,6 +8,7 @@ use agent::handler::{Agent, AgentHandle, AgentOptions};
 use agent::router::Router;
 use agent::tree::Node;
 use mcp::McpEvent;
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::sync::{Arc, Weak};
@@ -84,6 +85,12 @@ impl TopicHandle {
 
     pub async fn create_session(&self, id: impl Into<String>) -> Result<AgentHandle> {
         self.request(|tx| Command::Create(id.into(), tx)).await
+    }
+
+    /// Persist top-level request overrides shared by the topic's sessions.
+    pub async fn update_config(&self, config: Map<String, Value>) -> Result<()> {
+        self.request(|tx| Command::Select(Selection::Config(config), tx))
+            .await
     }
 
     pub async fn set_model_enabled(&self, id: ModelId, enabled: bool) -> Result<()> {

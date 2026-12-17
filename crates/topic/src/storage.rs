@@ -2,6 +2,7 @@ use super::{Result, TopicError, error::io};
 use agent::context::ModelId;
 use module::valid_name;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
@@ -18,6 +19,8 @@ pub struct TopicFile {
     pub work_directory: PathBuf,
     pub enabled_mods: BTreeSet<String>,
     pub disabled_models: BTreeSet<ModelId>,
+    #[serde(default)]
+    pub config: Map<String, Value>,
 }
 
 const TOPIC_VERSION: u32 = 2;
@@ -98,6 +101,7 @@ impl TopicFile {
             work_directory,
             enabled_mods,
             disabled_models: BTreeSet::new(),
+            config: Map::new(),
         };
         fs::create_dir_all(&root).map_err(|e| io(&root, e))?;
         fs::create_dir(&dir).map_err(|e| io(&dir, e))?;

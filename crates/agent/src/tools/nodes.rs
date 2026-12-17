@@ -97,7 +97,7 @@ impl AgentTools {
     }
 
     #[tool(
-        description = "Inspect a node's parent, children, call, execution phase, outcome, wait reason, start time and elapsed time."
+        description = "Inspect a node's children, tool, call ID, spawn options, execution phase, background mode and creation time."
     )]
     pub async fn status(&self, args: Target, #[context] actor: Arc<AgentCaller>) -> Result<Node> {
         actor.handle()?.node(args.node_id).await
@@ -120,7 +120,7 @@ impl AgentTools {
     }
 
     #[tool(
-        description = "List calls waiting for user approval with caller, executor, tool, and call ID."
+        description = "List calls waiting for approval with node IDs, tools, call IDs and spawn options."
     )]
     pub async fn approvals(&self, #[context] actor: Arc<AgentCaller>) -> Result<Vec<Node>> {
         Ok(actor

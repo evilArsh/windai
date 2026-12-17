@@ -1,5 +1,6 @@
 use super::handler::Command;
 use super::tree::{JobId, NodeId};
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -31,6 +32,7 @@ pub trait Job: Send + Sync + 'static {
 }
 
 pub struct TaskContext {
+    pub config: Option<Map<String, Value>>,
     pub node: NodeId,
     pub job: JobId,
     pub cancel: CancellationToken,

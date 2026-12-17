@@ -161,7 +161,7 @@ async fn streamed_usage_stays_with_each_model_message_across_delegation_and_repl
     utils::client::get().expect("initialize the HTTP client before timing requests");
     timeout(Duration::from_secs(10), async {
         let setup = Message::new(Role::User, vec![Content::new_text("background")]);
-        handle.enqueue(None, setup).await.unwrap();
+        handle.enqueue(None, setup, None).await.unwrap();
         stream_reply(&listener, json!({"content":"ready"}), previous).await;
         loop {
             match events.recv().await.unwrap().data {
@@ -171,7 +171,7 @@ async fn streamed_usage_stays_with_each_model_message_across_delegation_and_repl
             }
         }
         let input = Message::new(Role::User, vec![Content::new_text("delegate")]);
-        handle.enqueue(None, input).await.unwrap();
+        handle.enqueue(None, input, None).await.unwrap();
         stream_reply(&listener, call, initial).await;
         stream_reply(&listener, json!({"content":"child result"}), delegated).await;
         stream_reply(&listener, json!({"content":"final"}), resumed).await;

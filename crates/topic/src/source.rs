@@ -12,6 +12,7 @@ use ai::AdapterType;
 use mcp::{BUILTIN_SOURCE, McpEvent, RegistryHandle};
 use module::{Loaded, ModInfo, ResourceInfo, View};
 use serde::Serialize;
+use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -24,6 +25,7 @@ pub struct TopicSnapshot {
     pub diagnostics: Vec<module::ModDiagnostic>,
     pub work_directory: PathBuf,
     pub enabled_mods: BTreeSet<String>,
+    pub config: Map<String, Value>,
     pub mods: Vec<ModInfo>,
     pub resources: Vec<ResourceInfo>,
     pub models: Vec<ModelInfo>,
@@ -72,7 +74,7 @@ impl Cache {
         hosts: &Router,
         view: Arc<View>,
         runtime: &RuntimeInfo,
-        disabled: &BTreeSet<ModelId>,
+        file: &TopicFile,
         previous: Option<&Self>,
     ) -> Self {
         let resources = Resources::new(
@@ -83,10 +85,17 @@ impl Cache {
         let mut router = hosts.clone();
         let mut rejected = BTreeSet::new();
         for model in view.models() {
-            if model.api_key.is_empty() || disabled.contains(&ModelId::from(model)) {
+            if model.api_key.is_empty() || file.disabled_models.contains(&ModelId::from(model)) {
                 continue;
             }
-            if let Err(error) = router.model(model.clone()) {
+            let mut configured = model.clone();
+            if !file.config.is_empty() {
+                configured
+                    .config
+                    .get_or_insert_default()
+                    .extend(file.config.clone());
+            }
+            if let Err(error) = router.model(configured) {
                 rejected.insert(ModelId::from(model));
                 log::warn!(
                     "cannot register model {}/{}: {error}",
@@ -107,6 +116,7 @@ impl Cache {
 impl Source {
     pub fn new(
         view: View,
+        mut hosts: Router,
         registry: &RegistryHandle,
         file: &TopicFile,
         handle: &TopicHandle,
@@ -122,7 +132,6 @@ impl Source {
                 .server(&id.source, &id.name)
                 .is_some_and(|server| server.config == *config)
         });
-        let mut hosts = Router::with_defaults()?;
         let runtime = Runtime {
             info: Arc::new(info),
             registry,
@@ -137,7 +146,7 @@ impl Source {
             &hosts,
             view,
             &runtime.info,
-            &file.disabled_models,
+            file,
             None,
         )));
         Ok(Self {
@@ -187,6 +196,7 @@ impl Source {
             diagnostics,
             work_directory: file.work_directory.clone(),
             enabled_mods: file.enabled_mods.clone(),
+            config: file.config.clone(),
             mods: view.modules().map(|(_, loaded)| loaded.info()).collect(),
             resources: view
                 .modules()
@@ -212,14 +222,14 @@ impl Source {
         self.cache.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn update(&self, view: View, disabled: &BTreeSet<ModelId>) {
+    pub fn update(&self, view: View, file: &TopicFile) {
         let view = Arc::new(view);
         let previous = self.current();
         let next = Arc::new(Cache::new(
             &self.hosts,
             view.clone(),
             &self.runtime.info,
-            disabled,
+            file,
             Some(&previous),
         ));
         let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());

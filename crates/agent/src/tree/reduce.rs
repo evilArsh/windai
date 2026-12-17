@@ -1,10 +1,9 @@
 use super::event::{Effect, Event};
 use super::{Node, NodeId, Pending, Phase, Plan, Spawn, SpawnTarget, Step, Tree};
-use crate::context::{Context, Kind, StopReason};
+use crate::context::{Kind, StopReason, checked_call_ids};
 use crate::handler::PreparedPrompt;
 use ai::{Content, Message, Role};
-use serde_json::{Value, json};
-use std::collections::HashMap;
+use serde_json::{Map, Value, json};
 
 impl Tree {
     pub fn reduce(&mut self, event: Event) -> Vec<Effect> {
@@ -16,15 +15,11 @@ impl Tree {
                 }
                 effects
             }
-            Event::RecordFailed { record, error } => {
-                if matches!(record.data, Kind::Spawn { .. }) {
-                    self.unrecorded.insert(record.node);
-                }
-                let mut fault = Context::new(record.node, record.turn_id, Kind::Fault { error });
-                fault.by_turn = record.by_turn;
-                self.emit_context(fault)
-            }
-            Event::Enqueue { node, input } => {
+            Event::Enqueue {
+                node,
+                input,
+                config,
+            } => {
                 if !input.role.is_user() || input.content.is_empty() {
                     return vec![];
                 }
@@ -36,7 +31,7 @@ impl Tree {
                     return vec![];
                 }
                 if let Some(current) = self.node_mut(node) {
-                    current.push_pending(Pending::Task(input));
+                    current.push_pending(Pending::Task(input, config));
                 }
                 self.resume(node)
             }
@@ -111,14 +106,10 @@ impl Tree {
                     return self.finish_node(node, result);
                 };
                 *stop_reason = StopReason::ToolCalls;
-                let Some(names) = match_requests(data, &plan) else {
-                    return self.fail_node(
-                        node,
-                        "the result repeats a tool call ID".into(),
-                        StopReason::Failed,
-                    );
-                };
-                self.dispatch_plan(node, result, plan, names)
+                if let Err(error) = check_plan(data, &plan) {
+                    return self.fail_node(node, error.into(), StopReason::Failed);
+                }
+                self.dispatch_plan(node, result, plan)
             }
 
             Event::Failed { node, job, error } => {
@@ -155,13 +146,13 @@ impl Tree {
     }
 
     fn target_or_root(&mut self, node: Option<NodeId>) -> Option<NodeId> {
-        if let Some(node) = node.filter(|id| self.nodes.contains_key(id)) {
+        if let Some(node) = node.filter(|id| self.node(*id).is_some()) {
             return Some(node);
         }
         if let Some(root) = self.root() {
             return Some(root);
         }
-        self.insert_node(None, Phase::Idle, None)
+        self.insert_node(None, None)
     }
 
     fn rejects_input(&self, node: NodeId) -> bool {
@@ -181,15 +172,8 @@ impl Tree {
         })
     }
 
-    fn dispatch_plan(
-        &mut self,
-        node: NodeId,
-        result: Kind,
-        plan: Plan,
-        mut approval_names: HashMap<String, String>,
-    ) -> Vec<Effect> {
+    fn dispatch_plan(&mut self, node: NodeId, result: Kind, plan: Plan) -> Vec<Effect> {
         let mut effects = self.emit(node, result);
-        self.clear_job(node);
         self.set_phase(node, Phase::Awaiting);
         for step in plan.steps {
             match step {
@@ -207,10 +191,7 @@ impl Tree {
                     effects
                         .extend(self.emit(node, Kind::message_with(message, StopReason::Denied)));
                 }
-                Step::Spawn(spawn) => {
-                    let name = spawn.call_id().and_then(|id| approval_names.remove(id));
-                    effects.extend(self.spawn(node, spawn, name));
-                }
+                Step::Spawn(spawn) => effects.extend(self.spawn(node, spawn)),
             }
         }
         effects.extend(self.resume(node));
@@ -238,7 +219,6 @@ impl Tree {
 
     fn finish_node(&mut self, node: NodeId, result: Kind) -> Vec<Effect> {
         let mut effects = self.emit(node, result);
-        self.clear_job(node);
         self.set_phase(node, Phase::Done);
         effects.extend(self.deliver(node));
         effects.extend(self.resume(node));
@@ -246,19 +226,11 @@ impl Tree {
         effects
     }
 
-    fn spawn(&mut self, parent: NodeId, step: Spawn, approval_name: Option<String>) -> Vec<Effect> {
+    fn spawn(&mut self, parent: NodeId, step: Spawn) -> Vec<Effect> {
         let background = step.is_detached();
-        let approval = approval_name.is_some();
+        let approval = step.options.approval;
         let mut effects = Vec::new();
-        let Some(child) = self.insert_node(
-            Some(parent),
-            if approval {
-                Phase::Suspended
-            } else {
-                Phase::Running
-            },
-            Some(step),
-        ) else {
+        let Some(child) = self.insert_node(Some(parent), Some(step)) else {
             return effects;
         };
         if background
@@ -271,12 +243,12 @@ impl Tree {
             let message = Message::new(Role::Tool, vec![Content::new_tool_result(id, marker)]);
             effects.extend(self.emit(parent, Kind::message(message)));
         }
-        if let Some(name) = approval_name {
+        if approval {
             self.set_phase(child, Phase::Suspended);
-            let Some(current) = self.node(child) else {
+            let (Some(caller), Some(current)) = (self.node(parent), self.node(child)) else {
                 return effects;
             };
-            match approval_request(current, name) {
+            match approval_request(caller, current) {
                 Ok(request) => self.publish(child, request),
                 Err(error) => effects.extend(self.fail_node(child, error, StopReason::Failed)),
             }
@@ -290,19 +262,27 @@ impl Tree {
         let Some(current) = self.node(node) else {
             return vec![];
         };
-        if current.phase().is_suspended() || current.phase().is_running() {
-            return vec![];
-        }
-        if current.phase().is_awaiting() && !current.waiting_children().is_empty() {
-            return vec![];
-        }
-        if !current.phase().is_awaiting()
-            && !current
-                .pending()
-                .iter()
-                .any(|item| matches!(item, Pending::Task(_)))
-        {
-            return vec![];
+        match current.phase() {
+            Phase::Suspended | Phase::Running => return vec![],
+            Phase::Awaiting => {
+                if current
+                    .children()
+                    .iter()
+                    .filter_map(|id| self.node(*id))
+                    .any(|child| {
+                        child.by_turn() == Some(current.turn_id())
+                            && !child.phase().is_terminal()
+                            && !child.spawn().is_some_and(Spawn::is_detached)
+                    })
+                {
+                    return vec![];
+                }
+                if !current.has_tasks() {
+                    return self.launch(node, None);
+                }
+            }
+            _ if !current.has_tasks() => return vec![],
+            _ => {}
         }
         self.start_round(node)
     }
@@ -311,128 +291,113 @@ impl Tree {
         let Some(current) = self.node_mut(node) else {
             return vec![];
         };
-        if current.job().is_some() {
-            return vec![];
-        }
-        let continuation = current.phase().is_awaiting();
-        let call = current.spawn().is_some_and(|c| c.is_call());
-        let first = !current.started();
-        if !first && !continuation {
+        if current.phase().is_terminal() {
             current.begin_turn();
         }
+        let call = current.spawn().is_some_and(Spawn::is_call);
         let mut effects = self.ensure_spawn(node);
         if call {
-            if first {
-                effects.extend(self.launch(node));
-            }
+            effects.extend(self.launch(node, None));
         } else {
-            effects.extend(self.start_model_round(node, continuation));
+            effects.extend(self.start_model_round(node));
         }
         effects
     }
 
-    fn start_model_round(&mut self, node: NodeId, continuation: bool) -> Vec<Effect> {
-        let mut effects = Vec::new();
-        if !continuation {
-            let Some(current) = self.node_mut(node) else {
-                return effects;
-            };
-            let mut tasks = current
-                .spawn_mut()
-                .and_then(Spawn::take_model_content)
-                .unwrap_or_default();
-            let mut prompts = Vec::new();
-            for item in current.take_pending() {
-                match item {
-                    Pending::Task(message) => tasks.extend(message.content),
-                    Pending::Prompt(message) => prompts.push(message),
-                }
-            }
-            let mut contents = Vec::new();
-            let mut updates = None;
-            if !tasks.is_empty()
-                && let Some(prepared) = self
-                    .source
-                    .as_ref()
-                    .and_then(|source| source.prepare(self.node(node)?.contexts()))
-            {
-                let message = prepared.message();
-                match prepared {
-                    PreparedPrompt::Full { sources, .. } => {
-                        effects.extend(self.emit(
-                            node,
-                            Kind::Prompt {
-                                data: message,
-                                sources: Some(sources),
-                            },
-                        ));
-                    }
-                    PreparedPrompt::Delta { changes, .. } => {
-                        updates = Some(changes);
-                        prompts.insert(0, message);
-                    }
-                }
-            }
-            for message in prompts {
-                if let Some(prompt) = Kind::prompt(message) {
-                    if let Kind::PromptUpdate { data } = &prompt {
-                        contents.extend_from_slice(&data.content);
-                    }
-                    effects.extend(self.emit(node, prompt));
-                }
-            }
-            if !tasks.is_empty() {
-                let prefix = contents.len();
-                contents.extend(tasks);
-                let mut user = Kind::message(Message::new(Role::User, contents));
-                if let Kind::Message {
-                    updates: saved,
-                    prompt_parts,
-                    ..
-                } = &mut user
-                {
-                    *prompt_parts = (prefix > 0).then_some(prefix);
-                    *saved = updates;
-                }
-                effects.extend(self.emit(node, user));
-            }
-        }
-        let Some(current) = self.node(node) else {
-            return effects;
-        };
-        if current.current_turn().is_empty() {
-            return effects;
-        }
-        effects.extend(self.launch(node));
-        effects
-    }
-
-    fn launch(&mut self, node: NodeId) -> Vec<Effect> {
-        let job = self.next_job_id();
-        if let Some(current) = self.node_mut(node) {
-            current.set_job(Some(job));
-        }
-        self.set_phase(node, Phase::Running);
-        vec![Effect::Launch { node }]
-    }
-
-    fn clear_job(&mut self, node: NodeId) {
-        if let Some(current) = self.node_mut(node) {
-            current.set_job(None);
-        }
-    }
-
-    fn ensure_spawn(&mut self, node: NodeId) -> Vec<Effect> {
+    fn start_model_round(&mut self, node: NodeId) -> Vec<Effect> {
         let Some(current) = self.node_mut(node) else {
             return vec![];
         };
-        if current.started() {
+        let mut tasks = current
+            .spawn_mut()
+            .and_then(Spawn::take_model_content)
+            .unwrap_or_default();
+        let mut prompts = Vec::new();
+        let mut config = None;
+        for item in current.take_pending() {
+            match item {
+                Pending::Task(message, overrides) => {
+                    tasks.extend(message.content);
+                    if let Some(overrides) = overrides {
+                        config.get_or_insert_with(Map::new).extend(overrides);
+                    }
+                }
+                Pending::Prompt(message) => prompts.push(message),
+            }
+        }
+        let mut effects = Vec::new();
+        let mut contents = Vec::new();
+        let mut updates = None;
+        if !tasks.is_empty()
+            && let Some(prepared) = self
+                .source()
+                .and_then(|source| source.prepare(self.node(node)?.contexts()))
+        {
+            let message = prepared.message();
+            match prepared {
+                PreparedPrompt::Full { sources, .. } => {
+                    effects.extend(self.emit(
+                        node,
+                        Kind::Prompt {
+                            data: message,
+                            sources: Some(sources),
+                        },
+                    ));
+                }
+                PreparedPrompt::Delta { changes, .. } => {
+                    updates = Some(changes);
+                    prompts.insert(0, message);
+                }
+            }
+        }
+        for message in prompts {
+            if let Some(prompt) = Kind::prompt(message) {
+                if let Kind::PromptUpdate { data } = &prompt {
+                    contents.extend_from_slice(&data.content);
+                }
+                effects.extend(self.emit(node, prompt));
+            }
+        }
+        if !tasks.is_empty() {
+            let prefix = contents.len();
+            contents.extend(tasks);
+            let mut user = Kind::message(Message::new(Role::User, contents));
+            if let Kind::Message {
+                updates: saved,
+                prompt_parts,
+                ..
+            } = &mut user
+            {
+                *prompt_parts = (prefix > 0).then_some(prefix);
+                *saved = updates;
+            }
+            effects.extend(self.emit(node, user));
+        }
+        if self.node(node).and_then(Node::last_in_turn).is_some() {
+            effects.extend(self.launch(node, config));
+        }
+        effects
+    }
+
+    fn launch(&mut self, node: NodeId, config: Option<Map<String, Value>>) -> Vec<Effect> {
+        let job = self.next_job_id();
+        if let Some(current) = self.node_mut(node) {
+            current.set_job(job);
+        }
+        self.set_phase(node, Phase::Running);
+        vec![Effect::Launch { node, config }]
+    }
+
+    fn ensure_spawn(&mut self, node: NodeId) -> Vec<Effect> {
+        let Some(current) = self.node(node) else {
+            return vec![];
+        };
+        if !matches!(current.phase(), Phase::Idle | Phase::Suspended) {
             return vec![];
         }
-        current.mark_started();
         let spawn = Kind::Spawn {
             parent: current.parent(),
-            data: current.spawn().map(Spawn::routing),
+            data: current.spawn().cloned(),
         };
         self.emit(node, spawn)
     }
@@ -440,7 +405,6 @@ impl Tree {
     fn discard_unapproved_fork(&mut self, node: NodeId) {
         if let Some(current) = self.node_mut(node)
             && current.phase().is_suspended()
-            && !current.started()
         {
             current.discard_inheritance();
         }
@@ -459,8 +423,7 @@ impl Tree {
         let results: Vec<_> = current
             .contexts()
             .unanswered(current.turn_id())
-            .into_iter()
-            .map(|(_, _, call_id)| Kind::interrupted_tool(call_id, "aborted"))
+            .map(Kind::aborted_tool)
             .collect();
         let mut effects = self.ensure_spawn(node);
         for result in results {
@@ -470,7 +433,6 @@ impl Tree {
             let output = Message::new(Role::Assistant, vec![Content::new_text("aborted")]);
             effects.extend(self.emit(node, Kind::message_with(output, StopReason::Aborted)));
         }
-        self.clear_job(node);
         if let Some(current) = self.node_mut(node) {
             current.take_pending();
         }
@@ -497,45 +459,27 @@ impl Tree {
     }
 
     fn emit(&mut self, node: NodeId, data: Kind) -> Vec<Effect> {
-        let Some(current) = self.node(node) else {
+        let Some(current) = self.node_mut(node) else {
             return vec![];
         };
-        self.emit_context(current.context(data))
-    }
-
-    fn emit_context(&mut self, context: Context) -> Vec<Effect> {
-        if context.is_request_context()
-            && let Some(node) = self.node_mut(context.node)
-        {
-            let accepted = node.contexts_mut().push(context.clone());
+        let context = current.context(data);
+        if context.is_request_context() {
+            let accepted = current.contexts_mut().push(context.clone());
             debug_assert!(accepted, "reject an invalid live message");
         }
         if self.events.receiver_count() > 0 {
             let _ = self.events.send(context.clone());
         }
-        if context.should_record()
-            && (matches!(context.data, Kind::Fault { .. }) || self.restorable(context.node))
-        {
-            vec![Effect::Record(context)]
-        } else {
-            vec![]
-        }
-    }
-
-    fn set_delivered(&mut self, node: NodeId) {
-        if let Some(current) = self.node_mut(node) {
-            current.set_delivered(true);
-        }
+        debug_assert!(context.should_record());
+        vec![Effect::Record(context)]
     }
 
     fn deliver(&mut self, child: NodeId) -> Vec<Effect> {
         let Some(current) = self.node(child) else {
             return vec![];
         };
-        if current.delivered() {
-            return vec![];
-        }
-        let Some(parent) = current.parent() else {
+        // Only the first turn of a child belongs to its parent's call.
+        let (Some(parent), Some(origin)) = (current.parent(), current.by_turn()) else {
             return vec![];
         };
         let Some(Kind::Message {
@@ -547,82 +491,73 @@ impl Tree {
             return vec![];
         };
         let reason = *stop_reason;
-        let detached = current.spawn().is_some_and(Spawn::is_detached);
-        let call = current.spawn().is_some_and(Spawn::is_call);
-        let call_id = current
-            .spawn()
-            .and_then(Spawn::call_id)
-            .map(|id| id.to_owned());
-        let output = output.clone();
-        if detached {
-            let message = output.to_text_content(Role::User);
+        let Some(spawn) = current.spawn() else {
+            return vec![];
+        };
+        if spawn.is_detached() {
+            let message = output.clone().to_text_content(Role::User);
             if let Some(current) = self.node_mut(parent) {
-                current.push_pending(Pending::Task(message));
+                current.push_pending(Pending::Task(message, None));
             }
-            self.set_delivered(child);
             return vec![];
         }
-        if !self.node(parent).is_some_and(|node| {
-            node.phase().is_awaiting() && Some(node.turn_id()) == current.by_turn()
-        }) {
+        if !self
+            .node(parent)
+            .is_some_and(|node| node.phase().is_awaiting() && node.turn_id() == origin)
+        {
             log::warn!(
                 "[tree] result of the child {child} dropped: the parent {parent} is not awaiting"
             );
-            self.set_delivered(child);
             return vec![];
         }
-        let message = if let Some(call_id) = call_id {
-            let content =
-                if call && let [Content::ToolCallRes { content, .. }] = output.content.as_slice() {
-                    content.clone()
-                } else {
-                    Value::String(output.to_text())
-                };
+        let message = if let Some(call_id) = spawn.call_id() {
+            let content = match output.content.as_slice() {
+                [Content::ToolCallRes { content, .. }] if spawn.is_call() => content.clone(),
+                _ => Value::String(output.clone().to_text()),
+            };
             Message::new(Role::Tool, vec![Content::new_tool_result(call_id, content)])
         } else {
-            output
+            output.clone()
         };
-        let effects = self.emit(parent, Kind::message_with(message, reason));
-        self.set_delivered(child);
-        effects
+        self.emit(parent, Kind::message_with(message, reason))
     }
 }
 
-fn match_requests(result: &Message, plan: &Plan) -> Option<HashMap<String, String>> {
-    let mut names = HashMap::new();
-    for content in &result.content {
-        let Content::ToolCallReq {
-            call_id, call_name, ..
-        } = content
-        else {
-            continue;
-        };
-        if names.insert(call_id.as_str(), call_name.as_str()).is_some() {
-            return None;
-        }
-    }
-    let mut approvals = HashMap::new();
+fn check_plan(result: &Message, plan: &Plan) -> Result<(), &'static str> {
+    let calls = checked_call_ids(result)?;
     for step in &plan.steps {
-        if matches!(step, Step::Spawn(spawn) if spawn.options.approval) {
-            let id = step.call_id()?;
-            approvals.insert(id.to_owned(), (*names.get(id)?).to_owned());
+        if let Step::Spawn(spawn) = step
+            && spawn.options.approval
+        {
+            if !calls.clone().any(|id| Some(id) == spawn.call_id()) {
+                return Err("approval request is missing");
+            }
+            if matches!(spawn.target, SpawnTarget::ToolCall { params: None, .. }) {
+                return Err("approval input is missing");
+            }
         }
     }
-    Some(approvals)
+    Ok(())
 }
 
-fn approval_request(node: &Node, name: String) -> Result<Kind, String> {
+fn approval_request(parent: &Node, node: &Node) -> Result<Kind, String> {
     let spawn = node.spawn().ok_or("approval target is missing")?;
     let call_id = spawn.call_id().ok_or("approval call ID is missing")?;
+    let (_, name) = parent
+        .contexts()
+        .tool_call(parent.turn_id(), call_id)
+        .ok_or("tool request is missing")?;
     let args = match &spawn.target {
-        SpawnTarget::Model { input, .. } => {
+        SpawnTarget::ModelRun { input, .. } => {
             serde_json::to_value(input).map_err(|e| e.to_string())?
         }
-        SpawnTarget::Tool { params, .. } => params.clone().ok_or("approval input is missing")?,
+        SpawnTarget::ToolCall { params, .. } => {
+            params.clone().ok_or("approval input is missing")?
+        }
     };
     Ok(Kind::Approve {
         call_id: call_id.to_owned(),
-        tool: name,
+        tool: name.to_owned(),
         args,
         options: spawn.options,
     })

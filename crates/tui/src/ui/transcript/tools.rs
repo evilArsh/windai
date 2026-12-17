@@ -15,9 +15,7 @@ pub(super) struct Tools {
     pub items: BTreeMap<usize, ToolItem>,
 }
 
-#[derive(Clone)]
-pub struct ToolItem {
-    pub id: String,
+pub(super) struct ToolItem {
     number: usize,
     name: String,
     expanded: bool,
@@ -25,7 +23,7 @@ pub struct ToolItem {
 }
 
 impl ToolItem {
-    pub fn header(&self, width: usize) -> Line<'static> {
+    fn header(&self, width: usize) -> Line<'static> {
         let marker = if self.expanded { "▾ " } else { "▸ " };
         let label = match (self.aborted, width >= 32) {
             (true, true) => "已中止 ",
@@ -94,7 +92,6 @@ impl Tools {
                     self.items.insert(
                         index,
                         ToolItem {
-                            id: entry.id.clone(),
                             number: self.items.len() + 1,
                             name,
                             expanded: false,
@@ -109,10 +106,6 @@ impl Tools {
 }
 
 impl Transcript {
-    pub fn tool_items(&self) -> Vec<ToolItem> {
-        self.tools.items.values().rev().cloned().collect()
-    }
-
     pub fn toggle_tool_at(&mut self, row: usize) -> bool {
         let Ok(index) = self
             .context_rows
@@ -121,12 +114,6 @@ impl Transcript {
             return false;
         };
         self.toggle_tool(index)
-    }
-
-    pub fn toggle_tool_id(&mut self, id: &str) {
-        if let Some((&index, _)) = self.tools.items.iter().find(|(_, item)| item.id == id) {
-            self.toggle_tool(index);
-        }
     }
 
     fn toggle_tool(&mut self, index: usize) -> bool {

@@ -157,7 +157,9 @@ impl Management {
                     ),
                     Field::new(
                         "预演请求体 JSON",
-                        &pretty(&json!({"model":rule.model, "messages":[]})),
+                        &pretty(
+                            &json!({"model":rule.model, "messages":[], "reason":catalog.reason().label(), "stream":true}),
+                        ),
                     ),
                 ];
                 self.target = Target::Rule(rule);

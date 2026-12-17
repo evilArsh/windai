@@ -13,7 +13,6 @@ use agent::block::Block;
 use agent::context::{Context, Contexts, Kind, StopReason};
 use agent::tree::{Node, NodeId};
 use ai::{Content, Role};
-use chrono::{DateTime, Local};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -25,7 +24,6 @@ use std::collections::HashMap;
 use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
-pub use tools::ToolItem;
 use tools::Tools;
 use tui_markdown::{Options, from_str_with_options};
 
@@ -443,14 +441,6 @@ fn render_message(
     }
     if aborted {
         doc.push(Span::styled("已中止", fg(RED)));
-    } else if let Some(usage) = message.meta.usage {
-        let time = DateTime::from_timestamp_millis(context.at)
-            .map(|t| t.with_timezone(&Local).format("%H:%M  ").to_string())
-            .unwrap_or_default();
-        doc.push(Span::styled(
-            format!("{time}↑{}  ↓{}", usage.input_tokens, usage.output_tokens),
-            fg(MUTED),
-        ));
     }
     doc.push("");
 }

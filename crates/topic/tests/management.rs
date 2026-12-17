@@ -1,5 +1,7 @@
 use agent::context::ModelId;
-use agent::tools::SessionIdentity;
+use agent::error::CoreError;
+use agent::router::CatalogQuery;
+use agent::tools::{AgentTools, SessionIdentity};
 use futures::StreamExt;
 use module::{ModFiles, ModelRule};
 use serde_json::{Value, json};
@@ -8,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::Instant;
-use tools::{CallCtx, Extensions, ToolChunk, ToolError, ToolHost, ToolRequest};
-use topic::{Allocator, ModName, ModelKey, RuleExample, SessionKey};
+use tools::{CallCtx, Extensions, ToolChunk, ToolError, ToolHost, ToolRequest, tool, tool_router};
+use topic::{Allocator, ModName, ModelKey, RuleExample, SessionKey, TopicError};
 use utils::dirs::AppDirs;
 
 async fn call(host: &dyn ToolHost, name: &str, arguments: Value) -> Result<Value, ToolError> {
@@ -78,6 +80,76 @@ fn chat() -> ModelKey {
         source: "demo".into(),
         model: "chat".into(),
     }
+}
+
+struct Application;
+
+#[tool_router(host, source = "application")]
+impl Application {
+    #[tool(description = "Show application help.")]
+    fn help(&self) -> &'static str {
+        "Application help"
+    }
+}
+
+#[tokio::test]
+async fn application_hosts_survive_router_updates_but_are_not_saved_with_topics() {
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let host: Arc<dyn ToolHost> = Arc::new(Application);
+    let mut app = Allocator::open_with_hosts(dirs.clone(), Default::default(), [host]).unwrap();
+    let topic = app.create_topic("work", tmp.path()).await.unwrap();
+    let session = topic.open_session("first").await.unwrap();
+    let query = CatalogQuery {
+        host_source: Some("application".into()),
+        ..Default::default()
+    };
+    let initial = session.router().await.unwrap();
+    let catalog = initial.catalog(&query);
+    assert_eq!(catalog.tools.len(), 1);
+    assert_eq!(catalog.tools[0].id.tool_name, "help");
+    assert!(catalog.hosts.iter().any(|name| name == "nodes"));
+    assert!(catalog.hosts.iter().any(|name| name == "topic"));
+
+    app.modules().install(draft()).await.unwrap();
+    topic.enable_mod("demo").await.unwrap();
+    let refreshed = session.router().await.unwrap();
+    assert!(!Arc::ptr_eq(&initial, &refreshed));
+    assert_eq!(refreshed.catalog(&query).tools.len(), 1);
+    app.shutdown().await;
+
+    let mut plain = Allocator::open(dirs, Default::default()).unwrap();
+    let topic = plain.open_topic("work").await.unwrap();
+    let session = topic.open_session("first").await.unwrap();
+    assert!(
+        session
+            .router()
+            .await
+            .unwrap()
+            .catalog(&query)
+            .tools
+            .is_empty()
+    );
+    plain.shutdown().await;
+}
+
+#[tokio::test]
+async fn application_hosts_cannot_shadow_builtin_or_other_application_hosts() {
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let plain = Allocator::open(dirs.clone(), Default::default()).unwrap();
+    let host: Arc<dyn ToolHost> = Arc::new(Application);
+    for (expected, hosts) in [
+        ("application", vec![host.clone(), host]),
+        ("nodes", vec![Arc::new(AgentTools)]),
+        ("mods", vec![Arc::new(plain.modules())]),
+    ] {
+        assert!(matches!(
+            Allocator::open_with_hosts(dirs.clone(), Default::default(), hosts),
+            Err(TopicError::Agent(CoreError::ToolNameConflict { name })) if name == expected
+        ));
+    }
+    plain.shutdown().await;
 }
 
 #[tokio::test]

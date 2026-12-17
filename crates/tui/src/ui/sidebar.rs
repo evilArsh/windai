@@ -42,46 +42,24 @@ struct Item {
     suffix: String,
 }
 
+#[derive(Default)]
 pub struct Layer {
-    title: &'static str,
     items: Vec<Item>,
     pub list: List,
     pub area: Rect,
 }
 
 impl Layer {
-    fn new(title: &'static str) -> Self {
-        Self {
-            title,
-            items: Vec::new(),
-            list: List::default(),
-            area: Rect::ZERO,
-        }
-    }
-
     pub fn target(&self) -> Option<Target> {
         self.items.get(self.list.selected).map(|i| i.target.clone())
     }
 
     fn draw(&mut self, frame: &mut Frame, panel: Rect) {
-        self.area = Rect::new(
-            panel.x,
-            panel.y + 1,
-            panel.width,
-            panel.height.saturating_sub(1),
-        );
+        self.area = panel;
         self.list.update(self.items.len(), self.area.height);
         if panel.is_empty() {
             return;
         }
-        let title = Line::from(vec![
-            Span::styled(self.title, fg(SKY).bold()),
-            Span::styled(format!("  {}", self.items.len()), fg(MUTED)),
-        ]);
-        frame.render_widget(
-            title.style(Style::new().bg(SURFACE)),
-            Rect { height: 1, ..panel },
-        );
         let width = usize::from(panel.width.saturating_sub(2));
         for (rect, (index, item)) in self
             .area
@@ -114,16 +92,16 @@ impl Layer {
 }
 
 pub struct Sidebar {
-    pub visible: Option<bool>,
+    pub visible: bool,
     pub layers: Vec<Layer>,
     pub stack: Stack,
 }
 
 impl Default for Sidebar {
     fn default() -> Self {
-        let layers = vec![Layer::new(" ◈ 实例树"), Layer::new(" ◫ 已启用 Mod")];
+        let layers = vec![Layer::default(), Layer::default()];
         Self {
-            visible: None,
+            visible: false,
             stack: Stack::new(layers.len()),
             layers,
         }

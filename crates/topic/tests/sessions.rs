@@ -27,6 +27,7 @@ async fn input(handle: &AgentHandle, text: &str) {
         .enqueue(
             None,
             Message::new(Role::User, vec![Content::new_text(text)]),
+            None,
         )
         .await
         .expect("enqueue");

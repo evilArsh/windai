@@ -1,4 +1,5 @@
 use crate::backend::Catalog;
+use crate::ui::REASONS;
 use crate::ui::command::Command;
 use crate::ui::text::Document;
 use crate::ui::theme::{MINT, MUTED, RED, SKY, TEXT, fg};
@@ -85,6 +86,8 @@ pub fn help(doc: &mut Document) {
     doc.raw("输入与退出", fg(MINT).bold());
     for (key, hint) in [
         ("Enter", "发送消息或执行选中的指令"),
+        ("Shift+Tab", "切换并保存思考级别，下个模型请求生效"),
+        ("思考级别", &REASONS.join(" → ")),
         ("Shift+Enter / Alt+Enter / Ctrl+J", "换行"),
         ("Ctrl+A / Ctrl+E", "移动到当前行的开头或末尾"),
         ("Ctrl+B / Ctrl+F", "向左或向右移动一个字符"),
@@ -106,11 +109,7 @@ pub fn help(doc: &mut Document) {
     doc.push("");
     for (title, commands, popup) in [
         ("主界面指令", Command::MAIN, false),
-        (
-            "弹窗指令",
-            &[Command::Open, Command::Cancel, Command::Close],
-            true,
-        ),
+        ("弹窗指令", &[Command::Cancel, Command::Close], true),
     ] {
         doc.raw(title, fg(MINT).bold());
         for command in commands {
@@ -131,7 +130,11 @@ pub fn help(doc: &mut Document) {
             "点击标题展开或收起，F5 切换当前可见的最后一个标题",
         ),
         ("实例树", "○ 空闲  ▶ 运行  ◷ 等待  ◆ 审批  ✔ 完成  ✘ 中止"),
-        ("Alt+↑ / Alt+↓", "选择实例，单击实例或 Mod 查看详情"),
+        (
+            "Alt+↑ / Alt+↓",
+            "选择侧栏实例，输入框为空时按 Enter 查看详情",
+        ),
+        ("单击", "查看侧栏实例或 Mod 的详情"),
         ("↑ / ↓", "选择列表项或滚动内容"),
         ("会话列表", "输入标题或标识筛选"),
         ("按钮", "用 ← →、Tab 或鼠标选择，Enter 确认"),

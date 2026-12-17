@@ -2,8 +2,10 @@ use super::source::{Source, TopicSnapshot};
 use super::storage::TopicFile;
 use super::{Modules, Result, RuntimeInfo, TopicError, TopicHandle};
 use agent::context::ModelId;
+use agent::router::Router;
 use mcp::{McpOptions, RegistryHandle, ServerId};
 use module::{ModuleStore, View};
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -15,6 +17,7 @@ pub(crate) enum Selection {
     Mod(String, bool),
     Models(BTreeSet<ModelId>),
     Model(ModelId, bool),
+    Config(Map<String, Value>),
 }
 
 struct OpenTopic {
@@ -31,13 +34,15 @@ struct State {
 pub(crate) struct Coordinator {
     pub store: ModuleStore,
     pub registry: RegistryHandle,
+    hosts: Router,
     state: Mutex<State>,
     pub changes: watch::Sender<u64>,
 }
 
 impl Coordinator {
-    pub fn open(dirs: AppDirs, options: McpOptions) -> Result<Self> {
+    pub fn open(dirs: AppDirs, options: McpOptions, hosts: Router) -> Result<Self> {
         Ok(Self {
+            hosts,
             store: ModuleStore::open(dirs)?,
             registry: mcp::init(options),
             state: Mutex::default(),
@@ -61,9 +66,7 @@ impl Coordinator {
                 .iter()
                 .any(|name| old.get(name).map(ptr::from_ref) != view.get(name).map(ptr::from_ref))
             {
-                topic
-                    .source
-                    .update(view.selected(enabled), &topic.file.disabled_models);
+                topic.source.update(view.selected(enabled), &topic.file);
             }
         }
         self.reconcile(&mut state, &view, retry_failed);
@@ -90,6 +93,7 @@ impl Coordinator {
         let info = RuntimeInfo::new(self.store.dirs(), &file);
         let source = Arc::new(Source::new(
             visible,
+            self.hosts.clone(),
             &self.registry,
             &file,
             handle,
@@ -127,6 +131,13 @@ impl Coordinator {
         let view = self.store.snapshot();
         let mut next = topic.file.clone();
         let visible = match selection {
+            Selection::Config(config) => {
+                next.config.extend(config);
+                if next.config == topic.file.config {
+                    return Ok(());
+                }
+                view.selected(&next.enabled_mods)
+            }
             Selection::Mod(name, enable) => {
                 if next.enabled_mods.contains(&name) == enable {
                     return Ok(());
@@ -174,7 +185,7 @@ impl Coordinator {
         };
         next.save(self.store.dirs())?;
         let mods_changed = topic.file.enabled_mods != next.enabled_mods;
-        topic.source.update(visible, &next.disabled_models);
+        topic.source.update(visible, &next);
         topic.file = next;
         if mods_changed {
             self.reconcile(&mut state, &view, false);
@@ -220,7 +231,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dirs = AppDirs::under(tmp.path());
         let file = TopicFile::create(&dirs, "work".into(), tmp.path(), Default::default()).unwrap();
-        let resources = Arc::new(Coordinator::open(dirs, Default::default()).unwrap());
+        let resources =
+            Arc::new(Coordinator::open(dirs, Default::default(), Default::default()).unwrap());
         let (handle, _commands) = TopicHandle::channel(file.id.clone(), Default::default());
         let first = resources.attach(file.clone(), &handle).unwrap();
         assert!(matches!(

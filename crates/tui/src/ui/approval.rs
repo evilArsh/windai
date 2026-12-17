@@ -49,7 +49,7 @@ impl Approvals {
             .find(|p| !self.deferred.contains(&p.id))
             .map(|request| Review {
                 request: Arc::clone(request),
-                buttons: Buttons::new(["允许本次", "拒绝"]),
+                buttons: Buttons::new(["允许一次", "拒绝"]),
                 pane: Pane::default(),
                 submitted: false,
             });
@@ -66,7 +66,7 @@ impl Approvals {
             && review.submitted
         {
             review.submitted = false;
-            review.buttons = Buttons::new(["允许本次", "拒绝"]);
+            review.buttons = Buttons::new(["允许一次", "拒绝"]);
         }
     }
 
@@ -223,7 +223,7 @@ fn details(item: &Approval, width: u16) -> Document {
     doc.push("");
     doc.raw("调用参数", fg(MINT).bold());
     match &spawn.target {
-        SpawnTarget::Tool {
+        SpawnTarget::ToolCall {
             params: Some(value),
             ..
         } => {
@@ -231,8 +231,8 @@ fn details(item: &Approval, width: u16) -> Document {
             redact(&mut value);
             doc.raw(&format!("{value:#}"), fg(TEXT));
         }
-        SpawnTarget::Tool { params: None, .. } => doc.raw("无", fg(MUTED)),
-        SpawnTarget::Model { input, .. } => {
+        SpawnTarget::ToolCall { params: None, .. } => doc.raw("无", fg(MUTED)),
+        SpawnTarget::ModelRun { input, .. } => {
             for part in input {
                 match part {
                     Content::Text { content } => doc.raw(&visible_text(content), fg(TEXT)),

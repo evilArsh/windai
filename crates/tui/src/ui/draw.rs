@@ -1,8 +1,7 @@
 use super::App;
 use super::dialog::Dialog;
-use super::layout::{Screen, centered, fit, inset, session_label};
+use super::layout::{Screen, centered, fit, inset};
 use super::logs;
-use super::sidebar::status;
 use super::theme::{BG, GOLD, LINE, MINT, MUTED, PANEL, SKY, SURFACE, TEXT, fg};
 use super::transcript::DisplayOptions;
 use super::usage;
@@ -30,9 +29,16 @@ impl App {
             0
         };
         self.screen = Screen::new(left, sidebar, log_bar, rows, commands);
-        self.header(frame);
         if !self.screen.main.is_empty() {
-            usage::draw(frame, &mut self.screen, &self.current.view, &self.catalog);
+            if let Some(totals) = self.usage {
+                usage::draw(
+                    frame,
+                    &mut self.screen,
+                    totals,
+                    &self.current.view,
+                    &self.catalog,
+                );
+            }
             self.content(frame);
         }
         self.sidebar.draw(frame, self.screen.sidebar);
@@ -63,44 +69,6 @@ impl App {
             panel.draw(frame);
         }
         self.approvals.draw(frame, &self.current);
-    }
-
-    fn header(&self, frame: &mut Frame) {
-        let area = self.screen.header;
-        let view = &self.current.view;
-        let (icon, phase, color) = view
-            .root()
-            .map_or(("○", "就绪", MINT), |node| status(node.phase()));
-        let name = self
-            .catalog
-            .snapshot
-            .work_directory
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("/");
-        let session = session_label(&self.current.id);
-        let mut tag = format!("{icon} {phase}");
-        if !self.current.busy.is_empty() {
-            tag.push_str(&format!(" · {} 活跃", self.current.busy.len()));
-        }
-        let extra = if area.width >= 46 {
-            format!("  /  {session}")
-        } else {
-            String::new()
-        };
-        let room = usize::from(area.width).saturating_sub(tag.width() + extra.width() + 13);
-        let path = fit(name, room);
-        let gap = " ".repeat(
-            usize::from(area.width).saturating_sub(path.width() + extra.width() + tag.width() + 13),
-        );
-        let title = Line::from(vec![
-            Span::styled(" ◆ Windai ", fg(BG).bg(MINT).bold()),
-            Span::styled(format!("  {path}"), fg(TEXT).bold()),
-            Span::styled(extra, fg(MUTED)),
-            Span::raw(gap),
-            Span::styled(format!("{tag} "), fg(color)),
-        ]);
-        frame.render_widget(title.style(Style::new().bg(PANEL)), area);
     }
 
     fn content(&mut self, frame: &mut Frame) {
@@ -150,6 +118,7 @@ impl App {
             .border_style(fg(color))
             .style(Style::new().bg(PANEL));
         if self.popup.is_none() || self.draft.is_some() {
+            let reason = format!(" {} ", self.catalog.reason().label());
             let feedback = if let Some(notice) = self.notice.as_ref() {
                 Some((notice.text.as_str(), notice.color))
             } else if !self.current.approvals.is_empty() {
@@ -158,12 +127,11 @@ impl App {
                 None
             };
             if let Some((message, color)) = feedback {
-                let text = fit(
-                    message,
-                    self.screen.input_box.width.saturating_sub(6).into(),
-                );
+                let room = self.screen.input_box.width.saturating_sub(6);
+                let text = fit(message, usize::from(room).saturating_sub(reason.width()));
                 block = block.title_bottom(Span::styled(format!(" {text} "), fg(color)));
             }
+            block = block.title_bottom(Line::styled(reason, fg(SKY)).right_aligned());
         }
         frame.render_widget(block, self.screen.input_box);
         let input = self.screen.input;

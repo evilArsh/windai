@@ -29,6 +29,7 @@ use utils::client;
     Deserialize,
     strum::AsRefStr,
     strum::EnumString,
+    strum::VariantArray,
     strum::Display,
     schemars::JsonSchema,
 )]
@@ -91,8 +92,12 @@ pub trait Adapter: Send + Sync {
 pub async fn once<A: Adapter + ?Sized>(
     adapter: &A,
     model: &Model,
-    body: Body,
+    mut body: Body,
 ) -> Result<Message, ProviderError> {
+    // Request rules can disable streaming after the adapter has built the body.
+    if let Body::Json(Value::Object(fields)) = &mut body {
+        fields.remove("stream_options");
+    }
     let url = url(adapter.default_endpoint(), model)?;
     let request = request_of(&url, model, body, "application/json")?;
     let data = exchange(request).await?;

@@ -1,10 +1,10 @@
-use agent::context::{Context, Kind, StopReason};
+use agent::context::{Context, Kind, StopReason, TurnId};
 use agent::handler::{Agent, AgentHandle, AgentOptions, CancelStatus};
 use agent::log::{Log, fold};
 use agent::router::Router;
 use agent::tools::{AgentCaller, SEPARATOR, SessionIdentity};
 use agent::tree::{Outcome, Phase, is_busy};
-use ai::{AdapterType, Content, Message, Model, Role};
+use ai::{AdapterType, Body, Content, Message, Model, Role, Tools, adapter_of};
 use async_stream::try_stream;
 use schemars::{Schema, schema_for};
 use serde_json::{Value, json};
@@ -193,6 +193,127 @@ fn lookup_name(request: &Value) -> &str {
 }
 
 #[tokio::test]
+async fn queued_inputs_and_config_reach_the_model_even_when_the_log_cannot_open() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut model = Model::new(
+        "demo",
+        "chat",
+        "",
+        AdapterType::OpenAICompletion,
+        format!("http://{}", listener.local_addr().unwrap()),
+        "local-test",
+    );
+    model.config = json!({"stream":false, "temperature":0.75, "top_p":0.9})
+        .as_object()
+        .cloned();
+    model.rule_str = Some(
+        json!([
+            {"kind":"when","cond":{"eq":["$ctx.config.temperature",0.25]},
+              "then":[{"kind":"set", "path":"seed","value":25}]},
+            {"kind":"map_value","path":"reason","mappings":{
+                "high":{"reasoning_effort":"high"},
+                "low":{"reasoning_effort":"low"}
+            },"default":{},"remove_source":true}
+        ])
+        .to_string(),
+    );
+    let mut router = Router::with_defaults().unwrap();
+    router.model(model).unwrap();
+    let mut session = Session::open(&file.path().join("session.jsonl"), router);
+    let config = |value, reason: &str| {
+        json!({"temperature":value, "reason":reason})
+            .as_object()
+            .cloned()
+    };
+    let check = |body: &Value, temperature: f64, reason: Value| {
+        assert_eq!(body["stream"], false);
+        assert!(body.get("stream_options").is_none());
+        assert_eq!(body["top_p"], 0.9);
+        assert_eq!(body["temperature"], temperature);
+        assert_eq!(body["seed"].as_i64(), (temperature == 0.25).then_some(25));
+        assert_eq!(body["reasoning_effort"], reason);
+        assert!(body.get("reason").is_none());
+    };
+    session
+        .handle
+        .enqueue(None, text(Role::User, "one"), config(0.25, "high"))
+        .await
+        .unwrap();
+    let (socket, first) = next_request(&listener).await;
+    check(&first, 0.25, json!("high"));
+    session
+        .handle
+        .enqueue(None, text(Role::User, "two"), config(0.25, "low"))
+        .await
+        .unwrap();
+    session
+        .handle
+        .enqueue(
+            None,
+            text(Role::User, "additional input"),
+            json!({"temperature":0.5}).as_object().cloned(),
+        )
+        .await
+        .unwrap();
+    let call = node_call("id", "identity", json!({}));
+    complete(
+        socket,
+        json!({"role":"assistant","tool_calls":[call]}),
+        "tool_calls",
+    )
+    .await;
+    let (socket, continuation) = next_request(&listener).await;
+    check(&continuation, 0.5, json!("low"));
+    let messages = continuation["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[1]["tool_calls"][0]["id"], "id");
+    assert_eq!(messages[2]["role"], "tool");
+    assert_eq!(tool_reply(&continuation, "id")["node_id"], 1);
+    assert_eq!(messages[3]["role"], "user");
+    assert!(messages[3]["content"].to_string().contains("two"));
+    assert!(
+        messages[3]["content"]
+            .to_string()
+            .contains("additional input")
+    );
+    complete(
+        socket,
+        json!({"role":"assistant","tool_calls":[node_call("second", "identity", json!({}))]}),
+        "tool_calls",
+    )
+    .await;
+    let (socket, next) = next_request(&listener).await;
+    check(&next, 0.75, Value::Null);
+    let answer = json!({"role":"assistant","content":"done"});
+    session
+        .handle
+        .enqueue(None, text(Role::User, "three"), None)
+        .await
+        .unwrap();
+    complete(socket, answer, "stop").await;
+    let (socket, restored) = next_request(&listener).await;
+    check(&restored, 0.75, Value::Null);
+    complete(
+        socket,
+        json!({"role":"assistant","content":"restored"}),
+        "stop",
+    )
+    .await;
+    session
+        .until(|e| {
+            e.message_data().is_some_and(|m| {
+                m.role.is_assistant() && m.content == [Content::new_text("restored")]
+            })
+        })
+        .await;
+    session
+        .until(|e| e.node == 1 && matches!(e.data, Kind::Phase { to: Phase::Done }))
+        .await;
+    session.close().await;
+}
+
+#[tokio::test]
 async fn schema_changes_during_approval_are_reported_as_tool_results() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -204,7 +325,7 @@ async fn schema_changes_during_approval_are_reported_as_tool_results() {
     let mut session = Session::open(&dir.path().join("session.jsonl"), router);
     session
         .handle
-        .enqueue(None, text(Role::User, "Find 7"))
+        .enqueue(None, text(Role::User, "Find 7"), None)
         .await
         .expect("input");
     let (socket, first) = next_request(&listener).await;
@@ -269,7 +390,7 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
         .unwrap();
     session
         .handle
-        .enqueue(None, text(Role::User, "Find 7"))
+        .enqueue(None, text(Role::User, "Find 7"), None)
         .await
         .unwrap();
 
@@ -354,7 +475,7 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
     let mut reopened = Session::open(&path, router);
     reopened
         .handle
-        .enqueue(None, text(Role::User, "Next item"))
+        .enqueue(None, text(Role::User, "Next item"), None)
         .await
         .unwrap();
     let (socket, after_restart) = next_request(&listener).await;
@@ -407,6 +528,91 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
     );
 }
 
+#[tokio::test]
+async fn reopening_keeps_partial_tool_batches_visible_without_sending_or_replaying_them() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.jsonl");
+    let mut router = router(&listener, false);
+    let lookup = Arc::new(Lookup::new());
+    router.tool_host(lookup.clone()).unwrap();
+    let name = router
+        .tools()
+        .into_iter()
+        .map(|Tools::Function(f)| f.name)
+        .find(|name| name.ends_with("lookup"))
+        .unwrap();
+    let turn = TurnId::generate();
+    let calls = ["saved", "c7"].map(|id| Content::new_tool_req(id, &name, Some(r#"{"params":7}"#)));
+    let mut log = Log::open(&path);
+    for data in [
+        Kind::Spawn {
+            parent: None,
+            data: None,
+        },
+        Kind::message(text(Role::User, "Find 7")),
+        Kind::message_with(
+            Message::new(Role::Assistant, calls.to_vec()),
+            StopReason::ToolCalls,
+        ),
+        Kind::message(Message::new(
+            Role::Tool,
+            vec![Content::new_tool_result("saved", json!(7))],
+        )),
+        Kind::message(text(Role::Assistant, "Found 7")),
+    ] {
+        log.append(&Context::new(1, turn.clone(), data)).unwrap();
+    }
+    drop(log);
+
+    let mut session = Session::open(&path, router);
+    let root = session.handle.node(1).await.unwrap();
+    let entries = root.contexts().entries();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[1].message_data().unwrap().content, calls);
+    assert!(entries[2].message_data().unwrap().role.is_tool());
+
+    let model = Model::new("demo", "chat", "", AdapterType::OpenAIResponses, "", "");
+    let Body::Json(body) = adapter_of(model.adapter)
+        .body(&model, &root.contexts().messages(), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected JSON for the Responses API");
+    };
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 2);
+    assert_eq!(input[0]["content"][0]["text"], "Find 7");
+    assert_eq!(input[1]["content"][0]["text"], "Found 7");
+
+    session
+        .handle
+        .enqueue(None, text(Role::User, "Next"), None)
+        .await
+        .unwrap();
+    let (socket, request) = next_request(&listener).await;
+    assert_eq!(
+        request["messages"],
+        json!([
+            {"role":"user","content":"Find 7"},
+            {"role":"assistant","content":"Found 7"},
+            {"role":"user","content":"Next"}
+        ])
+    );
+    complete(
+        socket,
+        json!({"role":"assistant","content":"Ready"}),
+        "stop",
+    )
+    .await;
+    session
+        .until(|e| e.node == 1 && matches!(e.data, Kind::Phase { to: Phase::Done }))
+        .await;
+    assert_eq!(session.handle.snapshot().await.unwrap().len(), 1);
+    assert!(lookup.caller.lock().unwrap().is_none());
+    session.close().await;
+}
+
 async fn start_stream(socket: &mut TcpStream) {
     socket
         .write_all(
@@ -432,7 +638,7 @@ async fn cancelling_an_open_stream_preserves_the_aborted_turn_on_the_next_reques
     let mut session = Session::open(&path, router(&listener, true));
     session
         .handle
-        .enqueue(None, text(Role::User, "First"))
+        .enqueue(None, text(Role::User, "First"), None)
         .await
         .unwrap();
     let (mut socket, first) = next_request(&listener).await;
@@ -485,7 +691,7 @@ async fn cancelling_an_open_stream_preserves_the_aborted_turn_on_the_next_reques
     }
     session
         .handle
-        .enqueue(None, text(Role::User, "Again"))
+        .enqueue(None, text(Role::User, "Again"), None)
         .await
         .unwrap();
     let (mut next, request) = next_request(&listener).await;
@@ -579,7 +785,7 @@ async fn node_tools_observe_trusted_session_pending_background_calls_and_actual_
         CancelStatus::Idle
     );
     handle
-        .enqueue(None, text(Role::User, "inspect"))
+        .enqueue(None, text(Role::User, "inspect"), None)
         .await
         .unwrap();
     let (socket, _) = next_request(&listener).await;
@@ -620,15 +826,25 @@ async fn node_tools_observe_trusted_session_pending_background_calls_and_actual_
     assert_eq!(who["executor_id"], 3);
     assert_eq!(who["model"]["name"], "chat");
     let status = tool_reply(&next, "inspect");
-    assert_eq!(status["waiting_for"]["reason"], "approval");
-    assert_eq!(status["parent_id"], 1);
-    assert_eq!(status["node_id"], 2);
-    assert_eq!(status["phase"], "suspended");
-    assert!(status["started_at_ms"].is_i64() && status["elapsed_ms"].is_u64());
+    assert!(status["created_at"].is_i64());
+    assert_eq!(
+        status,
+        json!({
+            "node_id": 2,
+            "children": [],
+            "spawn": {
+                "tool": "agent_m_demo_m_model_m_chat",
+                "kind": "model_run",
+                "call_id": "later",
+                "options": {"mode": "background", "approval": true, "fork": false}
+            },
+            "phase": "suspended",
+            "background": true,
+            "created_at": status["created_at"]
+        })
+    );
     for id in ["pending", "background", "subtree"] {
-        let items = tool_reply(&next, id);
-        assert_eq!(items.as_array().unwrap().len(), 1);
-        assert_eq!(items[0]["node_id"], 2);
+        assert_eq!(tool_reply(&next, id), json!([status]));
     }
     assert_eq!(tool_reply(&next, "wait")["timed_out"], true);
     let usage = json!({"input_tokens":20, "output_tokens":4, "cached_input_tokens":7, "cache_write_tokens":2});
@@ -694,7 +910,7 @@ async fn delegated_models_can_read_the_whole_tree_and_only_cancel_descendants() 
     let session = Session::open(&dir.path().join("tasks.jsonl"), router(&listener, false));
     let handle = session.handle.clone();
     handle
-        .enqueue(None, text(Role::User, "delegate"))
+        .enqueue(None, text(Role::User, "delegate"), None)
         .await
         .unwrap();
     let (socket, _) = next_request(&listener).await;
@@ -718,6 +934,7 @@ async fn delegated_models_can_read_the_whole_tree_and_only_cancel_descendants() 
         node_call("executor", "cancel", json!({"node_id":9})),
         node_call("all", "tree", json!({})),
         node_call("who", "identity", json!({})),
+        node_call("branch", "tree", json!({"node_id":2})),
     ];
     complete(
         socket,
@@ -731,9 +948,21 @@ async fn delegated_models_can_read_the_whole_tree_and_only_cancel_descendants() 
         assert_eq!(tool_reply(&next, id)["status"], "forbidden");
     }
     let tree = tool_reply(&next, "all");
-    assert_eq!(tree.as_array().unwrap().len(), 11);
-    assert_eq!(tree[0]["waiting_for"]["node_ids"], json!([2, 3]));
+    assert_eq!(tree.as_array().unwrap().len(), 12);
+    assert_eq!(tree[0]["children"], json!([2, 3]));
+    assert_eq!(tree[0]["phase"], "awaiting");
     assert_eq!(tree[2]["phase"], "suspended");
+    assert_eq!(tree[4]["spawn"]["kind"], "tool_call");
+    assert_eq!(tree[4]["spawn"]["call_id"], "own");
+    assert!(tree[4]["spawn"].get("params").is_none());
+    let branch = tool_reply(&next, "branch");
+    let ids: Vec<_> = branch
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["node_id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, [2, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     let who = tool_reply(&next, "who");
     assert_eq!(who["node_id"], 2);
     assert_eq!(who["parent_id"], 1);
@@ -749,7 +978,7 @@ async fn idle_shutdown_checks_live_jobs_and_detached_approvals_in_the_event_loop
     let mut session = Session::open(&dir.path().join("idle.jsonl"), router(&listener, false));
     let handle = session.handle.clone();
     handle
-        .enqueue(None, text(Role::User, "start"))
+        .enqueue(None, text(Role::User, "start"), None)
         .await
         .unwrap();
     assert!(!handle.shutdown_if_idle().await.unwrap());
@@ -783,7 +1012,7 @@ async fn idle_shutdown_checks_live_jobs_and_detached_approvals_in_the_event_loop
     assert!(handle.is_stopped());
     assert!(
         handle
-            .enqueue(None, text(Role::User, "late"))
+            .enqueue(None, text(Role::User, "late"), None)
             .await
             .is_err()
     );

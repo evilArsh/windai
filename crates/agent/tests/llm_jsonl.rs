@@ -3,7 +3,7 @@
 //! Logs are written to `~/.windai_test`:
 //!
 //! - `<file>` records every event, including phase transitions and streaming deltas
-//! - `<stem>.session.jsonl` is the agent session log, holding only restorable events
+//! - `<stem>.session.jsonl` is the agent session log, holding only persisted events
 //!
 //! Environment variables:
 //!
@@ -270,7 +270,7 @@ async fn drive(
     outputs: &mut BTreeMap<NodeId, Message>,
 ) -> Option<Message> {
     handle
-        .enqueue(None, common::user(task))
+        .enqueue(None, common::user(task), None)
         .await
         .expect("enqueue the user task");
     let mut turn = None;

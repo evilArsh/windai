@@ -1,6 +1,6 @@
 mod tasks;
 
-use crate::context::{Context, Contexts, Kind, PromptChanges, PromptSources};
+use crate::context::{Context, Contexts, PromptChanges, PromptSources};
 use crate::error::{CoreError, Result};
 use crate::jobs::{JobDispatcher, TaskContext};
 use crate::log::{Log, fold};
@@ -10,6 +10,7 @@ use crate::tree::event::{Effect, Event};
 use crate::tree::{JobId, Node, NodeId, Spawn, Tree};
 use ::tools::Extensions;
 use ai::{Content, Message, Role};
+use serde_json::{Map, Value};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -117,7 +118,14 @@ impl AgentHandle {
         self.events.subscribe()
     }
 
-    pub async fn enqueue(&self, node: Option<NodeId>, input: Message) -> Result<()> {
+    /// Config overrides apply to the request that consumes this input.
+    /// When inputs coalesce, later values override earlier keys.
+    pub async fn enqueue(
+        &self,
+        node: Option<NodeId>,
+        input: Message,
+        config: Option<Map<String, Value>>,
+    ) -> Result<()> {
         if !input.role.is_user() || input.content.is_empty() {
             return Err(CoreError::Denied("expected a nonempty user message".into()));
         }
@@ -130,7 +138,12 @@ impl AgentHandle {
                 "tool calls cannot be enqueued as input".into(),
             ));
         }
-        self.send(Event::Enqueue { node, input }).await
+        self.send(Event::Enqueue {
+            node,
+            input,
+            config,
+        })
+        .await
     }
 
     pub async fn append_prompt(&self, node: Option<NodeId>, prompt: Message) -> Result<()> {
@@ -231,7 +244,7 @@ impl Agent {
     }
 
     pub fn with_source(mut self, source: Arc<dyn TaskSource>) -> Self {
-        self.tree.source = Some(source);
+        self.tree.set_source(source);
         self
     }
 
@@ -289,43 +302,29 @@ impl Agent {
     fn apply(&mut self, event: Event) {
         let mut effects = VecDeque::from(self.tree.reduce(event));
         while let Some(effect) = effects.pop_front() {
-            let next = match effect {
-                Effect::Record(context) => self.record(context),
-                Effect::Launch { node } => self.launch(node),
-                Effect::Stop { node, job } => {
-                    self.job.stop(node, job);
-                    None
+            match effect {
+                Effect::Record(context) => {
+                    if let Err(error) = self.log.append(&context) {
+                        log::warn!("cannot append session record {}: {error}", context.id);
+                    }
                 }
-            };
-            if let Some(event) = next {
-                effects.extend(self.tree.reduce(event));
+                Effect::Launch { node, config } => {
+                    if let Some(failure) = self.launch(node, config) {
+                        effects.extend(self.tree.reduce(failure));
+                    }
+                }
+                Effect::Stop { node, job } => self.job.stop(node, job),
             }
         }
     }
 
-    fn record(&mut self, context: Context) -> Option<Event> {
-        if !matches!(context.data, Kind::Fault { .. }) && !self.tree.restorable(context.node) {
-            return None;
-        }
-        let error = self.log.append(&context).err()?;
-        log::warn!("cannot append session record {}: {error}", context.id);
-        if matches!(context.data, Kind::Fault { .. }) {
-            return None;
-        }
-        Some(Event::RecordFailed {
-            record: context,
-            error: error.to_string(),
-        })
-    }
-
     fn router(&self) -> Arc<Router> {
         self.tree
-            .source
-            .as_ref()
+            .source()
             .map_or_else(|| self.router.clone(), |source| source.router())
     }
 
-    fn launch(&mut self, node_id: NodeId) -> Option<Event> {
+    fn launch(&mut self, node_id: NodeId, config: Option<Map<String, Value>>) -> Option<Event> {
         let node = self.tree.node(node_id)?;
         let job_id = node.job()?;
         let router = self.router();
@@ -374,6 +373,7 @@ impl Agent {
         }
         let contexts = node.share_contexts();
         let ctx = TaskContext {
+            config,
             node: node_id,
             job: job_id,
             cancel: self.handle.cancel.child_token(),
@@ -398,7 +398,7 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::StopReason;
+    use crate::context::{Kind, StopReason};
     use crate::tree::{Outcome, Phase, Plan, Spawn, SpawnTarget, Step};
     use serde_json::Value;
     use std::fs::File;
@@ -413,6 +413,7 @@ mod tests {
     }
     fn task() -> Event {
         Event::Enqueue {
+            config: None,
             node: None,
             input: Message::new(Role::User, vec![Content::new_text("task")]),
         }
@@ -476,15 +477,11 @@ mod tests {
             }));
             let mut events = handle.subscribe();
             agent.apply(task());
-            let mut faults = Vec::new();
             while let Ok(entry) = events.try_recv() {
-                if matches!(entry.data, Kind::Fault { .. }) {
-                    faults.push(entry);
+                if let Kind::Fault { error } = entry.data {
+                    assert_eq!(error, "no model can serve the node");
                 }
             }
-            assert!(faults.iter().any(
-                |e| matches!(&e.data, Kind::Fault {error} if error.contains("record write failed"))
-            ));
             agent.apply(task());
             let live = agent.tree.node(1).expect("root").contexts();
             assert_eq!(live.marked_entries().count(), 1);
@@ -537,7 +534,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_spawn_suppresses_queued_records_and_attempts_one_fault() {
+    async fn failed_spawn_write_does_not_affect_later_records_or_events() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.jsonl");
         let (mut agent, handle) = Agent::new(options(path.clone()));
@@ -547,25 +544,22 @@ mod tests {
         }));
         let mut events = handle.subscribe();
         agent.apply(task());
-        assert!(agent.event_rx.try_recv().is_err());
+        let root = agent.tree.node(1).unwrap();
+        assert_eq!(root.phase(), Phase::Done);
         let rows = Log::read(&path);
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].id, root.contexts().entries()[0].id);
         assert!(
-            rows.iter()
-                .all(|entry| matches!(entry.data, Kind::Fault { .. }))
+            matches!(&rows[1].data, Kind::Fault { error } if error == "no model can serve the node")
         );
+        assert_eq!(rows[2].id, root.turn_output().unwrap().id);
         let mut faults = Vec::new();
         while let Ok(entry) = events.try_recv() {
             if matches!(entry.data, Kind::Fault { .. }) {
                 faults.push(entry.id);
             }
         }
-        assert_eq!(
-            faults,
-            rows.into_iter().map(|entry| entry.id).collect::<Vec<_>>()
-        );
-        assert_eq!(agent.tree.node(1).unwrap().phase(), Phase::Done);
-        assert!(!agent.tree.restorable(1));
+        assert_eq!(faults, [rows[1].id.clone()]);
     }
 
     #[tokio::test]
@@ -583,12 +577,12 @@ mod tests {
         }));
         agent.apply(task());
         agent.apply(Event::Enqueue {
+            config: None,
             node: None,
             input: Message::new(Role::User, vec![Content::new_text("lost")]),
         });
         agent.apply(task());
         let live = agent.tree.node(1).unwrap();
-        assert!(agent.tree.restorable(live.id()));
         let live = live.contexts().entries();
         assert_eq!(live.len(), 6);
         let records = Log::read(&path);
@@ -615,7 +609,7 @@ mod tests {
         let (mut agent, _) = Agent::new(options(path.clone()));
         for effect in agent.tree.reduce(task()) {
             if let Effect::Record(context) = effect {
-                assert!(agent.record(context).is_none());
+                agent.log.append(&context).unwrap();
             }
         }
         let ids = ["a", "b"];
@@ -634,7 +628,7 @@ mod tests {
                         Step::Spawn(Spawn {
                             tool: "missing-tool".into(),
                             options: Default::default(),
-                            target: SpawnTarget::Tool {
+                            target: SpawnTarget::ToolCall {
                                 call_id: id.into(),
                                 params: Some(Value::Null),
                             },

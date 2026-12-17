@@ -1,36 +1,32 @@
 mod fold;
 
 use crate::context::Context;
-use crate::error::{CoreError, Result};
 pub use fold::fold;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 /// Session log, appended synchronously
 pub struct Log {
     writer: Option<Box<dyn Write + Send>>,
-    path: PathBuf,
     needs_separator: bool,
 }
 
 impl Log {
     /// Opened in append mode, falls back to memory mode on failure
-    pub fn open(path: impl Into<PathBuf>) -> Self {
-        let path = path.into();
-        let writer: Option<Box<dyn Write + Send>> = match Self::create(&path) {
-            Ok(file) => Some(Box::new(file)),
+    pub fn open(path: impl AsRef<Path>) -> Self {
+        let path = path.as_ref();
+        let file = match Self::create(path) {
+            Ok(file) => file,
             Err(error) => {
                 log::warn!("[log] cannot open {}: {error}", path.display());
-                None
+                return Self::memory();
             }
         };
-        let needs_separator = writer.is_some()
-            && path.metadata().is_ok_and(|file| file.len() > 0)
-            && !Self::ends_with_newline(&path).unwrap_or(false);
+        let needs_separator = file.metadata().is_ok_and(|meta| meta.len() > 0)
+            && !Self::ends_with_newline(path).unwrap_or(false);
         Self {
-            writer,
-            path,
+            writer: Some(Box::new(file)),
             needs_separator,
         }
     }
@@ -38,7 +34,6 @@ impl Log {
     pub fn memory() -> Self {
         Self {
             writer: None,
-            path: PathBuf::new(),
             needs_separator: false,
         }
     }
@@ -46,29 +41,24 @@ impl Log {
     pub fn with_writer(writer: Box<dyn Write + Send>) -> Self {
         Self {
             writer: Some(writer),
-            path: PathBuf::new(),
             needs_separator: false,
         }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn append(&mut self, context: &Context) -> Result<()> {
+    /// In memory-only mode there is no writer and no work to do.
+    pub fn append(&mut self, context: &Context) -> io::Result<()> {
         let Some(writer) = self.writer.as_mut() else {
-            return Err(CoreError::Internal("the session log is not open".into()));
+            return Ok(());
         };
         let mut line = Vec::new();
         if self.needs_separator {
             line.push(b'\n');
         }
-        serde_json::to_writer(&mut line, context)
-            .map_err(|error| CoreError::Internal(error.to_string()))?;
+        serde_json::to_writer(&mut line, context)?;
         line.push(b'\n');
         let result = writer.write_all(&line);
         self.needs_separator = result.is_err();
-        result.map_err(|error| CoreError::Internal(error.to_string()))
+        result
     }
 
     pub fn read(path: &Path) -> Vec<Context> {
@@ -99,7 +89,7 @@ impl Log {
             })
     }
 
-    fn ends_with_newline(path: &Path) -> std::io::Result<bool> {
+    fn ends_with_newline(path: &Path) -> io::Result<bool> {
         let mut file = File::open(path)?;
         file.seek(SeekFrom::End(-1))?;
         let mut last = [0];
@@ -107,7 +97,7 @@ impl Log {
         Ok(last == *b"\n")
     }
 
-    fn create(path: &Path) -> std::io::Result<File> {
+    fn create(path: &Path) -> io::Result<File> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {

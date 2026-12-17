@@ -9,7 +9,7 @@ use super::scroll::{List, Scroll};
 use super::sidebar::{name, status};
 use super::text::Document;
 use super::theme::{BG, GOLD, LINE, MINT, MUTED, PANEL, SKY, SURFACE, TEXT, fg};
-use super::transcript::{DisplayOptions, ToolItem, Transcript};
+use super::transcript::{DisplayOptions, Transcript};
 use super::usage;
 use crate::backend::{Catalog, Current, Request, Resource, SessionRow};
 use crate::logging::History;
@@ -23,11 +23,16 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear};
 use unicode_width::UnicodeWidthStr;
 
+pub(super) fn help_text() -> String {
+    let mut doc = Document::new(100);
+    pages::help(&mut doc);
+    doc.text().to_owned()
+}
+
 pub enum Dialog {
     Node(NodeId),
     Module(String),
     Sessions(Vec<SessionRow>),
-    Tools(Vec<ToolItem>),
     Manage,
     Diagnostics,
     Logs(LogView),
@@ -67,10 +72,7 @@ impl Popup {
     }
 
     pub fn is_list(&self) -> bool {
-        matches!(
-            self.kind,
-            Dialog::Sessions(_) | Dialog::Tools(_) | Dialog::Manage
-        ) || self.models()
+        matches!(self.kind, Dialog::Sessions(_) | Dialog::Manage) || self.models()
     }
 
     pub fn has_tabs(&self) -> bool {
@@ -178,7 +180,6 @@ impl Popup {
             Dialog::Node(_) | Dialog::Logs(_) => (110, 44),
             Dialog::Module(_) => (78, 21),
             Dialog::Sessions(items) => (90, list_height(items.len()) + 1),
-            Dialog::Tools(items) => (72, list_height(items.len())),
             Dialog::Manage => {
                 let count = if self.models() {
                     catalog.snapshot.models.len()
@@ -218,7 +219,6 @@ impl Popup {
             Dialog::Module(name) => format!("◇ {name}"),
             Dialog::Sessions(_) => "切换会话".into(),
             Dialog::Manage => "Mod 管理".into(),
-            Dialog::Tools(_) => "工具结果".into(),
             Dialog::Logs(view) => view.title(logs, &self.transcript.pane),
             Dialog::Diagnostics => "Mod 扫描诊断".into(),
             Dialog::Help => "使用帮助".into(),
@@ -306,12 +306,6 @@ impl Popup {
                         Span::styled(id, fg(MUTED)),
                         Span::styled(fit(label, room), fg(TEXT)),
                     ])
-                });
-                return;
-            }
-            Dialog::Tools(items) => {
-                draw_list(frame, self.body, &mut self.list, items.len(), |i| {
-                    items[i].header(usize::from(width.saturating_sub(1)))
                 });
                 return;
             }

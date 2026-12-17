@@ -32,7 +32,7 @@ fn request(session: &str) -> Arc<Approval> {
                 mode: Mode::Background,
                 ..Default::default()
             },
-            target: SpawnTarget::Tool {
+            target: SpawnTarget::ToolCall {
                 call_id: "shared".into(),
                 params: Some(json!({
                     "path": "/tmp/demo",
@@ -85,6 +85,7 @@ fn background_approval_shows_the_model_that_dispatched_the_call() {
         plan: None,
     });
     tree.reduce(event::Event::Enqueue {
+        config: None,
         node: None,
         input: Message::new(Role::User, vec![Content::new_text("next")]),
     });
@@ -146,7 +147,7 @@ fn queue_uses_the_originating_session_and_preserves_the_interrupted_popup_and_dr
     let (x, y) = (0..27)
         .find_map(|y| {
             let row = line(&screen, y);
-            let (prefix, _) = row.split_once("允许本次")?;
+            let (prefix, _) = row.split_once("允许一次")?;
             Some((prefix.width() as u16, y))
         })
         .unwrap();
@@ -181,7 +182,7 @@ fn deferring_one_approval_allows_the_next_and_does_not_reopen_on_each_refresh() 
     update(&mut app, &pending);
     let frame = draw(&mut app, 84, 24);
     let text = (0..24).map(|row| line(&frame, row)).collect::<String>();
-    assert!(text.contains("允许本次") && text.contains("拒绝"));
+    assert!(text.contains("允许一次") && text.contains("拒绝"));
     assert!(!text.contains("Enter") && !text.contains("Esc"));
     draw(&mut app, 20, 6);
     key(&mut app, KeyCode::Esc);

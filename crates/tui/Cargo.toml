@@ -34,5 +34,6 @@ unicode-width = { version = "0.2" }
 utils = { workspace = true }
 
 [dev-dependencies]
+rule = { workspace = true }
 log = { workspace = true }
 tempfile = { workspace = true }

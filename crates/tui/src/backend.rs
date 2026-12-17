@@ -3,6 +3,7 @@ mod edit;
 mod resources;
 mod session;
 
+use crate::ui::{Reason, TuiTools};
 use agent::context::Kind;
 use agent::log::Log;
 use agent::tree::NodeId;
@@ -22,6 +23,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::task::spawn_blocking;
 use tokio::time::{MissedTickBehavior, interval};
+use tools::ToolHost;
 use topic::{Allocator, Result, SessionInfo, TopicError, TopicEvent, TopicHandle};
 use utils::dirs::{AppDirs, canonical_directory};
 
@@ -31,6 +33,7 @@ pub enum Request {
     Resume(String),
     List,
     Send(String),
+    NextReason,
     Reload,
     SetEnabled(Resource, bool),
     Edit(Box<EditRequest>),
@@ -122,7 +125,8 @@ impl Backend {
         })?;
         let hash = Sha256::digest(work.as_os_str().as_encoded_bytes());
         let id = nanoid::nanoid!(21, &nanoid::alphabet::SAFE, |size| hash[..size].to_vec());
-        let mut allocator = Allocator::open(dirs.clone(), Default::default())?;
+        let hosts: Vec<Arc<dyn ToolHost>> = vec![Arc::new(TuiTools)];
+        let mut allocator = Allocator::open_with_hosts(dirs.clone(), Default::default(), hosts)?;
         let topic = match allocator.open_topic(&id).await {
             Err(TopicError::Io { path, source })
                 if source.kind() == ErrorKind::NotFound && path == dirs.topic_dir(&id) =>
@@ -131,11 +135,15 @@ impl Backend {
             }
             other => other?,
         };
-        if topic.snapshot().await?.work_directory != work {
+        let snapshot = topic.snapshot().await?;
+        if snapshot.work_directory != work {
             return Err(TopicError::TopicFile {
                 path: dirs.topic_meta(&id),
                 reason: "the topic belongs to another workspace".into(),
             });
+        }
+        if Reason::selected(&snapshot.config).is_none() {
+            topic.update_config(Reason::default().config()).await?;
         }
         tracing::info!(mods = %dirs.mods_root().display(), workspace = %work.display(), "Workspace opened");
         let cache = Cache::new(limit, session_id());
@@ -211,17 +219,22 @@ impl Backend {
                 }
                 return self.catalog(Refresh::Selection(item)).await;
             }
+            Request::NextReason => {
+                let snapshot = self.topic.snapshot().await?;
+                let reason = Reason::selected(&snapshot.config)
+                    .unwrap_or_default()
+                    .next();
+                self.topic.update_config(reason.config()).await?;
+                return self.catalog(Refresh::Sync).await;
+            }
             Request::Send(text) => {
                 tracing::trace!(session = %self.cache.current, "Enqueuing task");
                 self.cache
                     .load(&self.topic, &self.cache.current.clone())
                     .await?;
                 let message = Message::new(Role::User, vec![Content::new_text(text)]);
-                self.cache
-                    .current_mut()?
-                    .handle
-                    .enqueue(None, message)
-                    .await?;
+                let session = self.cache.current_mut()?;
+                session.handle.enqueue(None, message, None).await?;
             }
             Request::Decide { id, allow } => {
                 self.cache.decide(&self.topic, id, allow).await?;
@@ -410,6 +423,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reason_is_saved_without_sending_and_shared_only_within_the_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let dirs = AppDirs::under(tmp.path().join("data"));
+        let open = |root| Backend::open(dirs.clone(), root, NonZeroUsize::MIN);
+        let mut backend = open(tmp.path()).await.unwrap();
+        let meta = dirs.topic_meta(backend.topic.id());
+        let saved = || serde_json::from_slice::<Value>(&fs::read(&meta).unwrap()).unwrap();
+        assert_eq!(saved()["config"]["reason"], "medium");
+        let config = [("temperature".into(), json!(0.2))].into_iter().collect();
+        backend.topic.update_config(config).await.unwrap();
+        for level in ["high", "xhigh"] {
+            let Update::Resources(catalog, _) = backend.request(Request::NextReason).await.unwrap()
+            else {
+                panic!("expected a topic snapshot")
+            };
+            assert_eq!(catalog.reason().label(), level);
+            assert_eq!(
+                saved()["config"],
+                json!({"reason":level, "temperature":0.2})
+            );
+        }
+        assert!(backend.topic.list_sessions().await.unwrap().is_empty());
+        backend.allocator.shutdown().await;
+
+        let mut reopened = open(tmp.path()).await.unwrap();
+        assert_eq!(
+            reopened.topic.snapshot().await.unwrap().config["reason"],
+            "xhigh"
+        );
+        fs::rename(&meta, meta.with_extension("backup")).unwrap();
+        fs::create_dir(&meta).unwrap();
+        assert!(reopened.request(Request::NextReason).await.is_err());
+        assert_eq!(
+            reopened.topic.snapshot().await.unwrap().config["reason"],
+            "xhigh"
+        );
+        reopened.allocator.shutdown().await;
+
+        let other = tmp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        let separate = open(&other).await.unwrap();
+        assert_eq!(
+            separate.topic.snapshot().await.unwrap().config["reason"],
+            "medium"
+        );
+        separate.allocator.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn evicts_least_recently_used_agent_and_recovers_messages_in_the_same_workspace() {
         let tmp = TempDir::new().unwrap();
         let dirs = AppDirs::under(tmp.path().join("data"));
@@ -477,12 +539,16 @@ mod tests {
         .unwrap();
         fs::write(mod_dir.join("models").join("test.json"), json!({
             "adapter":"openai_completion","base_url":format!("http://{}",listener.local_addr().unwrap()),"api_key":"test",
-            "models":[{"name":"chat","config":{"stream":true}}]
+            "models":[{"name":"chat"}]
         }).to_string()).unwrap();
         listener
     }
 
     async fn next_request(listener: &TcpListener) -> TcpStream {
+        request_at_level(listener, "medium").await
+    }
+
+    async fn request_at_level(listener: &TcpListener, reason: &str) -> TcpStream {
         let (socket, _) = listener.accept().await.unwrap();
         let mut reader = BufReader::new(socket);
         let mut length = None;
@@ -500,9 +566,15 @@ mod tests {
         }
         let mut body = vec![0; length.unwrap()];
         reader.read_exact(&mut body).await.unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&body).unwrap()["stream"],
-            true
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["stream"], true);
+        assert_eq!(request["reason"], reason);
+        assert!(
+            request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "tui_m__builtin_m_tui_m_help")
         );
         let mut socket = reader.into_inner();
         socket
@@ -599,16 +671,20 @@ mod tests {
                 )
             };
             tx.send(select("two", false)).await.unwrap();
-            for (source, selected, other) in [("one", &one, &two), ("two", &two, &one)] {
+            for (source, selected, other, level) in
+                [("one", &one, &two, "medium"), ("two", &two, &one, "xhigh")]
+            {
                 if source == "two" {
                     tx.send(select("one", false)).await.unwrap();
                     tx.send(select("two", true)).await.unwrap();
+                    tx.send(Request::NextReason).await.unwrap();
+                    tx.send(Request::NextReason).await.unwrap();
                 }
                 tx.send(Request::Send(format!("ask {source}")))
                     .await
                     .unwrap();
                 let mut socket = tokio::select! {
-                    socket = next_request(selected) => socket,
+                    socket = request_at_level(selected, level) => socket,
                     _ = other.accept() => panic!("request sent to an unchecked model"),
                 };
                 chunk(&mut socket, json!({"content":source})).await;
@@ -651,7 +727,7 @@ mod tests {
             let handle = topic.open_session(id).await.unwrap();
             let mut events = handle.subscribe();
             let input = Message::new(Role::User, vec![Content::new_text("delegate")]);
-            handle.enqueue(None, input).await.unwrap();
+            handle.enqueue(None, input, None).await.unwrap();
             let mut socket = next_request(listener).await;
             let args = json!({"options":{"approval":true}, "params":[Content::new_text("task")]});
             chunk(

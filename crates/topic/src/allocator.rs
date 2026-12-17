@@ -1,5 +1,6 @@
 use super::coordinator::Coordinator;
 use super::storage::TopicFile;
+use super::tools::base_router;
 use super::topic::Topic;
 use super::{Modules, Result, TopicError, TopicHandle};
 use mcp::McpOptions;
@@ -10,6 +11,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio_util::sync::CancellationToken;
+use tools::ToolHost;
 use utils::dirs::AppDirs;
 
 pub struct Allocator {
@@ -20,8 +22,19 @@ pub struct Allocator {
 
 impl Allocator {
     pub fn open(dirs: AppDirs, options: McpOptions) -> Result<Self> {
+        Self::open_with_hosts(dirs, options, [])
+    }
+
+    /// Share application tool hosts across this allocator's topics and sessions.
+    /// Hosts are never persisted and their sources must not shadow built-ins.
+    pub fn open_with_hosts(
+        dirs: AppDirs,
+        options: McpOptions,
+        hosts: impl IntoIterator<Item = Arc<dyn ToolHost>>,
+    ) -> Result<Self> {
+        let hosts = base_router(hosts)?;
         Ok(Self {
-            resources: Arc::new(Coordinator::open(dirs, options)?),
+            resources: Arc::new(Coordinator::open(dirs, options, hosts)?),
             cancel: CancellationToken::new(),
             topics: BTreeMap::new(),
         })
@@ -162,6 +175,7 @@ mod tests {
                 .enqueue(
                     None,
                     Message::new(Role::User, vec![Content::new_text("hello")]),
+                    None,
                 )
                 .await
                 .unwrap();

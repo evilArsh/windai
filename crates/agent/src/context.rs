@@ -4,7 +4,7 @@ use crate::tree::{NodeId, Phase, Spawn};
 use ai::{AdapterType, Content, Message, Model, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 use tools::ToolDelta;
@@ -140,13 +140,13 @@ impl Kind {
         }
     }
 
-    pub(crate) fn interrupted_tool(call_id: &str, text: &str) -> Self {
+    pub(crate) fn aborted_tool(call_id: &str) -> Self {
         Self::message_with(
             Message::new(
                 Role::Tool,
                 vec![Content::new_tool_result(
                     call_id,
-                    Value::String(text.into()),
+                    Value::String("aborted".into()),
                 )],
             ),
             StopReason::Aborted,
@@ -220,7 +220,7 @@ impl Context {
         )
     }
 
-    /// Whether it enters the request context of the node
+    /// Whether it belongs in the node's message history
     pub fn is_request_context(&self) -> bool {
         matches!(self.data, Kind::Message { .. } | Kind::Prompt { .. })
     }
@@ -249,16 +249,10 @@ impl Context {
     }
 }
 
-/// Request context of a node
+/// Node history. The UI reads entries, while providers receive messages().
 #[derive(Clone, Default)]
 pub struct Contexts {
     entries: Vec<Context>,
-    turns: HashMap<TurnId, Range<usize>>,
-    requests: HashMap<String, usize>,
-    tool_batch: Option<usize>,
-    last_message: Option<usize>,
-    latest_model_reply: Option<usize>,
-    marked: Vec<usize>,
 }
 
 impl Contexts {
@@ -274,91 +268,160 @@ impl Contexts {
         &self.entries
     }
 
+    fn message_entries(&self) -> impl DoubleEndedIterator<Item = (usize, &Context, &Message)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| match &entry.data {
+                Kind::Message { data, .. } => Some((index, entry, data)),
+                _ => None,
+            })
+    }
+
+    fn turn_messages(&self, id: &TurnId) -> impl Iterator<Item = (usize, &Context, &Message)> {
+        self.message_entries()
+            .rev()
+            .skip_while(move |(_, entry, _)| &entry.turn_id != id)
+            .take_while(move |(_, entry, _)| &entry.turn_id == id)
+    }
+
+    fn turn_range(&self, id: &TurnId) -> Option<Range<usize>> {
+        let mut messages = self.turn_messages(id);
+        let (last, ..) = messages.next()?;
+        let first = messages.last().map_or(last, |(index, ..)| index);
+        Some(first..last + 1)
+    }
+
     /// First through last message of a turn, excluding its leading system prompts
     pub fn turn(&self, id: &TurnId) -> &[Context] {
-        self.turns
-            .get(id)
-            .map_or(&[], |range| &self.entries[range.clone()])
+        self.turn_range(id)
+            .map_or(&[], |range| &self.entries[range])
     }
 
     pub fn tool_request(&self, id: &TurnId, call_id: &str) -> Option<&Context> {
-        let request = self.entries.get(*self.requests.get(call_id)?)?;
-        (&request.turn_id == id).then_some(request)
+        self.tool_call(id, call_id).map(|(entry, _)| entry)
+    }
+
+    pub(crate) fn tool_call(&self, id: &TurnId, call_id: &str) -> Option<(&Context, &str)> {
+        self.turn_messages(id).find_map(|(_, entry, message)| {
+            if !message.role.is_assistant() || entry.stop_reason() != Some(StopReason::ToolCalls) {
+                return None;
+            }
+            message.content.iter().find_map(|part| match part {
+                Content::ToolCallReq {
+                    call_id: id,
+                    call_name,
+                    ..
+                } if id == call_id => Some((entry, call_name.as_str())),
+                _ => None,
+            })
+        })
     }
 
     pub(crate) fn before_turn(&self, node: NodeId, id: &TurnId) -> Option<&[Context]> {
-        let start = self.turns.get(id)?.start;
+        let start = self.turn_range(id)?.start;
         let first = &self.entries[start];
         (first.node == node && first.message_data()?.role.is_user()).then(|| &self.entries[..start])
     }
 
+    pub(crate) fn fork(&self, node: NodeId, turn: &TurnId) -> Option<Self> {
+        Some(Self {
+            entries: self.before_turn(node, turn)?.to_vec(),
+        })
+    }
+
     pub fn last_message(&self) -> Option<&Context> {
-        self.entries.get(self.last_message?)
+        self.message_entries()
+            .next_back()
+            .map(|(_, entry, _)| entry)
     }
 
     pub(crate) fn latest_model_reply(&self) -> Option<&Context> {
-        self.entries.get(self.latest_model_reply?)
+        self.message_entries()
+            .rev()
+            .find_map(|(_, entry, message)| {
+                (message.role.is_assistant() && entry.model().is_some()).then_some(entry)
+            })
     }
 
-    /// Markers are indexed only within the effective history, including inherited prefixes
     pub fn marked_entries(&self) -> impl DoubleEndedIterator<Item = &Context> {
-        self.marked.iter().map(|&index| &self.entries[index])
+        self.entries.iter().filter(|entry| entry.has_prompt_sync())
     }
 
     pub fn push(&mut self, context: Context) -> bool {
-        let index = self.entries.len();
-        match &context.data {
-            Kind::Prompt { data, .. } if data.role.is_system() => {}
-            Kind::Message {
-                data,
-                updates,
-                model,
-                stop_reason,
-                ..
-            } if !data.role.is_system() && (data.role.is_user() || updates.is_none()) => {
-                let range = self
-                    .turns
-                    .entry(context.turn_id.clone())
-                    .or_insert(index..index);
-                if range.start < range.end
-                    && (data.role.is_user()
-                        || self.last_message != Some(range.end - 1)
-                        || self.entries[range.start].node != context.node)
-                {
-                    return false;
-                }
-                range.end = index + 1;
-                self.last_message = Some(index);
-                if data.role.is_assistant() && model.is_some() {
-                    self.latest_model_reply = Some(index);
-                }
-                if data.role.is_assistant() && *stop_reason == StopReason::ToolCalls {
-                    self.tool_batch = Some(index);
-                    for part in &data.content {
-                        if let Content::ToolCallReq { call_id, .. } = part {
-                            self.requests.insert(call_id.clone(), index);
-                        }
-                    }
-                } else if !data.role.is_tool() {
-                    self.tool_batch = None;
-                }
-            }
-            _ => return false,
-        }
-        if context.has_prompt_sync() {
-            self.marked.push(index);
-        }
-        self.entries.push(context);
-        true
+        self.insert(context, false)
     }
 
-    /// History projected for a model request
+    pub(crate) fn insert(&mut self, context: Context, replay: bool) -> bool {
+        let accepted = match &context.data {
+            Kind::Prompt { data, .. } => data.role.is_system(),
+            Kind::Message { data, updates, .. } => {
+                !data.role.is_system()
+                    && (data.role.is_user() || updates.is_none())
+                    && self.accepts_message(&context, data, replay)
+            }
+            _ => false,
+        };
+        if accepted {
+            self.entries.push(context);
+        }
+        accepted
+    }
+
+    fn accepts_message(&self, context: &Context, message: &Message, replay: bool) -> bool {
+        let mut messages = self.message_entries().rev();
+        let Some((_, last, previous)) = messages.next() else {
+            return true;
+        };
+        if last.turn_id != context.turn_id {
+            return !messages.any(|(_, entry, _)| entry.turn_id == context.turn_id);
+        }
+        if last.node != context.node {
+            return false;
+        }
+        if !message.role.is_user() {
+            return true;
+        }
+        if !replay {
+            return previous.role.is_tool();
+        }
+        // Lost tool results must not hide a queued input.
+        (previous.role.is_tool() || last.stop_reason() == Some(StopReason::ToolCalls))
+            && !messages
+                .take_while(|(_, entry, _)| entry.turn_id == context.turn_id)
+                .any(|(_, entry, _)| entry.id == context.id)
+    }
+
+    /// A tool response can only answer the immediately preceding batch on the same node and turn.
+    fn batches(&self) -> impl DoubleEndedIterator<Item = &[Context]> {
+        self.entries.chunk_by(|prev, next| {
+            next.message_data().is_some_and(|msg| msg.role.is_tool())
+                && prev.node == next.node
+                && prev.turn_id == next.turn_id
+        })
+    }
+
+    /// Incomplete tool exchanges remain visible in entries but never reach a provider.
     pub fn messages(&self) -> Vec<Message> {
-        self.entries
-            .iter()
-            .filter_map(Context::message_data)
-            .cloned()
-            .collect()
+        let mut messages = Vec::with_capacity(self.len());
+        for batch in self.batches() {
+            let Some(first) = batch[0].message_data() else {
+                continue;
+            };
+            if first.role.is_tool() {
+                continue;
+            }
+            if batch[0].stop_reason() == Some(StopReason::ToolCalls)
+                || call_ids(first).next().is_some()
+            {
+                if first.role.is_assistant() && complete_batch(first, &batch[1..]) {
+                    messages.extend(batch.iter().filter_map(Context::message_data).cloned());
+                }
+            } else {
+                messages.push(first.clone());
+            }
+        }
+        messages
     }
 
     pub fn extend(&mut self, contexts: impl IntoIterator<Item = Context>) {
@@ -367,67 +430,66 @@ impl Contexts {
         }
     }
 
-    pub(crate) fn unanswered(&self, turn: &TurnId) -> Vec<(&Context, usize, &str)> {
-        let Some(index) = self.tool_batch else {
-            return vec![];
-        };
-        let request = &self.entries[index];
-        if request.turn_id != *turn {
-            return vec![];
-        }
-        let Kind::Message { data, .. } = &request.data else {
-            return vec![];
-        };
-        let responses: HashSet<_> = self.entries[index + 1..]
-            .iter()
-            .filter_map(Context::message_data)
-            .filter(|message| message.role.is_tool())
-            .flat_map(|message| &message.content)
-            .filter_map(|part| match part {
-                Content::ToolCallRes { call_id, .. } => Some(call_id),
-                _ => None,
+    pub(crate) fn unanswered(&self, turn: &TurnId) -> impl Iterator<Item = &str> {
+        self.batches()
+            .next_back()
+            .filter(|batch| {
+                &batch[0].turn_id == turn && batch[0].stop_reason() == Some(StopReason::ToolCalls)
             })
-            .collect();
-        data.content
-            .iter()
-            .enumerate()
-            .filter_map(|(index, part)| match part {
-                Content::ToolCallReq { call_id, .. } if !responses.contains(call_id) => {
-                    Some((request, index, call_id.as_str()))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub(crate) fn backfill(&mut self, turn: &TurnId) {
-        if self.tool_batch.is_none() {
-            return;
-        }
-        let missing: Vec<_> = self
-            .unanswered(turn)
             .into_iter()
-            .map(|(request, index, call_id)| Context {
-                node: request.node,
-                turn_id: turn.clone(),
-                by_turn: request.by_turn.clone(),
-                id: format!("{}:{index}:interrupted", request.id),
-                at: request.at,
-                data: Kind::interrupted_tool(call_id, "interrupted"),
+            .flat_map(|batch| {
+                let results = result_ids(&batch[1..]);
+                batch[0]
+                    .message_data()
+                    .into_iter()
+                    .flat_map(call_ids)
+                    .filter(move |id| !results.clone().any(|result| result == *id))
             })
-            .collect();
-        self.tool_batch = None;
-        if missing.is_empty() {
-            return;
-        }
-        let end = self.turns[turn].end;
-        // Prompts for the next turn may already follow the interrupted call
-        let prompts = self.entries.split_off(end);
-        self.marked
-            .truncate(self.marked.partition_point(|index| *index < end));
-        self.extend(missing);
-        self.extend(prompts);
     }
+}
+
+fn call_ids(message: &Message) -> impl Iterator<Item = &str> + Clone {
+    message.content.iter().filter_map(|part| match part {
+        Content::ToolCallReq { call_id, .. } => Some(call_id.as_str()),
+        _ => None,
+    })
+}
+
+pub(crate) fn checked_call_ids(
+    message: &Message,
+) -> Result<impl Iterator<Item = &str> + Clone, &'static str> {
+    let calls = call_ids(message);
+    for (index, id) in calls.clone().enumerate() {
+        if id.trim().is_empty() {
+            return Err("missing tool call ID");
+        }
+        if calls.clone().take(index).any(|earlier| earlier == id) {
+            return Err("the result repeats a tool call ID");
+        }
+    }
+    Ok(calls)
+}
+
+fn result_ids(replies: &[Context]) -> impl Iterator<Item = &str> + Clone {
+    replies
+        .iter()
+        .filter_map(Context::message_data)
+        .flat_map(|msg| &msg.content)
+        .filter_map(|part| match part {
+            Content::ToolCallRes { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+}
+
+fn complete_batch(request: &Message, replies: &[Context]) -> bool {
+    let Ok(mut calls) = checked_call_ids(request) else {
+        return false;
+    };
+    let results = result_ids(replies);
+    let count = calls.clone().count();
+    count > 0
+        && count == results.clone().count()
+        && calls.all(|id| results.clone().any(|result| result == id))
 }
 
 #[cfg(test)]
@@ -436,6 +498,7 @@ mod tests {
     use crate::tree::Phase;
     use ai::{Content, Message, Role};
     use serde_json::json;
+    use std::slice;
 
     #[test]
     fn records_carry_a_turn_and_omit_absent_fields() {
@@ -463,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn single_and_bulk_insertion_index_only_the_request_history() {
+    fn single_and_bulk_insertion_keep_only_the_request_history() {
         let turn = TurnId::generate();
         let entry = |kind| Context::new(1, turn.clone(), kind);
         let system = Message::new(Role::System, vec![Content::new_text("system")]);
@@ -503,6 +566,66 @@ mod tests {
     }
 
     #[test]
+    fn user_messages_can_follow_multiple_tool_batches_within_a_turn() {
+        let turn = TurnId::generate();
+        let other = TurnId::generate();
+        let message = |node, turn: &TurnId, role| {
+            Context::new(
+                node,
+                turn.clone(),
+                Kind::message(Message::new(role, vec![])),
+            )
+        };
+        let mut history = Contexts::default();
+        let first = message(1, &turn, Role::User);
+        assert!(history.push(first.clone()));
+        assert!(!history.push(message(1, &turn, Role::User)));
+        for id in ["first", "second"] {
+            let request = Context::new(
+                1,
+                turn.clone(),
+                Kind::message_with(
+                    Message::new(
+                        Role::Assistant,
+                        vec![Content::new_tool_req(id, "tool", None::<String>)],
+                    ),
+                    StopReason::ToolCalls,
+                ),
+            );
+            assert!(history.push(request.clone()));
+            assert!(!history.push(message(1, &turn, Role::User)));
+            assert!(history.push(Context::new(
+                1,
+                turn.clone(),
+                Kind::message(Message::new(
+                    Role::Tool,
+                    vec![Content::new_tool_result(id, json!(true))],
+                ))
+            )));
+            assert!(history.push(message(1, &turn, Role::System)));
+            assert!(!history.push(message(2, &turn, Role::User)));
+            assert!(history.push(message(1, &turn, Role::User)));
+            assert_eq!(history.tool_request(&turn, id).unwrap().id, request.id);
+            assert!(history.unanswered(&turn).next().is_none());
+        }
+        assert!(history.push(message(1, &turn, Role::Assistant)));
+        assert!(!history.push(message(1, &turn, Role::User)));
+        assert!(history.push(message(1, &other, Role::System)));
+        assert!(history.push(message(1, &other, Role::User)));
+        assert!(!history.push(message(1, &turn, Role::Tool)));
+        assert!(!history.push(message(1, &turn, Role::User)));
+        let mut replayed = Contexts::default();
+        replayed.extend(history.entries().iter().cloned());
+        for log in [history, replayed] {
+            assert_eq!(log.turn(&turn).len(), 10);
+            assert_eq!(log.turn(&turn)[0].id, first.id);
+            assert_eq!(log.turn(&other).len(), 1);
+            assert_eq!(log.before_turn(1, &other).unwrap().len(), 11);
+            assert!(log.before_turn(1, &turn).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn record_filter_covers_structural_entries_messages_prompts_and_faults() {
         let user = Message::new(Role::User, vec![Content::new_text("task")]);
         let turn = TurnId::generate();
@@ -538,78 +661,62 @@ mod tests {
     }
 
     #[test]
-    fn backfill_preserves_turn_call_order_prompt_markers_and_content_indices() {
-        let call = |id| Content::new_tool_req(id, "tool", None::<String>);
+    fn an_incomplete_batch_is_visible_but_omitted_from_requests_and_forks() {
         let mut history = Contexts::default();
         let turn = TurnId::generate();
-        let parent = TurnId::generate();
-        let entry = |data| {
-            let mut context = Context::new(7, turn.clone(), Kind::message(data));
-            context.by_turn = Some(parent.clone());
-            context
-        };
-        let user = entry(Message::new(Role::User, vec![Content::new_text("run")]));
-        let mut request = entry(Message::new(
-            Role::Assistant,
-            vec![
-                Content::new_text("calls"),
-                call("first"),
-                call("second"),
-                call("last"),
-            ],
-        ));
-        if let Kind::Message { stop_reason, .. } = &mut request.data {
-            *stop_reason = StopReason::ToolCalls;
-        }
-        request.id = "request".into();
-        request.at = 35;
-        let result = entry(Message::new(
-            Role::Tool,
-            vec![Content::new_tool_result("second", json!(true))],
-        ));
         let next = TurnId::generate();
+        let call = |id| Content::new_tool_req(id, "tool", None::<String>);
+        let user = Message::new(Role::User, vec![Content::new_text("run")]);
+        let request = Context::new(
+            7,
+            turn.clone(),
+            Kind::message_with(
+                Message::new(
+                    Role::Assistant,
+                    vec![call("first"), call("second"), call("last")],
+                ),
+                StopReason::ToolCalls,
+            ),
+        );
+        history.extend([
+            Context::new(7, turn.clone(), Kind::message(user.clone())),
+            request.clone(),
+            Context::new(
+                7,
+                turn.clone(),
+                Kind::message(Message::new(
+                    Role::Tool,
+                    vec![Content::new_tool_result("second", json!(true))],
+                )),
+            ),
+        ]);
+        assert!(history.unanswered(&turn).eq(["first", "last"]));
+        assert_eq!(
+            history.tool_request(&turn, "second").unwrap().id,
+            request.id
+        );
+        assert_eq!(history.messages().as_slice(), slice::from_ref(&user));
+        let system = Message::new(Role::System, vec![Content::new_text("system")]);
         let prompt = Context::new(
             7,
             next.clone(),
             Kind::Prompt {
-                data: Message::new(Role::System, vec![]),
+                data: system.clone(),
                 sources: Some(Default::default()),
             },
         );
-        history.extend([user, request, result, prompt.clone()]);
-        history.backfill(&turn);
-        let repaired = &history.turn(&turn)[3..];
-        assert_eq!(repaired.len(), 2);
-        for (entry, (id, call_id)) in repaired.iter().zip([
-            ("request:1:interrupted", "first"),
-            ("request:3:interrupted", "last"),
-        ]) {
-            assert_eq!(entry.id, id);
-            assert_eq!(entry.node, 7);
-            assert_eq!(entry.at, 35);
-            assert_eq!(entry.turn_id, turn);
-            assert_eq!(entry.by_turn.as_ref(), Some(&parent));
-            assert_eq!(entry.stop_reason(), Some(StopReason::Aborted));
-            assert_eq!(
-                entry.message_data(),
-                Some(&Message::new(
-                    Role::Tool,
-                    vec![Content::new_tool_result(call_id, json!("interrupted"))],
-                ))
-            );
-        }
-        assert_eq!(history.tool_request(&turn, "second").unwrap().id, "request");
-        assert!(history.tool_request(&next, "second").is_none());
-        assert_eq!(history.marked_entries().next().unwrap().id, prompt.id);
-        assert_eq!(history.last_message().unwrap().id, "request:3:interrupted");
-        let once = serde_json::to_value(history.entries()).unwrap();
-        history.backfill(&turn);
-        assert_eq!(serde_json::to_value(history.entries()).unwrap(), once);
-        history.push(Context::new(
-            7,
-            next.clone(),
-            Kind::message(Message::new(Role::User, vec![])),
-        ));
-        assert_eq!(history.before_turn(7, &next).unwrap().len(), 6);
+        history.extend([
+            prompt.clone(),
+            Context::new(
+                7,
+                next.clone(),
+                Kind::message(Message::new(Role::User, vec![])),
+            ),
+        ]);
+        let fork = history.fork(7, &next).unwrap();
+        assert_eq!(fork.len(), 4);
+        assert_eq!(fork.messages(), [user, system]);
+        assert_eq!(fork.marked_entries().next().unwrap().id, prompt.id);
+        assert!(fork.tool_request(&next, "second").is_none());
     }
 }

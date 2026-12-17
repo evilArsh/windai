@@ -125,6 +125,11 @@ impl App {
         if self.popup.is_some() && self.draft.is_none() {
             return self.popup_key(key);
         }
+        if key.code == KeyCode::BackTab
+            || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
+        {
+            return Action::Request(Request::NextReason);
+        }
         match key.code {
             KeyCode::Esc => {
                 if self.draft.is_some() {
@@ -138,12 +143,7 @@ impl App {
                 self.main.pane.selection = None;
                 return self.execute(Command::Cancel);
             }
-            KeyCode::Up
-            | KeyCode::Down
-            | KeyCode::Tab
-            | KeyCode::BackTab
-            | KeyCode::PageUp
-            | KeyCode::PageDown
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::PageUp | KeyCode::PageDown
                 if self.editor.chosen().is_some() =>
             {
                 match key.code {
@@ -155,6 +155,13 @@ impl App {
                     ),
                     _ => self.editor.choose(-1),
                 }
+            }
+            KeyCode::Enter
+                if key.modifiers.is_empty()
+                    && self.sidebar.visible
+                    && self.editor.value.is_empty() =>
+            {
+                self.activate(0)
             }
             KeyCode::Enter if key.modifiers.is_empty() => return self.submit(),
             KeyCode::Up | KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => {

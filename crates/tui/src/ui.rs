@@ -29,13 +29,55 @@ use layout::Screen;
 use manage::Management;
 use mouse::Mouse;
 use ratatui::style::Color;
+use serde_json::{Map, Value};
 use sidebar::{Sidebar, Target};
 use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use theme::{GOLD, MINT, RED};
+use tools::{tool, tool_router};
 use tracing::level_filters::LevelFilter;
 use transcript::{Reasoning, Transcript};
+
+pub struct TuiTools;
+
+#[tool_router(host, source = "tui")]
+impl TuiTools {
+    #[tool(description = "Read Windai terminal commands, key bindings and setup instructions.")]
+    pub fn help(&self) -> String {
+        dialog::help_text()
+    }
+}
+
+const REASONS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reason(usize);
+
+impl Default for Reason {
+    fn default() -> Self {
+        Self(2)
+    }
+}
+
+impl Reason {
+    pub fn selected(config: &Map<String, Value>) -> Option<Self> {
+        let label = config.get("reason")?.as_str()?;
+        REASONS.iter().position(|&level| level == label).map(Self)
+    }
+
+    pub fn next(self) -> Self {
+        Self((self.0 + 1) % REASONS.len())
+    }
+
+    pub fn config(self) -> Map<String, Value> {
+        Map::from_iter([("reason".into(), self.label().into())])
+    }
+
+    pub fn label(self) -> &'static str {
+        REASONS[self.0]
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -57,6 +99,7 @@ pub struct App {
     draft: Option<Editor>,
     main: Transcript,
     reasoning: Reasoning,
+    usage: Option<usage::Totals>,
     sidebar: Sidebar,
     popup: Option<Popup>,
     screen: Screen,
@@ -131,6 +174,7 @@ impl App {
                     switched || !Arc::ptr_eq(&current.view.nodes, &self.current.view.nodes);
                 if changed {
                     self.sidebar.tree(&current.view, switched);
+                    self.usage = current.view.root().and_then(usage::Totals::of);
                 }
                 self.current = current;
                 self.main.dirty = true;
@@ -211,14 +255,6 @@ impl App {
     }
 
     fn popup_action(&mut self) -> Action {
-        if let Some(popup) = &self.popup
-            && let Dialog::Tools(items) = &popup.kind
-            && let Some(tool) = items.get(popup.list.selected)
-        {
-            self.main.toggle_tool_id(&tool.id);
-            self.popup = None;
-            return Action::None;
-        }
         let Some(request) = self.popup.as_ref().and_then(|p| p.action(&self.catalog)) else {
             return Action::None;
         };

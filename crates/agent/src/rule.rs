@@ -14,21 +14,13 @@ pub(crate) fn context_of(model: &Model) -> EvalContext {
     }
 }
 
-pub(crate) fn apply_rules(
-    rules: &RuleSet,
-    body: &mut serde_json::Value,
-    context: &EvalContext,
-) -> Result<()> {
-    rules.apply(body, context).map_err(denied)
-}
-
 pub(crate) fn apply_rules_to_body(
     rules: &RuleSet,
     context: &EvalContext,
     body: &mut Body,
 ) -> Result<()> {
     if let Body::Json(value) = body {
-        apply_rules(rules, value, context)?;
+        rules.apply(value, context).map_err(denied)?;
     }
     Ok(())
 }

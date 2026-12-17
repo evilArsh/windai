@@ -2,79 +2,124 @@ use super::layout::Screen;
 use super::text::Document;
 use super::theme::{MINT, MUTED, SKY, TEXT, fg};
 use crate::backend::{Catalog, View};
-use agent::context::Kind;
+use agent::context::{Context, Kind};
+use agent::tree::Node;
 use ai::Usage;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr;
 
-fn latest(view: &View, catalog: &Catalog) -> Option<(Usage, Option<u64>)> {
-    let root = view.root()?;
+#[derive(Clone, Copy)]
+pub(super) struct Totals {
+    input: u64,
+    output: u64,
+    reads: Option<u64>,
+}
+
+fn reported(entry: &Context) -> Option<Usage> {
     let Kind::Message {
-        model,
+        model: Some(_),
         adapter: Some(adapter),
         data,
         ..
-    } = &root.latest_model_reply()?.data
+    } = &entry.data
     else {
         return None;
     };
-    let mut usage = data.meta.usage?;
-    if !adapter.is_llm() || usage.input_tokens < 0 || usage.output_tokens < 0 {
-        return None;
+    let usage = data.meta.usage?;
+    (adapter.is_llm()
+        && data.role.is_assistant()
+        && usage.input_tokens >= 0
+        && usage.output_tokens >= 0)
+        .then_some(usage)
+}
+
+impl Totals {
+    pub(super) fn of(node: &Node) -> Option<Self> {
+        // Forked histories include entries already counted on the parent.
+        node.contexts()
+            .entries()
+            .iter()
+            .filter(|entry| entry.node == node.id())
+            .filter_map(reported)
+            .map(|usage| Self {
+                input: usage.input_tokens as u64,
+                output: usage.output_tokens as u64,
+                reads: usage
+                    .cached_input_tokens
+                    .filter(|n| (0..=usage.input_tokens).contains(n))
+                    .map(|n| n as u64),
+            })
+            .reduce(Self::combine)
     }
-    usage.cached_input_tokens = usage
-        .cached_input_tokens
-        .filter(|n| (0..=usage.input_tokens).contains(n));
-    let window = catalog
+
+    fn combine(self, other: Self) -> Self {
+        Self {
+            input: self.input + other.input,
+            output: self.output + other.output,
+            reads: self.reads.zip(other.reads).map(|(a, b)| a + b),
+        }
+    }
+}
+
+// Context occupancy is a snapshot. Previous requests already contributed to its input.
+fn context_window(view: &View, catalog: &Catalog) -> Option<(u64, u64)> {
+    let entry = view.root()?.latest_model_reply()?;
+    let usage = reported(entry)?;
+    let Kind::Message { model, adapter, .. } = &entry.data else {
+        return None;
+    };
+    let limit = catalog
         .snapshot
         .models
         .iter()
-        .find(|m| Some(&m.id) == model.as_ref() && m.adapter == *adapter)
+        .find(|m| Some(&m.id) == model.as_ref() && Some(m.adapter) == *adapter)
         .and_then(|m| m.context_window.as_deref())
-        .and_then(parse_window);
-    Some((usage, window))
+        .and_then(parse_window)?;
+    Some((
+        usage.input_tokens as u64 + usage.output_tokens as u64,
+        limit,
+    ))
 }
 
-pub(super) fn draw(frame: &mut Frame, screen: &mut Screen, view: &View, catalog: &Catalog) {
+pub(super) fn draw(
+    frame: &mut Frame,
+    screen: &mut Screen,
+    totals: Totals,
+    view: &View,
+    catalog: &Catalog,
+) {
     if screen.main.height < 2 || !screen.menu.is_empty() {
         return;
     }
-    let Some((usage, window)) = latest(view, catalog) else {
-        return;
-    };
     screen.main.height -= 1;
     let row = Rect::new(screen.main.x, screen.main.bottom(), screen.main.width, 1);
-    let input = usage.input_tokens as u64;
-    let output = usage.output_tokens as u64;
+    let Totals {
+        input,
+        output,
+        reads,
+    } = totals;
     let total = input + output;
-    let label = if window.is_some() {
-        format!("本次 {}", short(total))
-    } else if let Some(reads) = usage.cached_input_tokens {
-        let net = total - reads as u64;
-        let label = format!("实际消耗 {net}");
-        if label.width() <= usize::from(row.width) {
-            label
-        } else {
-            format!("实际消耗 {}", short(net))
-        }
-    } else {
-        "实际消耗 —".into()
-    };
-    let label = Span::styled(label, fg(MINT).bold().underlined());
+    let window = context_window(view, catalog);
+    let label = Span::styled(short(total), fg(MINT).bold().underlined());
     let width = label.width().min(usize::from(row.width)) as u16;
     screen.usage = Rect::new(row.right() - width, row.y, width, 1);
     frame.render_widget(label, screen.usage);
-    let Some(window) = window else { return };
-    let fill = total as f64 * 100.0 / window as f64;
-    let mut line = Line::from(vec![
-        Span::styled(format!("{fill:.0}%/{}", short(window)), fg(SKY)),
-        Span::styled(" │ ", fg(MUTED)),
-    ]);
+    let mut line = Line::default();
+    if let Some((used, limit)) = window {
+        let fill = used as f64 * 100.0 / limit as f64;
+        line.push_span(Span::styled(
+            format!("{fill:.0}%/{}", short(limit)),
+            fg(SKY),
+        ));
+        line.push_span(Span::styled(" │ ", fg(MUTED)));
+    } else if let Some(reads) = reads {
+        line.push_span(Span::styled(format!("实际消耗 {}", total - reads), fg(SKY)));
+        line.push_span(Span::styled(" │ ", fg(MUTED)));
+    }
     let available = usize::from(row.width - width);
     if line.width() > available {
-        return;
+        line = Line::default();
     }
     let arrows = Span::styled(
         format!("↑{} ↓{} │ ", short(input), short(output)),
@@ -93,15 +138,17 @@ pub(super) fn draw(frame: &mut Frame, screen: &mut Screen, view: &View, catalog:
 }
 
 pub(super) fn details(doc: &mut Document, view: &View, catalog: &Catalog) {
-    doc.raw("主节点 · 最近一次请求", fg(MINT).bold());
-    let Some((usage, window)) = latest(view, catalog) else {
+    doc.raw("主节点", fg(MINT).bold());
+    let Some(Totals {
+        input,
+        output,
+        reads,
+    }) = view.root().and_then(Totals::of)
+    else {
         doc.raw("暂无有效计量", fg(MUTED));
         return;
     };
-    let input = usage.input_tokens as u64;
-    let output = usage.output_tokens as u64;
     let total = input + output;
-    let reads = usage.cached_input_tokens.map(|n| n as u64);
     let count = |n: Option<u64>| n.map_or_else(|| "—".into(), |v| v.to_string());
     let rate = reads.filter(|_| input > 0).map_or_else(
         || "—".into(),
@@ -121,10 +168,22 @@ pub(super) fn details(doc: &mut Document, view: &View, catalog: &Catalog) {
             Span::styled(value, fg(TEXT)),
         ]));
     }
-    if let Some(window) = window {
+    if let Some((used, window)) = context_window(view, catalog) {
         doc.raw(
-            &format!("上下文剩余约 {} / {window}", window.saturating_sub(total)),
+            &format!("上下文剩余约 {} / {window}", window.saturating_sub(used)),
             fg(SKY),
+        );
+    }
+    if let Some(children) = view
+        .nodes
+        .iter()
+        .filter(|n| n.parent().is_some())
+        .filter_map(Totals::of)
+        .reduce(Totals::combine)
+    {
+        doc.raw(
+            &format!("子模型合计  ↑{} ↓{}", children.input, children.output),
+            fg(MUTED),
         );
     }
 }

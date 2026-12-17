@@ -3,7 +3,7 @@ use crate::context::{Context, Contexts, Kind, StopReason, TurnId};
 use crate::tools::CallOptions;
 use ai::{Content, Message};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::fmt;
 use std::mem;
 use std::sync::Arc;
@@ -37,16 +37,14 @@ pub struct Spawn {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SpawnTarget {
-    #[serde(rename = "model_run")]
-    Model {
+    ModelRun {
         call_id: Option<String>,
         #[serde(skip)]
         input: Vec<Content>,
     },
-    #[serde(rename = "tool_call")]
-    Tool {
+    ToolCall {
         call_id: String,
         #[serde(skip)]
         params: Option<Value>,
@@ -60,48 +58,30 @@ impl Spawn {
 
     pub fn call_id(&self) -> Option<&str> {
         match &self.target {
-            SpawnTarget::Model { call_id, .. } => call_id.as_deref(),
-            SpawnTarget::Tool { call_id, .. } => Some(call_id),
+            SpawnTarget::ModelRun { call_id, .. } => call_id.as_deref(),
+            SpawnTarget::ToolCall { call_id, .. } => Some(call_id),
         }
     }
 
     pub fn is_call(&self) -> bool {
-        matches!(self.target, SpawnTarget::Tool { .. })
+        matches!(self.target, SpawnTarget::ToolCall { .. })
     }
 
     pub fn is_detached(&self) -> bool {
         self.options.mode.is_background()
     }
 
-    pub(crate) fn routing(&self) -> Self {
-        let target = match &self.target {
-            SpawnTarget::Model { call_id, .. } => SpawnTarget::Model {
-                call_id: call_id.clone(),
-                input: Vec::new(),
-            },
-            SpawnTarget::Tool { call_id, .. } => SpawnTarget::Tool {
-                call_id: call_id.clone(),
-                params: None,
-            },
-        };
-        Self {
-            tool: self.tool.clone(),
-            options: self.options,
-            target,
-        }
-    }
-
     pub fn take_model_content(&mut self) -> Option<Vec<Content>> {
         match &mut self.target {
-            SpawnTarget::Model { input, .. } => Some(mem::take(input)),
-            SpawnTarget::Tool { .. } => None,
+            SpawnTarget::ModelRun { input, .. } => Some(mem::take(input)),
+            SpawnTarget::ToolCall { .. } => None,
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum Pending {
-    Task(Message),
+    Task(Message, Option<Map<String, Value>>),
     Prompt(Message),
 }
 
@@ -114,6 +94,30 @@ pub enum Outcome {
     Cancelled,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    id: TurnId,
+    by: Option<TurnId>,
+}
+
+impl Turn {
+    pub(crate) fn new(id: TurnId, by: Option<TurnId>) -> Self {
+        Self { id, by }
+    }
+
+    pub(super) fn generate(by: Option<TurnId>) -> Self {
+        Self::new(TurnId::generate(), by)
+    }
+
+    pub fn id(&self) -> &TurnId {
+        &self.id
+    }
+
+    pub fn by(&self) -> Option<&TurnId> {
+        self.by.as_ref()
+    }
+}
+
 #[derive(Clone)]
 pub struct Node {
     id: NodeId,
@@ -123,14 +127,9 @@ pub struct Node {
     job: Option<JobId>,
     spawn: Option<Spawn>,
     created_at: i64,
-    turn_id: TurnId,
-    by_turn: Option<TurnId>,
-    waiting: Vec<NodeId>,
+    turn: Turn,
     pending: Vec<Pending>,
     contexts: Arc<Contexts>,
-    /// First round started, the spawn record has been emitted
-    started: bool,
-    delivered: bool,
 }
 
 impl fmt::Display for Node {
@@ -156,27 +155,21 @@ impl Node {
     pub(crate) fn new(
         id: NodeId,
         parent: Option<NodeId>,
-        phase: Phase,
         created_at: i64,
-        turn_id: TurnId,
-        by_turn: Option<TurnId>,
+        turn: Turn,
         spawn: Option<Spawn>,
     ) -> Self {
         Self {
             id,
             parent,
-            phase,
+            phase: Phase::Idle,
             created_at,
-            turn_id,
-            by_turn,
+            turn,
             spawn,
             children: Vec::new(),
-            waiting: Vec::new(),
             job: None,
             pending: Vec::new(),
             contexts: Arc::default(),
-            started: false,
-            delivered: false,
         }
     }
 
@@ -214,22 +207,31 @@ impl Node {
         self.created_at
     }
 
+    pub fn turn(&self) -> &Turn {
+        &self.turn
+    }
+
     pub fn turn_id(&self) -> &TurnId {
-        &self.turn_id
+        self.turn.id()
     }
 
     pub fn by_turn(&self) -> Option<&TurnId> {
-        self.by_turn.as_ref()
+        self.turn.by()
     }
 
     pub fn current_turn(&self) -> &[Context] {
-        self.contexts.turn(&self.turn_id)
+        self.contexts.turn(self.turn_id())
+    }
+
+    pub(super) fn last_in_turn(&self) -> Option<&Context> {
+        self.contexts
+            .last_message()
+            .filter(|entry| entry.node == self.id && &entry.turn_id == self.turn_id())
     }
 
     pub fn turn_output(&self) -> Option<&Context> {
-        self.contexts.last_message().filter(|entry| {
-            entry.node == self.id && entry.turn_id == self.turn_id && entry.is_terminal_reply()
-        })
+        self.last_in_turn()
+            .filter(|entry| entry.is_terminal_reply())
     }
 
     pub fn latest_model_reply(&self) -> Option<&Context> {
@@ -238,26 +240,13 @@ impl Node {
             .filter(|entry| entry.node == self.id)
     }
 
-    pub fn waiting_children(&self) -> &[NodeId] {
-        &self.waiting
-    }
-
-    pub(super) fn wait_for(&mut self, id: NodeId) {
-        self.waiting.push(id);
-    }
-
-    pub(super) fn child_finished(&mut self, id: NodeId) {
-        self.waiting.retain(|&child| child != id);
-    }
-
     pub(super) fn begin_turn(&mut self) {
-        self.turn_id = TurnId::generate();
-        self.by_turn = None;
+        self.turn = Turn::generate(None);
     }
 
     pub(super) fn context(&self, data: Kind) -> Context {
-        let mut context = Context::new(self.id, self.turn_id.clone(), data);
-        context.by_turn = self.by_turn.clone();
+        let mut context = Context::new(self.id, self.turn_id().clone(), data);
+        context.by_turn = self.by_turn().cloned();
         if matches!(context.data, Kind::Spawn { .. }) {
             context.at = self.created_at;
         }
@@ -280,16 +269,10 @@ impl Node {
         &self.pending
     }
 
-    pub(crate) fn started(&self) -> bool {
-        self.started
-    }
-
-    pub(crate) fn mark_started(&mut self) {
-        self.started = true;
-    }
-
-    pub fn delivered(&self) -> bool {
-        self.delivered
+    pub(super) fn has_tasks(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|item| matches!(item, Pending::Task(..)))
     }
 
     pub fn share_contexts(&self) -> Arc<Contexts> {
@@ -306,19 +289,23 @@ impl Node {
     }
 
     pub(crate) fn set_phase(&mut self, phase: Phase) {
-        if phase.is_terminal()
-            && let Some(spawn) = &mut self.spawn
-        {
+        self.phase = phase;
+        if !phase.is_running() {
+            self.job = None;
+        }
+        if !phase.is_terminal() {
+            return;
+        }
+        if let Some(spawn) = &mut self.spawn {
             match &mut spawn.target {
-                SpawnTarget::Model { input, .. } => *input = Vec::new(),
-                SpawnTarget::Tool { params, .. } => *params = None,
+                SpawnTarget::ModelRun { input, .. } => *input = Vec::new(),
+                SpawnTarget::ToolCall { params, .. } => *params = None,
             }
         }
-        self.phase = phase;
     }
 
-    pub(crate) fn set_job(&mut self, job: Option<JobId>) {
-        self.job = job;
+    pub(super) fn set_job(&mut self, job: JobId) {
+        self.job = Some(job);
     }
 
     pub(crate) fn set_tool(&mut self, tool: String) {
@@ -329,7 +316,7 @@ impl Node {
                 self.spawn = Some(Spawn {
                     tool,
                     options: CallOptions::default(),
-                    target: SpawnTarget::Model {
+                    target: SpawnTarget::ModelRun {
                         call_id: None,
                         input: Vec::new(),
                     },
@@ -345,55 +332,41 @@ impl Node {
         self.contexts = Arc::default();
     }
 
-    pub(crate) fn set_delivered(&mut self, delivered: bool) {
-        self.delivered = delivered;
-    }
-
     pub(crate) fn contexts_mut(&mut self) -> &mut Contexts {
         Arc::make_mut(&mut self.contexts)
     }
 
-    pub(crate) fn backfill(&mut self) {
-        Arc::make_mut(&mut self.contexts).backfill(&self.turn_id);
-    }
-
     pub(crate) fn restore_context(&mut self, context: Context) {
-        match &context.data {
-            Kind::Prompt { .. } => {}
-            Kind::Message { data, .. } if data.role.is_user() => {
-                let same_turn = context.turn_id == self.turn_id;
+        let mut next_turn = None;
+        if let Kind::Message { data, .. } = &context.data {
+            if data.role.is_user() {
+                let same_turn = &context.turn_id == self.turn_id();
                 let origin = if same_turn { self.by_turn() } else { None };
-                if self.spawn().is_some_and(Spawn::is_call)
-                    || context.by_turn.as_ref() != origin
-                    || !self.contexts.turn(&context.turn_id).is_empty()
-                {
+                if self.spawn().is_some_and(Spawn::is_call) || context.by_turn.as_ref() != origin {
                     return;
                 }
                 if !same_turn {
-                    self.backfill();
-                    self.turn_id = context.turn_id.clone();
-                    self.by_turn = None;
+                    next_turn = Some(Turn::new(context.turn_id.clone(), None));
                 }
-            }
-            Kind::Message {
-                data,
-                updates: None,
-                ..
-            } if data.role.is_assistant() || data.role.is_tool() => {
-                if context.turn_id != self.turn_id
-                    || context.by_turn != self.by_turn
-                    || self.turn_output().is_some()
-                    || (self.current_turn().is_empty() && !self.can_finish_without_input(&context))
+            } else {
+                if !(data.role.is_assistant() || data.role.is_tool())
+                    || &context.turn_id != self.turn_id()
+                    || context.by_turn.as_ref() != self.by_turn()
                 {
                     return;
                 }
-                if data.role.is_assistant() {
-                    self.backfill();
+                match self.last_in_turn() {
+                    Some(last) if last.is_terminal_reply() => return,
+                    None if !self.can_finish_without_input(&context) => return,
+                    _ => {}
                 }
             }
-            _ => return,
         }
-        self.contexts_mut().push(context);
+        if self.contexts_mut().insert(context, true)
+            && let Some(turn) = next_turn
+        {
+            self.turn = turn;
+        }
     }
 
     fn can_finish_without_input(&self, context: &Context) -> bool {
@@ -415,12 +388,12 @@ impl Node {
         }
         let Some(prefix) = self
             .by_turn()
-            .and_then(|turn| parent.contexts().before_turn(parent.id(), turn))
+            .and_then(|turn| parent.contexts().fork(parent.id(), turn))
         else {
             log::warn!("[tree] missing fork boundary for node {}", self.id);
             return;
         };
-        self.contexts_mut().extend(prefix.iter().cloned());
+        self.contexts = Arc::new(prefix);
     }
 
     pub(crate) fn push_pending(&mut self, context: Pending) {

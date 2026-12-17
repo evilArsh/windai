@@ -5,11 +5,12 @@ use crate::error::{CoreError, Result};
 use crate::handler::Command;
 use crate::jobs::Lines;
 use crate::router::{RegisteredModel, Router};
-use crate::rule::apply_rules_to_body;
+use crate::rule::{apply_rules_to_body, context_of};
 use crate::tree::event::Event;
-use ai::{Chunk, Message, Role, Tools, adapter_of, once, once_stream};
+use ai::{Body, Chunk, Message, Role, Tools, adapter_of, once, once_stream};
 use futures::StreamExt;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{mem, slice};
@@ -37,23 +38,20 @@ impl ModelJob {
         }
     }
 
-    fn streaming(&self) -> bool {
-        self.registered
-            .model()
-            .config
-            .as_ref()
-            .and_then(|config| config.get("stream"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    }
-
     async fn request(
         &self,
-        ctx: &TaskContext,
+        ctx: TaskContext,
         tools: &[Tools],
         event_tx: &mpsc::Sender<Command>,
     ) -> Result<Message> {
-        let model = self.registered.model();
+        let mut model = Cow::Borrowed(self.registered.model());
+        let mut context = Cow::Borrowed(self.registered.context());
+        if let Some(config) = ctx.config.filter(|map| !map.is_empty()) {
+            model.to_mut().config.get_or_insert_default().extend(config);
+            if self.registered.rules().is_some() {
+                context = Cow::Owned(context_of(&model));
+            }
+        }
         let adapter = adapter_of(model.adapter);
         let messages = self.contexts.messages();
         log::debug!(
@@ -63,16 +61,17 @@ impl ModelJob {
         );
         log::debug!("[ModelJob] tools=\n{}", Lines(tools));
         let mut body = adapter
-            .body(model, &messages, (!tools.is_empty()).then_some(tools))
+            .body(&model, &messages, (!tools.is_empty()).then_some(tools))
             .await?;
         if let Some(rules) = self.registered.rules() {
-            apply_rules_to_body(rules, self.registered.context(), &mut body)?;
+            apply_rules_to_body(rules, &context, &mut body)?;
         }
-        if !self.streaming() {
-            return Ok(once(adapter.as_ref(), model, body).await?);
+        if !matches!(&body, Body::Json(value) if value.get("stream").and_then(Value::as_bool) == Some(true))
+        {
+            return Ok(once(adapter.as_ref(), &model, body).await?);
         }
 
-        let mut chunks = once_stream(adapter.as_ref(), model, body).await?;
+        let mut chunks = once_stream(adapter.as_ref(), &model, body).await?;
         let mut absorber = BlockAbsorb::new(Role::Assistant);
         let mut pending = Vec::new();
         let mut flush = interval(FLUSH_INTERVAL);
@@ -116,7 +115,7 @@ impl Job for ModelJob {
         let node = ctx.node;
         let job = ctx.job;
         let tools = self.router.prepare_tools();
-        let event = match self.request(&ctx, &tools.declarations, &event_tx).await {
+        let event = match self.request(ctx, &tools.declarations, &event_tx).await {
             Ok(message) => {
                 let plan = tools.plan(&message);
                 let mut result = Kind::message(message);

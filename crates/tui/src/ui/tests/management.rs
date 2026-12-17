@@ -210,10 +210,18 @@ async fn init_installs_one_enabled_model_without_leaking_or_overwriting_credenti
     assert_eq!(command(&mut app, "/init"), Action::None);
     contains_text(&mut app, "OpenAI");
     contains_text(&mut app, "openai_responses");
-    key(&mut app, KeyCode::Tab);
-    key(&mut app, KeyCode::Right);
     contains_text(&mut app, "openai_completion");
+    contains_text(&mut app, "deepseek_ocr");
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Left);
     key(&mut app, KeyCode::Enter);
+    contains_text(&mut app, "https://api.openai.com/v1");
+    ctrl(&mut app, 'u');
+    assert_eq!(ctrl(&mut app, 's'), Action::None);
+    contains_text(&mut app, "无效的 API URL");
+    let base_url = "https://proxy.example.invalid/v1";
+    app.event(Event::Paste(format!(" {base_url}\r\n")));
+    key(&mut app, KeyCode::Tab);
     app.event(Event::Paste("custom-model".into()));
     key(&mut app, KeyCode::Tab);
     assert_eq!(key(&mut app, KeyCode::Enter), Action::None);
@@ -231,6 +239,7 @@ async fn init_installs_one_enabled_model_without_leaking_or_overwriting_credenti
     apply(&mut app, &modules, &topic, action).await;
     masked(&mut app);
     contains_text(&mut app, "custom-model");
+    contains_text(&mut app, base_url);
     contains_text(&mut app, "明文");
     let dir = dirs.mod_root("quickstart");
     assert!(!dir.exists());
@@ -245,12 +254,12 @@ async fn init_installs_one_enabled_model_without_leaking_or_overwriting_credenti
     let bytes = fs::read(&provider).unwrap();
     let value: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(value["api_key"], secret);
-    assert_eq!(value["base_url"], "https://api.openai.com/v1");
+    assert_eq!(value["base_url"], base_url);
     assert_eq!(value["adapter"], "openai_completion");
-    assert_eq!(
-        value["models"],
-        json!([{"name":"custom-model","config":{"stream":true}}])
-    );
+    assert_eq!(value["models"][0]["name"], "custom-model");
+    assert!(value["models"][0].get("context_window").is_none());
+    assert_eq!(value["models"][0]["config"]["stream"], true);
+    assert_eq!(value["models"][0]["rule"][0]["path"], "reason");
     assert!(!dir.join("prompts").exists() && !dir.join("skills").exists());
     command(&mut app, "/init");
     assert!(app.management.is_none());
@@ -262,15 +271,40 @@ async fn init_installs_one_enabled_model_without_leaking_or_overwriting_credenti
 }
 
 #[test]
-fn changing_provider_resets_the_secret_and_selects_its_supported_adapter() {
+fn narrow_init_stacks_all_adapters_and_supports_direct_selection() {
     let mut app = App::default();
     command(&mut app, "/init");
+    let frame = draw(&mut app, 48, 14);
+    let row = |name: &str| (0..14).find(|&y| line(&frame, y).contains(name)).unwrap();
+    assert!(row("openai_completion") < row("openai_responses"));
+    let ocr = row("deepseek_ocr");
+    assert!(row("openai_responses") < ocr && ocr < row("API URL"));
+    assert!(row("API URL") < row("API Key"));
+    let x = (0..48).find(|&x| frame[(x, ocr)].symbol() == "d").unwrap();
+    assert_ne!(frame[(x, ocr)].bg, MINT);
+    mouse(&mut app, DOWN, x, ocr);
+    assert_eq!(draw(&mut app, 48, 14)[(x, ocr)].bg, MINT);
+}
+
+#[test]
+fn changing_provider_resets_the_secret_and_url_and_shows_every_adapter() {
+    let mut app = App::default();
+    command(&mut app, "/init");
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Tab);
+    app.event(Event::Paste("/custom".into()));
+    contains_text(&mut app, "https://api.openai.com/v1/custom");
+    key(&mut app, KeyCode::Up);
+    key(&mut app, KeyCode::Up);
     key(&mut app, KeyCode::Up);
     app.event(Event::Paste("private-key".into()));
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Right);
     contains_text(&mut app, "DeepSeek");
+    contains_text(&mut app, "https://api.deepseek.com");
     contains_text(&mut app, "openai_completion");
+    contains_text(&mut app, "openai_responses");
+    contains_text(&mut app, "deepseek_ocr");
     assert_eq!(ctrl(&mut app, 's'), Action::None);
     contains_text(&mut app, "无效的 API Key");
     key(&mut app, KeyCode::Esc);

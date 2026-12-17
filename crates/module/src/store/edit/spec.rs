@@ -46,7 +46,7 @@ impl ModuleStore {
                 "name":"Required unique name in the mod, 1 to 32 ASCII letters, digits, dots, hyphens or underscores.",
                 "description":"Optional tool description. Defaults to provider file stem followed by / and the model name.",
                 "context_window":"Optional LLM metadata, positive integer or capacity string such as 1m or 128Kb. Not part of config.",
-                "config":"Optional JSON object merged into the outgoing request. Set stream to true for streamed replies.",
+                "config":"Optional JSON object merged into the outgoing request. LLMs stream by default. Set stream to false to disable streaming.",
                 "rule":"Optional operation or ordered array of operations applied to the JSON request body. Use rule_spec to inspect syntax."
             }
         })

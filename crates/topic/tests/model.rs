@@ -17,6 +17,19 @@ use utils::{client, dirs::AppDirs};
 const WAIT: Duration = Duration::from_secs(20);
 
 fn model(dirs: &AppDirs, listener: &TcpListener, source: &str, key: &str, temperature: f64) {
+    write_model(
+        dirs,
+        listener,
+        source,
+        key,
+        json!({
+            "name":"chat", "config":{"stream":false},
+            "rule":[{"kind":"set","path":"temperature","value":temperature}]
+        }),
+    );
+}
+
+fn write_model(dirs: &AppDirs, listener: &TcpListener, source: &str, key: &str, model: Value) {
     let dir = dirs.mod_root(source);
     fs::create_dir_all(dir.join("models")).expect("models");
     fs::write(
@@ -26,7 +39,7 @@ fn model(dirs: &AppDirs, listener: &TcpListener, source: &str, key: &str, temper
     .expect("manifest");
     let file = json!({
         "adapter":"openai_completion","api_key":key,"base_url":format!("http://{}",listener.local_addr().expect("address")),
-        "models":[{"name":"chat","rule":[{"kind":"set","path":"temperature","value":temperature}]}]
+        "models":[model]
     });
     fs::write(dir.join("models").join("local.json"), file.to_string()).expect("provider");
 }
@@ -131,6 +144,97 @@ fn task(text: &str) -> Message {
 }
 
 #[tokio::test]
+async fn topic_config_reaches_each_model_before_its_rules_and_request_overrides_are_local() {
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    for (source, mappings) in [
+        (
+            "one",
+            json!({"low":{"reasoning_effort":"low"}, "high":{"reasoning_effort":"high"}}),
+        ),
+        (
+            "two",
+            json!({"low":{"thinking_budget":4096}, "high":{"thinking_budget":32768}}),
+        ),
+    ] {
+        write_model(
+            &dirs,
+            &listener,
+            source,
+            source,
+            json!({
+                "name":"chat", "config":{"stream":false, "reason":"medium"},
+                "rule":[{"kind":"map_value","path":"reason","mappings":mappings,"remove_source":true}]
+            }),
+        );
+    }
+    let mut app = Allocator::open(dirs, Default::default()).unwrap();
+    let topic = app.create_topic("work", tmp.path()).await.unwrap();
+    topic.set_models([chat("one")].into()).await.unwrap();
+    let config = |level: &str| [("reason".into(), json!(level))].into_iter().collect();
+    topic.update_config(config("low")).await.unwrap();
+    let agent = topic.open_session("draft").await.unwrap();
+    let mut events = agent.subscribe();
+    agent.enqueue(None, task("first"), None).await.unwrap();
+    let (socket, first) = request(&listener, "one").await;
+    assert_eq!(first["reasoning_effort"], "low");
+    assert!(first.get("reason").is_none());
+
+    topic
+        .set_models([chat("one"), chat("two")].into())
+        .await
+        .unwrap();
+    topic.update_config(config("high")).await.unwrap();
+    let skills = |id| {
+        call(
+            id,
+            "skills_m__builtin_m_skills_m_list",
+            json!({"params":{}}),
+        )
+    };
+    reply(socket, vec![skills("first-scan")]).await;
+    let (socket, resumed) = request(&listener, "one").await;
+    assert_eq!(resumed["reasoning_effort"], "high");
+    assert!(resumed.get("reason").is_none());
+    reply(
+        socket,
+        vec![call(
+            "child",
+            "agent_m_two_m_model_m_chat",
+            json!({"params":[Content::new_text("child")]}),
+        )],
+    )
+    .await;
+    let (socket, child) = request(&listener, "two").await;
+    assert_eq!(child["thinking_budget"], 32768);
+    assert!(child.get("reason").is_none() && child.get("reasoning_effort").is_none());
+
+    topic.update_config(config("low")).await.unwrap();
+    reply(socket, vec![]).await;
+    let (socket, parent) = request(&listener, "one").await;
+    assert_eq!(parent["reasoning_effort"], "low");
+    reply(socket, vec![]).await;
+    let done = |e: &Context| e.node == 1 && matches!(e.data, Kind::Phase { to: Phase::Done });
+    event(&mut events, done).await;
+    agent
+        .enqueue(None, task("override"), Some(config("high")))
+        .await
+        .unwrap();
+    let (socket, overridden) = request(&listener, "one").await;
+    assert_eq!(overridden["reasoning_effort"], "high");
+    reply(socket, vec![skills("second-scan")]).await;
+    let (socket, next) = request(&listener, "one").await;
+    assert_eq!(next["reasoning_effort"], "low");
+    reply(socket, vec![]).await;
+    event(&mut events, done).await;
+    app.close_topic("work").await.unwrap();
+    let topic = app.open_topic("work").await.unwrap();
+    assert_eq!(topic.snapshot().await.unwrap().config["reason"], "low");
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn context_window_refreshes_in_the_topic_snapshot_and_stays_out_of_requests() {
     let tmp = TempDir::new().unwrap();
     let dirs = AppDirs::under(tmp.path());
@@ -156,7 +260,7 @@ async fn context_window_refreshes_in_the_topic_snapshot_and_stays_out_of_request
     }
     let agent = topic.open_session("draft").await.unwrap();
     let mut events = agent.subscribe();
-    agent.enqueue(None, task("hello")).await.unwrap();
+    agent.enqueue(None, task("hello"), None).await.unwrap();
     let (socket, body) = request(&listener, "key").await;
     assert!(body.get("context_window").is_none());
     assert_eq!(body["temperature"], 0.1);
@@ -176,7 +280,7 @@ async fn context_window_refreshes_in_the_topic_snapshot_and_stays_out_of_request
 }
 
 #[tokio::test]
-async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_on_new_tasks() {
+async fn continuations_reload_models_and_sync_resources_when_consuming_queued_tasks() {
     client::get().expect("initialize HTTP client");
     let tmp = TempDir::new().expect("temp");
     let dirs = AppDirs::under(tmp.path());
@@ -195,7 +299,10 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
     let topic = app.create_topic("work", &work).await.expect("topic");
     let agent = topic.open_session("draft").await.expect("agent");
     let mut events = agent.subscribe();
-    agent.enqueue(None, task("first")).await.expect("task");
+    agent
+        .enqueue(None, task("first"), None)
+        .await
+        .expect("task");
     let state = topic.snapshot().await.unwrap();
     let unavailable = state.models.iter().find(|m| m.id == chat("two")).unwrap();
     assert!(unavailable.enabled && !unavailable.available);
@@ -231,7 +338,11 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
     )
     .await;
     let approval = event(&mut events, |e| matches!(e.data, Kind::Approve { .. })).await;
-    agent.enqueue(None, task("queued")).await.expect("queue");
+    let turn = approval.by_turn.clone().expect("calling turn");
+    agent
+        .enqueue(None, task("queued"), None)
+        .await
+        .expect("queue");
     model(&dirs, &listener, "one", "rotated-key", 0.3);
     app.rescan().await.expect("rotate");
     fs::write(prompts.join("style.md"), "A2").expect("second");
@@ -240,15 +351,28 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
     let (socket, continued) = request(&listener, "rotated-key").await;
     assert_eq!(continued["temperature"], 0.3);
     let messages = &continued["messages"];
-    assert_eq!(messages.as_array().expect("messages").len(), 4);
+    assert_eq!(messages.as_array().expect("messages").len(), 5);
     assert_eq!(messages[0], initial["messages"][0]);
+    assert_eq!(messages[3]["role"], "tool");
     assert!(
         messages[3]["content"]
             .as_str()
             .expect("result")
             .contains("workspace-text")
     );
-    assert!(!messages.to_string().contains(">A2</instructions>"));
+    let check_update = |message: &Value, prompt: &str, task: &str| {
+        assert_eq!(message["role"], "user");
+        let parts = message["content"].as_array().expect("reminder and task");
+        assert_eq!(parts.len(), 2);
+        assert!(
+            parts[0]["text"]
+                .as_str()
+                .expect("reminder")
+                .contains(&format!(">{prompt}</instructions>"))
+        );
+        assert_eq!(parts[1]["text"], task);
+    };
+    check_update(&messages[4], "A2", "queued");
     reply(
         socket,
         vec![call(
@@ -259,6 +383,8 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
     )
     .await;
     let approval = event(&mut events, |e| matches!(e.data, Kind::Approve { .. })).await;
+    assert_eq!(approval.by_turn.as_ref(), Some(&turn));
+    fs::write(prompts.join("style.md"), "A3").expect("third");
     model(&dirs, &listener, "one", "", 0.1);
     model(&dirs, &listener, "two", "replacement-key", 0.9);
     app.rescan().await.expect("disable");
@@ -268,10 +394,12 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
         .expect("approve");
     let (socket, fallback) = request(&listener, "replacement-key").await;
     assert_eq!(fallback["temperature"], 0.9);
+    assert_eq!(fallback["messages"].as_array().unwrap().len(), 7);
+    assert_eq!(fallback["messages"][4], messages[4]);
     assert!(
         !fallback["messages"]
             .to_string()
-            .contains(">A2</instructions>")
+            .contains(">A3</instructions>")
     );
     model(&dirs, &listener, "one", "restored-key", 0.5);
     app.rescan().await.expect("restore original");
@@ -281,15 +409,12 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
         e.node == 1 && matches!(e.data, Kind::Phase { to: Phase::Done })
     })
     .await;
+    agent
+        .enqueue(None, task("dispatch"), None)
+        .await
+        .expect("next turn");
     let (socket, next) = request(&listener, "replacement-key").await;
-    let content = &next["messages"][7]["content"];
-    assert!(
-        content[0]["text"]
-            .as_str()
-            .expect("reminder")
-            .contains(">A2</instructions>")
-    );
-    assert_eq!(content[1]["text"], "queued");
+    check_update(&next["messages"][8], "A3", "dispatch");
     let child = |id: &str, fork: bool| {
         call(
             id,
@@ -311,34 +436,22 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
                 .count(),
             1
         );
-        assert!(!body["messages"].to_string().contains("queued"));
         if messages.len() == 2 {
             assert!(
                 messages[0]["content"]
                     .as_str()
                     .expect("full")
-                    .contains(">A2</instructions>")
+                    .contains(">A3</instructions>")
             );
             assert_eq!(messages[1]["content"], "fresh");
         } else {
-            assert!(
-                messages[0]["content"]
-                    .as_str()
-                    .expect("inherited")
-                    .contains(">A1</instructions>")
-            );
-            assert!(
-                messages[7]["content"][0]["text"]
-                    .as_str()
-                    .expect("delta")
-                    .contains(">A2</instructions>")
-            );
-            assert_eq!(messages[7]["content"][1]["text"], "fork");
+            assert_eq!(&messages[..8], &next["messages"].as_array().unwrap()[..8]);
+            check_update(&messages[8], "A3", "fork");
         }
         reply(socket, vec![]).await;
     }
     sizes.sort();
-    assert_eq!(sizes, [2, 8]);
+    assert_eq!(sizes, [2, 9]);
     let (socket, _) = request(&listener, "replacement-key").await;
     reply(socket, vec![]).await;
     event(&mut events, |e| {
@@ -351,6 +464,12 @@ async fn requests_recheck_configuration_on_continuation_but_sync_resources_only_
     let nodes = restored.snapshot().await.expect("history");
     let root = nodes.iter().find(|node| node.id() == 1).expect("root");
     assert_eq!(latest_model(root), Some(&chat("two")));
+    let first_turn = root.contexts().turn(&turn);
+    assert_eq!(first_turn.len(), 7);
+    assert_eq!(
+        first_turn[3].message_data().unwrap().content.last(),
+        Some(&Content::new_text("queued"))
+    );
     let log = fs::read_to_string(dirs.session_file("work", "draft")).expect("read log");
     for secret in [
         "original-key",
@@ -377,7 +496,10 @@ async fn provider_failures_do_not_expose_response_bodies_in_events_or_history() 
     let topic = app.create_topic("work", tmp.path()).await.expect("topic");
     let agent = topic.open_session("draft").await.expect("agent");
     let mut stream = agent.subscribe();
-    agent.enqueue(None, task("first")).await.expect("task");
+    agent
+        .enqueue(None, task("first"), None)
+        .await
+        .expect("task");
     let (mut socket, _) = request(&listener, "private-key").await;
     let body = "provider echoed private-key";
     let response = format!(
@@ -423,7 +545,10 @@ async fn model_approval_dispatches_only_the_selected_model() {
     let topic = app.create_topic("work", tmp.path()).await.expect("topic");
     let agent = topic.open_session("review").await.expect("agent");
     let mut events = agent.subscribe();
-    agent.enqueue(None, task("delegate")).await.expect("task");
+    agent
+        .enqueue(None, task("delegate"), None)
+        .await
+        .expect("task");
     let (socket, first) = request(&listener, "original").await;
     let name = "agent_m_one_m_model_m_chat";
     let definition = first["tools"]
@@ -516,7 +641,7 @@ async fn delegated_models_are_never_substituted_on_launch_or_continuation() {
             .await
             .unwrap();
         let agent = topic.open_session(session).await.unwrap();
-        agent.enqueue(None, task("delegate")).await.unwrap();
+        agent.enqueue(None, task("delegate"), None).await.unwrap();
         let (socket, parent) = request(&listener, "key").await;
         let (root, child) = if parent["temperature"] == 0.1 {
             ("one", "two")
@@ -587,7 +712,7 @@ async fn first_request_declares_all_enabled_models_and_never_changes_the_scope()
     let meta = fs::read(dirs.topic_meta("work")).unwrap();
     let mut events = topic.subscribe().await.unwrap();
     let agent = topic.open_session("a").await.unwrap();
-    agent.enqueue(None, task("choose")).await.unwrap();
+    agent.enqueue(None, task("choose"), None).await.unwrap();
     let (socket, body) = request(&listener, "private-key").await;
     assert_eq!(
         model_tools(&body),
@@ -634,7 +759,7 @@ async fn first_request_declares_all_enabled_models_and_never_changes_the_scope()
     ));
     for handle in [&restored, &sibling] {
         let mut events = handle.subscribe();
-        handle.enqueue(None, task("manual")).await.unwrap();
+        handle.enqueue(None, task("manual"), None).await.unwrap();
         let (socket, body) = request(&listener, "private-key").await;
         assert_eq!(
             model_tools(&body),
@@ -724,7 +849,10 @@ async fn disabling_all_models_blocks_execution_and_failed_writes_preserve_routin
     assert_eq!(state.models.len(), 2);
     assert!(state.models.iter().all(|m| !m.enabled && m.available));
     let agent = topic.open_session("a").await.unwrap();
-    agent.enqueue(None, task("no fallback")).await.unwrap();
+    agent
+        .enqueue(None, task("no fallback"), None)
+        .await
+        .unwrap();
     let nodes = agent.snapshot().await.unwrap();
     assert!(nodes[0].phase().is_done());
     assert!(latest_model(&nodes[0]).is_none());
@@ -747,7 +875,7 @@ async fn disabling_all_models_blocks_execution_and_failed_writes_preserve_routin
     fs::create_dir(dirs.topic_meta("work")).unwrap();
     assert!(topic.set_models([chat("two")].into()).await.is_err());
     assert_eq!(enabled(&topic).await, [chat("one")].into());
-    agent.enqueue(None, task("restored")).await.unwrap();
+    agent.enqueue(None, task("restored"), None).await.unwrap();
     let (socket, body) = request(&listener, "one-key").await;
     assert_eq!(model_tools(&body), ["agent_m_one_m_model_m_chat"]);
     reply(socket, vec![]).await;
@@ -779,7 +907,10 @@ async fn model_manages_a_mod_in_its_topic_and_observes_the_changes_on_the_next_c
     let topic = app.create_topic("work", tmp.path()).await.unwrap();
     let agent = topic.open_session("draft").await.unwrap();
     let mut events = agent.subscribe();
-    agent.enqueue(None, task("create a Mod")).await.unwrap();
+    agent
+        .enqueue(None, task("create a Mod"), None)
+        .await
+        .unwrap();
     let (socket, first) = request(&listener, "private-provider-token").await;
     let initial = vec![
         tool("runtime", "environment", json!({})),

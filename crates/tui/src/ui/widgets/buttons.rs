@@ -25,6 +25,11 @@ impl<const N: usize> Buttons<N> {
         self.selected
     }
 
+    pub fn with_selected(mut self, index: usize) -> Self {
+        self.selected = (index < N).then_some(index);
+        self
+    }
+
     pub fn key(&mut self, code: KeyCode) -> Option<usize> {
         if N == 0 {
             return None;
@@ -50,34 +55,45 @@ impl<const N: usize> Buttons<N> {
         true
     }
 
+    pub fn rows(&self, width: u16) -> u16 {
+        let label = self.labels.iter().map(|s| s.width()).max().unwrap_or(0);
+        if usize::from(width) < label * N + 3 * N.saturating_sub(1) {
+            N as u16
+        } else {
+            1
+        }
+    }
+
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
         self.areas.fill(Rect::ZERO);
         if N == 0 || area.is_empty() {
             return;
         }
-        let gap = if usize::from(area.width) >= N * 12 {
+        let columns = if usize::from(area.height) >= N { 1 } else { N };
+        let gap = if usize::from(area.width) >= columns * 12 {
             3
         } else {
             1
         };
-        let space = gap * (N - 1);
+        let space = gap * (columns - 1);
         let natural = self.labels.iter().map(|s| s.width()).max().unwrap_or(0) + 4;
-        let width = natural.min(usize::from(area.width).saturating_sub(space) / N);
+        let width = natural.min(usize::from(area.width).saturating_sub(space) / columns);
         if width == 0 {
             return;
         }
-        let mut x = area.x + (area.width - (N * width + space) as u16) / 2;
+        let left = area.x + (area.width - (columns * width + space) as u16) / 2;
         for (i, label) in self.labels.iter().enumerate() {
             let style = if self.selected == Some(i) {
                 fg(BG).bg(MINT).bold()
             } else {
                 fg(TEXT).bg(SURFACE)
             };
-            let rect = Rect::new(x, area.y, width as u16, 1);
+            let x = left + ((i % columns) * (width + gap)) as u16;
+            let y = area.y + (i / columns) as u16;
+            let rect = Rect::new(x, y, width as u16, 1);
             self.areas[i] = rect;
             frame.buffer_mut().set_style(rect, style);
             frame.render_widget(Line::styled(fit(label, width), style).centered(), rect);
-            x = rect.right().saturating_add(gap as u16);
         }
     }
 }

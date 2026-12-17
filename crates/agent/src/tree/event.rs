@@ -2,18 +2,16 @@ use super::{JobId, NodeId, Plan};
 use crate::block::BlockDelta;
 use crate::context::{Context, Kind};
 use ai::Message;
+use serde_json::{Map, Value};
 use tools::ToolDelta;
 
 #[derive(Debug)]
 pub enum Event {
     Shutdown,
-    RecordFailed {
-        record: Context,
-        error: String,
-    },
     Enqueue {
         node: Option<NodeId>,
         input: Message,
+        config: Option<Map<String, Value>>,
     },
     AppendPrompt {
         node: Option<NodeId>,
@@ -62,6 +60,12 @@ pub enum Event {
 )]
 pub enum Effect {
     Record(Context),
-    Launch { node: NodeId },
-    Stop { node: NodeId, job: JobId },
+    Launch {
+        node: NodeId,
+        config: Option<Map<String, Value>>,
+    },
+    Stop {
+        node: NodeId,
+        job: JobId,
+    },
 }
