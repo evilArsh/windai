@@ -2,7 +2,6 @@ use agent::block::{Block, BlockDelta};
 use agent::context::{Context, Kind, ModelId};
 use agent::handler::AgentHandle;
 use agent::tree::{Node, NodeId, Spawn, is_busy};
-use ai::Content;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
@@ -86,16 +85,8 @@ impl View {
         let spawn = node.spawn()?;
         let call_id = spawn.call_id()?;
         let caller = node.parent().and_then(|id| self.node(id));
-        let request = caller.and_then(|parent| {
-            parent.contexts().entries().iter().rev().find(|entry| {
-                entry.node == parent.id() && entry.parent_id.as_deref() == node.anchor()
-                    && entry.message_data().is_some_and(|message| {
-                        message.content.iter().any(|part| {
-                            matches!(part, Content::ToolCallReq { call_id: id, .. } if id == call_id)
-                        })
-                    })
-            })
-        });
+        let request =
+            caller.and_then(|parent| parent.contexts().tool_request(node.by_turn()?, call_id));
         let mut path: Vec<_> = std::iter::successors(caller, |n| self.node(n.parent()?))
             .map(Node::id)
             .collect();

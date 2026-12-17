@@ -1,9 +1,11 @@
-use super::{App, DOWN, Dialog, draw, key, line, mouse};
-use crate::backend::{Approval, ApprovalId, Current, Request, Update};
+use super::{App, DOWN, Dialog, draw, key, line, mouse, running};
+use crate::backend::{Approval, ApprovalId, Current, Request, Update, View};
 use crate::ui::Action;
-use agent::context::ModelId;
+use agent::context::{Kind, ModelId};
 use agent::tools::{CallOptions, Mode};
-use agent::tree::{Spawn, SpawnTarget};
+use agent::tree::event;
+use agent::tree::{Plan, Spawn, SpawnTarget, Step};
+use ai::{Content, Message, Role};
 use crossterm::event::{Event, KeyCode};
 use serde_json::json;
 use std::sync::Arc;
@@ -49,6 +51,62 @@ fn update(app: &mut App, pending: &[Arc<Approval>]) {
         approvals: pending.to_vec(),
         ..Current::default()
     }));
+}
+
+#[test]
+fn background_approval_shows_the_model_that_dispatched_the_call() {
+    let mut tree = running("first", 0);
+    let approval = request("demo");
+    let reply = |name: &str, content| {
+        let mut result = Kind::message(Message::new(Role::Assistant, vec![content]));
+        if let Kind::Message { model, .. } = &mut result {
+            *model = Some(ModelId {
+                source: "demo".into(),
+                name: name.into(),
+            });
+        }
+        result
+    };
+    tree.reduce(event::Event::Completed {
+        node: 1,
+        job: 1,
+        result: reply(
+            "original",
+            Content::new_tool_req("shared", "edit", Some("{}")),
+        ),
+        plan: Some(Plan {
+            steps: vec![Step::Spawn(approval.spawn.clone())],
+        }),
+    });
+    tree.reduce(event::Event::Completed {
+        node: 1,
+        job: 2,
+        result: reply("continuation", Content::new_text("waiting")),
+        plan: None,
+    });
+    tree.reduce(event::Event::Enqueue {
+        node: None,
+        input: Message::new(Role::User, vec![Content::new_text("next")]),
+    });
+    tree.reduce(event::Event::Completed {
+        node: 1,
+        job: 3,
+        result: reply("latest", Content::new_text("done")),
+        plan: None,
+    });
+    let view = View {
+        nodes: Arc::new(tree.nodes().cloned().collect()),
+        ..View::default()
+    };
+    let root = view.root().unwrap();
+    let child = view.node(2).unwrap();
+    assert_ne!(child.by_turn(), Some(root.turn_id()));
+    assert_eq!(
+        root.latest_model_reply().unwrap().model().unwrap().name,
+        "latest"
+    );
+    let shown = view.approval("workspace", "demo", child).unwrap();
+    assert_eq!(shown.model.unwrap().name, "original");
 }
 
 #[test]

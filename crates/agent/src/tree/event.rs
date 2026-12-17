@@ -1,6 +1,6 @@
 use super::{JobId, NodeId, Plan};
 use crate::block::BlockDelta;
-use crate::context::Context;
+use crate::context::{Context, Kind};
 use ai::Message;
 use tools::ToolDelta;
 
@@ -8,8 +8,7 @@ use tools::ToolDelta;
 pub enum Event {
     Shutdown,
     RecordFailed {
-        node: NodeId,
-        structural: bool,
+        record: Context,
         error: String,
     },
     Enqueue {
@@ -33,8 +32,9 @@ pub enum Event {
         node: NodeId,
     },
     Completed {
+        node: NodeId,
         job: JobId,
-        result: Context,
+        result: Kind,
         plan: Option<Plan>,
     },
     Failed {

@@ -315,6 +315,8 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
         .until(|e| matches!(&e.data, Kind::ToolDelta { call_id, .. } if call_id == "c7"))
         .await;
     assert_eq!(tick.node, approval.node);
+    assert_eq!(tick.turn_id, approval.turn_id);
+    assert_eq!(tick.by_turn, approval.by_turn);
     assert!(!tick.should_record() && !tick.is_request_context());
     let (socket, next) = next_request(&listener).await;
     let expired = lookup.caller.lock().unwrap().take().unwrap();
@@ -381,9 +383,26 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
     assert_eq!(nodes.len(), 2);
     let canonical = ["catalog", "demo", CATALOG_SERVER, "lookup"].join(SEPARATOR);
     assert_eq!(nodes[1].spawn().unwrap().tool(), canonical);
+    let dispatch = approval.by_turn.as_ref().unwrap();
+    assert_ne!(dispatch, nodes[0].turn_id());
+    assert_ne!(dispatch, &approval.turn_id);
+    assert_eq!(nodes[1].turn_id(), &approval.turn_id);
+    assert_eq!(nodes[1].by_turn(), Some(dispatch));
+    let history = nodes[0].contexts();
+    assert_eq!(history.turn(dispatch).len(), 4);
+    assert_eq!(
+        history.tool_request(dispatch, "c7").unwrap().id,
+        history.turn(dispatch)[1].id
+    );
+    assert!(history.tool_request(nodes[0].turn_id(), "c7").is_none());
     assert!(nodes.iter().all(|node| node.phase() == Phase::Done));
     assert_eq!(
-        nodes[0].contexts().last().unwrap().content,
+        nodes[0]
+            .contexts()
+            .last_message()
+            .and_then(Context::message_data)
+            .unwrap()
+            .content,
         [Content::new_text("Ready")]
     );
 }
@@ -442,7 +461,15 @@ async fn cancelling_an_open_stream_preserves_the_aborted_turn_on_the_next_reques
         .until(|e| e.node == partial.node && matches!(e.data, Kind::Phase { to: Phase::Aborted }))
         .await;
     let interrupted = session.handle.node(partial.node).await.unwrap();
-    assert!(interrupted.contexts().last().unwrap().meta.is_empty());
+    assert!(
+        interrupted
+            .contexts()
+            .last_message()
+            .and_then(Context::message_data)
+            .unwrap()
+            .meta
+            .is_empty()
+    );
     let closed = timeout(WAIT, socket.read(&mut [0]))
         .await
         .expect("cancel closes the provider stream");
@@ -506,8 +533,9 @@ async fn cancelling_an_open_stream_preserves_the_aborted_turn_on_the_next_reques
     assert_eq!(entries[1].stop_reason(), Some(StopReason::Aborted));
     assert!(entries[1].message_data().unwrap().meta.is_empty());
     assert_eq!(entries[3].message_data().unwrap().meta.usage, None);
-    assert_eq!(entries[1].parent_id.as_ref(), Some(&entries[0].id));
-    assert_eq!(entries[3].parent_id.as_ref(), Some(&entries[2].id));
+    assert_eq!(entries[1].turn_id, entries[0].turn_id);
+    assert_ne!(entries[0].turn_id, entries[2].turn_id);
+    assert_eq!(entries[3].turn_id, entries[2].turn_id);
     assert_eq!(nodes[0].phase(), Phase::Done);
 }
 

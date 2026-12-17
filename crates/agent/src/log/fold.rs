@@ -1,177 +1,165 @@
 use crate::context::{Context, Kind, StopReason};
 use crate::tools::ToolId;
-use crate::tree::{Node, NodeId, Phase, Spawn, SpawnTarget};
-use std::collections::{BTreeMap, HashSet};
+use crate::tree::{Node, NodeId, Phase};
+use std::collections::BTreeMap;
 
-pub fn fold(entries: Vec<Context>) -> Vec<Node> {
+pub fn fold(entries: impl IntoIterator<Item = Context>) -> Vec<Node> {
     let mut nodes = BTreeMap::<NodeId, Node>::new();
-    let mut anchors = HashSet::new();
-    for mut entry in entries {
+    for entry in entries {
         let id = entry.node;
         match entry.data {
             Kind::Spawn { parent, data } => {
                 if nodes.contains_key(&id) {
                     continue;
                 }
-                let mut node = Node::new(id, parent, Phase::Idle, entry.at);
+                let mut node = Node::new(
+                    id,
+                    parent,
+                    Phase::Idle,
+                    entry.at,
+                    entry.turn_id,
+                    entry.by_turn,
+                    data,
+                );
                 if let Some(parent_id) = parent {
                     let Some(parent) = nodes.get_mut(&parent_id) else {
                         log::warn!("[log] spawn of node {id} without parent {parent_id}");
                         continue;
                     };
-                    node.set_anchor(entry.parent_id.filter(|id| anchors.contains(id)));
+                    node.inherit(parent);
                     parent.push_child(id);
                 }
-                node.set_spawn(data.map(consumed));
                 node.mark_started();
                 nodes.insert(id, node);
             }
-            Kind::Fork { from, upto } => {
-                if nodes
-                    .get(&id)
-                    .is_none_or(|node| node.parent() != Some(from))
-                {
-                    continue;
-                }
-                let Some(parent) = nodes.get(&from) else {
-                    continue;
-                };
-                let entries = parent.contexts().entries();
-                let Some(end) = entries
-                    .iter()
-                    .position(|context| context.id == upto && anchors.contains(&upto))
-                else {
-                    log::warn!("[log] fork target {upto} of node {id} is missing");
-                    continue;
-                };
-                let prefix = entries[..end].to_vec();
-                if let Some(node) = nodes.get_mut(&id) {
-                    node.extend_contexts(prefix);
-                }
-            }
-            Kind::Prompt { .. } => {
-                if let Some(node) = nodes.get_mut(&id) {
-                    node.push_context(entry);
-                }
-            }
-            Kind::Message { ref data, .. } => {
+            Kind::Prompt { .. } | Kind::Message { .. } => {
                 let Some(node) = nodes.get_mut(&id) else {
                     continue;
                 };
-                if data.role.is_user() {
-                    entry.parent_id = None;
-                    anchors.insert(entry.id.clone());
-                    // backfill the previous task first so later scans only cover the current one
-                    node.contexts_mut().backfill();
-                } else if !data.role.is_system()
-                    && !entry
-                        .parent_id
-                        .as_ref()
-                        .is_some_and(|id| anchors.contains(id))
-                {
-                    continue;
-                }
-                node.push_context(entry);
+                node.restore_context(entry);
             }
             _ => (),
         }
     }
-    nodes
-        .into_values()
-        .map(|mut node| {
-            settle(&mut node);
-            node
-        })
-        .collect()
+    nodes.into_values().map(settle).collect()
 }
 
-fn consumed(mut spawn: Spawn) -> Spawn {
-    match &mut spawn.target {
-        SpawnTarget::Model { input, .. } => input.clear(),
-        SpawnTarget::Tool { params, .. } => *params = None,
-    }
-    spawn.options.fork = false;
-    spawn.options.approval = false;
-    spawn
-}
-
-fn settle(node: &mut Node) {
+fn settle(mut node: Node) -> Node {
     if node.parent().is_none()
-        && let Some(model) = node
-            .contexts()
-            .latest_reply(node.id())
-            .and_then(Context::model)
+        && let Some(model) = node.latest_model_reply().and_then(Context::model)
         && let Some(tool) = ToolId::model(&model.source, &model.name).declared_name()
     {
         node.set_tool(tool);
     }
     node.restore_child_order();
-    node.contexts_mut().backfill();
+    node.backfill();
     let done = node
-        .task_output()
+        .turn_output()
         .and_then(Context::stop_reason)
         .is_some_and(|reason| reason != StopReason::Aborted);
     node.set_phase(if done { Phase::Done } else { Phase::Aborted });
     node.set_delivered(true);
+    node
 }
 
 #[cfg(test)]
 mod tests {
     use super::fold;
-    use crate::context::{Context, StopReason};
+    use crate::context::{Context, Kind, ModelId, StopReason, TurnId};
     use crate::tools::{CallOptions, Mode};
-    use crate::tree::{Phase, Spawn, SpawnTarget};
+    use crate::tree::{NodeId, Phase, Spawn, SpawnTarget};
     use ai::{Content, Message, Role};
     use serde_json::json;
 
+    fn root(turn: &TurnId) -> Context {
+        Context::new(
+            1,
+            turn.clone(),
+            Kind::Spawn {
+                parent: None,
+                data: None,
+            },
+        )
+    }
+
+    fn message(turn: &TurnId, role: Role) -> Context {
+        Context::new(1, turn.clone(), Kind::message(Message::new(role, vec![])))
+    }
+
+    fn fork(node: NodeId, parent: NodeId, turn: &TurnId) -> Context {
+        let mut entry = Context::new(
+            node,
+            TurnId::generate(),
+            Kind::Spawn {
+                parent: Some(parent),
+                data: Some(Spawn {
+                    tool: "model".into(),
+                    options: CallOptions {
+                        fork: true,
+                        ..Default::default()
+                    },
+                    target: SpawnTarget::Model {
+                        call_id: Some(format!("call-{node}")),
+                        input: vec![],
+                    },
+                }),
+            },
+        );
+        entry.by_turn = Some(turn.clone());
+        entry
+    }
+
     #[test]
     fn invalid_forks_and_duplicate_spawns_preserve_the_original_parent_and_history() {
-        let prompt = Context::prompt(
-            1,
-            Message::new(Role::System, vec![Content::new_text("prefix")]),
-        )
-        .unwrap();
-        let user = Context::message(
-            1,
-            Message::new(Role::User, vec![Content::new_text("first")]),
-        );
-        let mut answer = Context::message(
-            1,
-            Message::new(Role::Assistant, vec![Content::new_text("done")]),
-        );
-        answer.parent_id = Some(user.id.clone());
-        let next = Context::message(1, Message::new(Role::User, vec![Content::new_text("next")]));
+        let first = TurnId::generate();
+        let second = TurnId::generate();
+        let prompt = message(&first, Role::System);
+        let user = message(&first, Role::User);
+        let mut answer = message(&first, Role::Assistant);
+        if let Kind::Message { model, .. } = &mut answer.data {
+            *model = Some(ModelId {
+                source: "demo".into(),
+                name: "parent".into(),
+            });
+        }
+        let next = message(&second, Role::User);
         let nodes = fold(vec![
-            Context::spawn(1, None, None),
+            root(&first),
             prompt.clone(),
             user.clone(),
             answer.clone(),
-            next.clone(),
-            Context::spawn(2, Some(1), None),
-            Context::spawn(3, Some(1), None),
-            Context::spawn(2, Some(3), None),
-            Context::fork(2, 1, &answer.id),
-            Context::fork(2, 1, "missing"),
-            Context::fork(3, 1, &next.id),
-            Context::fork(2, 3, &user.id),
+            next,
+            fork(2, 1, &TurnId::generate()),
+            fork(3, 1, &second),
+            fork(2, 3, &first),
+            fork(4, 3, &first),
         ]);
-        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes.len(), 4);
         assert_eq!(nodes[0].children(), &[2, 3]);
         assert_eq!(nodes[1].parent(), Some(1));
         assert!(nodes[1].contexts().is_empty());
-        assert!(nodes[2].children().is_empty());
+        assert_eq!(nodes[2].children(), &[4]);
+        assert!(nodes[3].contexts().is_empty());
         let inherited = nodes[2].contexts().entries();
         assert_eq!(inherited.len(), 3);
         assert_eq!(inherited[0].id, prompt.id);
         assert_eq!(inherited[1].id, user.id);
         assert_eq!(inherited[2].id, answer.id);
+        assert_eq!(nodes[0].latest_model_reply().unwrap().id, answer.id);
+        assert!(nodes[2].latest_model_reply().is_none());
+        assert_eq!(
+            serde_json::to_value(&nodes[2]).unwrap()["model"],
+            json!(null)
+        );
+        assert!(nodes[2].turn_output().is_none());
+        assert_eq!(nodes[2].phase(), Phase::Aborted);
     }
 
     #[test]
-    fn recovered_spawns_keep_routing_metadata_and_consume_one_time_inputs() {
+    fn spawn_records_keep_routing_metadata_and_exclude_one_time_inputs() {
         let options = CallOptions {
             mode: Mode::Background,
-            fork: true,
+            fork: false,
             approval: true,
         };
         let model = Spawn {
@@ -179,7 +167,7 @@ mod tests {
             options,
             target: SpawnTarget::Model {
                 call_id: Some("run".into()),
-                input: vec![Content::new_text("input")],
+                input: vec![Content::new_text("private input")],
             },
         };
         let tool = Spawn {
@@ -187,77 +175,171 @@ mod tests {
             options,
             target: SpawnTarget::Tool {
                 call_id: "call".into(),
-                params: Some(json!({"x": 1})),
+                params: Some(json!({"private input": 1})),
             },
         };
-        let nodes = fold(vec![
-            Context::spawn(1, None, Some(model)),
-            Context::spawn(2, Some(1), Some(tool)),
-        ]);
-        let model = nodes[0].spawn().unwrap();
-        let tool = nodes[1].spawn().unwrap();
-        assert!(matches!(&model.target, SpawnTarget::Model { input, .. } if input.is_empty()));
-        assert!(matches!(
-            tool.target,
-            SpawnTarget::Tool { params: None, .. }
-        ));
-        for (spawn, name, id) in [(model, "model", "run"), (tool, "tool", "call")] {
-            assert_eq!(spawn.tool(), name);
-            assert_eq!(spawn.call_id(), Some(id));
-            assert!(spawn.is_detached());
-            assert!(!spawn.options.fork);
-            assert!(!spawn.options.approval);
+        let entries = vec![
+            Context::new(
+                1,
+                TurnId::generate(),
+                Kind::Spawn {
+                    parent: None,
+                    data: Some(model),
+                },
+            ),
+            Context::new(
+                2,
+                TurnId::generate(),
+                Kind::Spawn {
+                    parent: Some(1),
+                    data: Some(tool),
+                },
+            ),
+        ];
+        let log = serde_json::to_string(&entries).unwrap();
+        assert!(!log.contains("private input"));
+        for records in [entries, serde_json::from_str(&log).unwrap()] {
+            let nodes = fold(records);
+            let model = nodes[0].spawn().unwrap();
+            let tool = nodes[1].spawn().unwrap();
+            assert!(matches!(&model.target, SpawnTarget::Model { input, .. } if input.is_empty()));
+            assert!(matches!(
+                tool.target,
+                SpawnTarget::Tool { params: None, .. }
+            ));
+            for (spawn, name, id) in [(model, "model", "run"), (tool, "tool", "call")] {
+                assert_eq!(spawn.tool(), name);
+                assert_eq!(spawn.call_id(), Some(id));
+                assert!(spawn.is_detached());
+            }
         }
     }
 
     #[test]
-    fn a_result_in_the_next_task_cannot_answer_the_previous_tasks_call() {
-        let user = || Context::message(1, Message::new(Role::User, vec![]));
-        let call = |task: &Context| {
-            let mut entry = Context::message_with(
+    fn a_result_in_the_next_turn_cannot_answer_the_previous_turns_call() {
+        let call = |turn: &TurnId| {
+            Context::new(
                 1,
-                Message::new(
-                    Role::Assistant,
-                    vec![Content::new_tool_req("shared", "tool", None::<String>)],
+                turn.clone(),
+                Kind::message_with(
+                    Message::new(
+                        Role::Assistant,
+                        vec![Content::new_tool_req("shared", "tool", None::<String>)],
+                    ),
+                    StopReason::ToolCalls,
                 ),
-                StopReason::ToolCalls,
-            );
-            entry.parent_id = Some(task.id.clone());
-            entry
+            )
         };
-        let first = user();
-        let second = user();
-        let first_call = call(&first);
-        let second_call = call(&second);
-        let mut result = Context::message(
+        let first = TurnId::generate();
+        let second = TurnId::generate();
+        let result = Context::new(
             1,
-            Message::new(
+            second.clone(),
+            Kind::message(Message::new(
                 Role::Tool,
                 vec![Content::new_tool_result("shared", json!("done"))],
-            ),
+            )),
         );
-        result.parent_id = Some(second.id.clone());
-
         let nodes = fold(vec![
-            Context::spawn(1, None, None),
-            first.clone(),
-            first_call,
-            second.clone(),
-            second_call,
+            root(&first),
+            message(&first, Role::User),
+            call(&first),
+            message(&second, Role::User),
+            call(&second),
             result.clone(),
         ]);
         let history = nodes[0].contexts().entries();
         assert_eq!(history.len(), 6);
         assert_eq!(history[2].stop_reason(), Some(StopReason::Aborted));
-        assert_eq!(history[2].parent_id.as_deref(), Some(first.id.as_str()));
-        assert_eq!(history[3].id, second.id);
+        assert_eq!(history[2].turn_id, first);
+        assert_eq!(history[3].turn_id, second);
         assert_eq!(history[5].id, result.id);
         assert_eq!(nodes[0].phase(), Phase::Aborted);
         assert!(nodes[0].task_result().output.is_none());
     }
 
     #[test]
-    fn only_a_terminal_assistant_reply_finishes_a_task() {
+    fn only_an_accepted_message_can_close_an_incomplete_tool_batch() {
+        let turn = TurnId::generate();
+        let user = message(&turn, Role::User);
+        let request = Context::new(
+            1,
+            turn.clone(),
+            Kind::message_with(
+                Message::new(
+                    Role::Assistant,
+                    vec![Content::new_tool_req("call", "tool", None::<String>)],
+                ),
+                StopReason::ToolCalls,
+            ),
+        );
+        let result = Context::new(
+            1,
+            turn.clone(),
+            Kind::message(Message::new(
+                Role::Tool,
+                vec![Content::new_tool_result("call", json!("done"))],
+            )),
+        );
+        let mut wrong_origin = message(&TurnId::generate(), Role::User);
+        wrong_origin.by_turn = Some(TurnId::generate());
+        let mut entries = vec![
+            root(&turn),
+            user.clone(),
+            request,
+            user,
+            wrong_origin,
+            message(&TurnId::generate(), Role::Assistant),
+        ];
+        let mut complete = entries.clone();
+        complete.push(result.clone());
+        complete.push(message(&turn, Role::Assistant));
+        let nodes = fold(complete);
+        let history = nodes[0].current_turn();
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[2].id, result.id);
+
+        entries.push(message(&turn, Role::Assistant));
+        let nodes = fold(entries);
+        let history = nodes[0].current_turn();
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[2].stop_reason(), Some(StopReason::Aborted));
+        assert_eq!(
+            history[2].message_data().unwrap().content,
+            [Content::new_tool_result("call", json!("interrupted"))]
+        );
+        assert_eq!(nodes[0].phase(), Phase::Done);
+    }
+
+    #[test]
+    fn a_child_rejects_inputs_and_outputs_with_a_different_dispatch_turn() {
+        let dispatch = TurnId::generate();
+        let spawn = fork(2, 1, &dispatch);
+        let turn = spawn.turn_id.clone();
+        let child_message = |role, by_turn| {
+            let mut entry = message(&turn, role);
+            entry.node = 2;
+            entry.by_turn = by_turn;
+            entry
+        };
+        let user = child_message(Role::User, Some(dispatch.clone()));
+        let reply = child_message(Role::Assistant, Some(dispatch.clone()));
+        let nodes = fold(vec![
+            root(&dispatch),
+            message(&dispatch, Role::User),
+            spawn,
+            child_message(Role::User, None),
+            user.clone(),
+            child_message(Role::Assistant, None),
+            reply.clone(),
+        ]);
+        assert_eq!(nodes[1].by_turn(), Some(&dispatch));
+        assert_eq!(nodes[1].current_turn()[0].id, user.id);
+        assert_eq!(nodes[1].turn_output().unwrap().id, reply.id);
+    }
+
+    #[test]
+    fn only_a_terminal_assistant_reply_finishes_a_turn() {
         for (role, reason, phase) in [
             (Role::User, StopReason::End, Phase::Aborted),
             (Role::Assistant, StopReason::End, Phase::Done),
@@ -266,24 +348,32 @@ mod tests {
             (Role::Tool, StopReason::End, Phase::Aborted),
             (Role::Tool, StopReason::Aborted, Phase::Aborted),
         ] {
-            let user = Context::message(1, Message::new(Role::User, vec![]));
-            let mut last = Context::message_with(1, Message::new(role, vec![]), reason);
-            if !role.is_user() {
-                last.parent_id = Some(user.id.clone());
-            }
+            let turn = TurnId::generate();
+            let last = Context::new(
+                1,
+                if role.is_user() {
+                    TurnId::generate()
+                } else {
+                    turn.clone()
+                },
+                Kind::message_with(Message::new(role, vec![]), reason),
+            );
             let nodes = fold(vec![
-                Context::spawn(1, None, None),
-                user,
+                root(&turn),
+                message(&turn, Role::User),
                 last.clone(),
-                Context::prompt(1, Message::new(Role::System, vec![])).unwrap(),
-                Context::phase(1, Phase::Idle),
-                Context::fault(1, "trailing fault"),
+                message(&turn, Role::System),
+                Context::new(1, turn.clone(), Kind::Phase { to: Phase::Idle }),
+                Context::new(
+                    1,
+                    turn,
+                    Kind::Fault {
+                        error: "trailing fault".into(),
+                    },
+                ),
             ]);
             assert_eq!(nodes[0].phase(), phase, "{role:?} {reason:?}");
-            assert_eq!(
-                nodes[0].contexts().last_message(),
-                Some((last.message_data().unwrap(), reason))
-            );
+            assert_eq!(nodes[0].contexts().last_message().unwrap().id, last.id);
             assert!(nodes[0].delivered());
         }
     }

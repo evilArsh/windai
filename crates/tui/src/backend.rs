@@ -318,7 +318,7 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     use super::{Backend, Current, Request, Resource, SessionRow, Update};
-    use agent::context::{Context, Kind, ModelId};
+    use agent::context::{Context, Kind, ModelId, TurnId};
     use agent::log::Log;
     use ai::{Content, Message, Role};
     use serde_json::{Value, json};
@@ -347,22 +347,46 @@ mod tests {
                 path: path.clone(),
             })
         };
-        log.append(&Context::spawn(8, None, None)).unwrap();
-        log.append(&Context::message(
+        let root = TurnId::generate();
+        let child = TurnId::generate();
+        log.append(&Context::new(
             8,
-            Message::new(Role::System, vec![Content::new_text("x".repeat(100_000))]),
+            root.clone(),
+            Kind::Spawn {
+                parent: None,
+                data: None,
+            },
         ))
         .unwrap();
-        log.append(&Context::spawn(9, Some(8), None)).unwrap();
-        log.append(&Context::message(
+        log.append(&Context::new(
+            8,
+            root.clone(),
+            Kind::message(Message::new(
+                Role::System,
+                vec![Content::new_text("x".repeat(100_000))],
+            )),
+        ))
+        .unwrap();
+        log.append(&Context::new(
             9,
-            Message::new(Role::User, vec![Content::new_text("child")]),
+            child.clone(),
+            Kind::Spawn {
+                parent: Some(8),
+                data: None,
+            },
+        ))
+        .unwrap();
+        log.append(&Context::new(
+            9,
+            child,
+            Kind::message(Message::new(Role::User, vec![Content::new_text("child")])),
         ))
         .unwrap();
         assert!(row().title.is_none());
-        let mut input = Context::message(
+        let mut input = Context::new(
             8,
-            Message::new(
+            root.clone(),
+            Kind::message(Message::new(
                 Role::User,
                 vec![
                     Content::new_text("updated prompt"),
@@ -370,15 +394,16 @@ mod tests {
                     Content::new_text("  "),
                     Content::new_text(format!("  \n  {}\nsecond line", "文".repeat(100))),
                 ],
-            ),
+            )),
         );
         if let Kind::Message { prompt_parts, .. } = &mut input.data {
             *prompt_parts = Some(1);
         }
         log.append(&input).unwrap();
-        log.append(&Context::message(
+        log.append(&Context::new(
             8,
-            Message::new(Role::User, vec![Content::new_text("later")]),
+            TurnId::generate(),
+            Kind::message(Message::new(Role::User, vec![Content::new_text("later")])),
         ))
         .unwrap();
         assert_eq!(row().title, Some("文".repeat(80)));
@@ -592,8 +617,7 @@ mod tests {
                     s.view.root().is_some_and(|node| {
                         node.phase().is_done()
                             && node
-                                .contexts()
-                                .latest_reply(node.id())
+                                .latest_model_reply()
                                 .and_then(Context::model)
                                 .is_some_and(|id| id.source == source)
                     })
@@ -606,7 +630,8 @@ mod tests {
                         .root()
                         .unwrap()
                         .contexts()
-                        .last()
+                        .last_message()
+                        .and_then(Context::message_data)
                         .unwrap()
                         .clone()
                         .to_text(),
@@ -737,7 +762,7 @@ mod tests {
             let live = until(&mut rx, |s| s.view.live.get(&2).and_then(|stream| stream.blocks.get(&0))
                 .is_some_and(|b| b.content == Content::new_text("第一段"))).await;
             assert!(!live.view.live.contains_key(&1));
-            assert_eq!(live.view.root().unwrap().contexts().last().unwrap().clone().to_text(),"parent done");
+            assert_eq!(live.view.root().unwrap().contexts().last_message().and_then(Context::message_data).unwrap().clone().to_text(),"parent done");
             tx.send(Request::New).await.unwrap();
             let other = until(&mut rx, |s| s.id != id).await;
             tx.send(Request::Send("separate session".into())).await.unwrap();
@@ -757,8 +782,8 @@ mod tests {
             tx.send(Request::Resume(id.clone())).await.unwrap();
             let restored = until(&mut rx, |s| s.id == id).await;
             assert!(restored.view.live.is_empty());
-            assert_eq!(restored.view.node(2).unwrap().contexts().last().unwrap().clone().to_text(), "第一段结束");
-            assert_eq!(restored.view.root().unwrap().contexts().last().unwrap().clone().to_text(), "done");
+            assert_eq!(restored.view.node(2).unwrap().contexts().last_message().and_then(Context::message_data).unwrap().clone().to_text(), "第一段结束");
+            assert_eq!(restored.view.root().unwrap().contexts().last_message().and_then(Context::message_data).unwrap().clone().to_text(), "done");
             drop(tx);
             worker.await.unwrap();
         }).await.unwrap();

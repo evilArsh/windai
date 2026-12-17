@@ -2,7 +2,7 @@
 //!
 //! Logs are written to `~/.windai_test`:
 //!
-//! - `<file>` records every event, including Phase/Prompt/Fork
+//! - `<file>` records every event, including phase transitions and streaming deltas
 //! - `<stem>.session.jsonl` is the agent session log, holding only restorable events
 //!
 //! Environment variables:
@@ -67,7 +67,7 @@
 //! cargo test -p agent --test llm_jsonl -- --include-ignored --nocapture
 //! ```
 
-use agent::context::{Context, Kind};
+use agent::context::{Context, Kind, TurnId};
 use agent::handler::AgentHandle;
 use agent::log::{Log, fold};
 use agent::tree::{NodeId, Phase, Tree};
@@ -120,6 +120,7 @@ impl Config {
 struct FlowLog {
     file: File,
     kinds: BTreeSet<String>,
+    root_turns: Vec<TurnId>,
 }
 
 impl FlowLog {
@@ -132,6 +133,7 @@ impl FlowLog {
         Self {
             file,
             kinds: BTreeSet::new(),
+            root_turns: Vec::new(),
         }
     }
 
@@ -225,7 +227,7 @@ async fn a_real_llm_jsonl_test() {
     );
 
     println!("observed kinds: {:?}", flow.kinds);
-    for kind in ["prompt", "select", "phase", "fork"] {
+    for kind in ["prompt", "prompt_update", "message", "phase"] {
         assert!(
             flow.kinds.contains(kind),
             "the flow log has no {kind} event; adjust WIND_TEST_TASK if the model did not comply"
@@ -235,6 +237,22 @@ async fn a_real_llm_jsonl_test() {
     handle.shutdown();
     runner.await.expect("finish writing session records");
     let restored = Tree::restore(fold(Log::read(&session)), broadcast::channel(16).0);
+    let root = restored.node(node).unwrap();
+    assert_eq!(flow.root_turns.len(), 2);
+    assert_ne!(flow.root_turns[0], flow.root_turns[1]);
+    assert_eq!(root.turn_id(), &flow.root_turns[1]);
+    for id in &flow.root_turns {
+        let turn = root.contexts().turn(id);
+        assert!(turn.first().unwrap().message_data().unwrap().role.is_user());
+        assert!(
+            turn.last()
+                .unwrap()
+                .message_data()
+                .unwrap()
+                .role
+                .is_assistant()
+        );
+    }
     assert!(restored.is_quiescent(), "the restored session is quiescent");
     assert!(
         restored.nodes().all(|node| node.phase() == Phase::Done),
@@ -255,11 +273,22 @@ async fn drive(
         .enqueue(None, common::user(task))
         .await
         .expect("enqueue the user task");
+    let mut turn = None;
     loop {
         let context = events.recv().await.expect("receive a flow event");
         flow.append(&context);
+        if matches!(context.data, Kind::Spawn { parent: None, .. }) {
+            *root = Some(context.node);
+        }
+        if Some(context.node) == *root {
+            let id = turn.get_or_insert_with(|| {
+                flow.root_turns.push(context.turn_id.clone());
+                context.turn_id.clone()
+            });
+            assert_eq!(&context.turn_id, id);
+            assert_eq!(context.by_turn, None);
+        }
         match &context.data {
-            Kind::Spawn { parent: None, .. } => *root = Some(context.node),
             Kind::Message { data, .. } if data.role.is_assistant() => {
                 outputs.insert(context.node, data.clone());
             }

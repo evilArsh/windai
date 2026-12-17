@@ -4,9 +4,9 @@ use crate::tree::{NodeId, Phase, Spawn};
 use ai::{AdapterType, Content, Message, Model, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
-use std::mem;
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
 use tools::ToolDelta;
 
 pub type PromptSources = BTreeMap<String, [u8; 32]>;
@@ -27,6 +27,17 @@ impl From<&Model> for ModelId {
     }
 }
 
+/// Identifies one task on one node across all of its model requests
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TurnId(Arc<str>);
+
+impl TurnId {
+    pub fn generate() -> Self {
+        Self(nanoid::nanoid!().into())
+    }
+}
+
 /// A node event, optionally retained in the session log
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Context {
@@ -34,9 +45,10 @@ pub struct Context {
     pub node: NodeId,
     /// Unique identifier of the log entry
     pub id: String,
-    /// Id of the user message of the owning task
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_id: Option<String>,
+    pub turn_id: TurnId,
+    /// Parent turn that dispatched this turn, including background calls
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_turn: Option<TurnId>,
     /// Timestamp in milliseconds
     pub at: i64,
     #[serde(flatten)]
@@ -52,8 +64,6 @@ pub enum Kind {
         parent: Option<NodeId>,
         data: Option<Spawn>,
     },
-    /// The child inherits the parent context before upto, which is the last user message
-    Fork { from: NodeId, upto: String },
     /// One message
     Message {
         data: Message,
@@ -99,7 +109,51 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn from_prompt(data: Message) -> Option<Self> {
+    pub fn message_data(&self) -> Option<&Message> {
+        match self {
+            Kind::Message { data, .. }
+            | Kind::Prompt { data, .. }
+            | Kind::PromptUpdate { data } => Some(data),
+            _ => None,
+        }
+    }
+
+    pub fn message(data: Message) -> Self {
+        Self::message_with(data, StopReason::End)
+    }
+
+    pub fn message_with(data: Message, stop_reason: StopReason) -> Self {
+        if data.role.is_system() {
+            Self::Prompt {
+                data,
+                sources: None,
+            }
+        } else {
+            Self::Message {
+                data,
+                stop_reason,
+                updates: None,
+                model: None,
+                adapter: None,
+                prompt_parts: None,
+            }
+        }
+    }
+
+    pub(crate) fn interrupted_tool(call_id: &str, text: &str) -> Self {
+        Self::message_with(
+            Message::new(
+                Role::Tool,
+                vec![Content::new_tool_result(
+                    call_id,
+                    Value::String(text.into()),
+                )],
+            ),
+            StopReason::Aborted,
+        )
+    }
+
+    pub fn prompt(data: Message) -> Option<Self> {
         match data.role {
             Role::System => Some(Self::Prompt {
                 data,
@@ -130,97 +184,15 @@ impl StopReason {
 }
 
 impl Context {
-    pub(crate) fn new(node: NodeId, data: Kind) -> Self {
+    pub fn new(node: NodeId, turn_id: TurnId, data: Kind) -> Self {
         Self {
             node,
             id: nanoid::nanoid!(),
-            parent_id: None,
+            turn_id,
+            by_turn: None,
             at: chrono::Utc::now().timestamp_millis(),
             data,
         }
-    }
-
-    pub fn spawn(node: NodeId, parent: Option<NodeId>, spawn: Option<Spawn>) -> Self {
-        Self::new(
-            node,
-            Kind::Spawn {
-                parent,
-                data: spawn,
-            },
-        )
-    }
-
-    pub fn fork(node: NodeId, from: NodeId, upto: impl Into<String>) -> Self {
-        Self::new(
-            node,
-            Kind::Fork {
-                from,
-                upto: upto.into(),
-            },
-        )
-    }
-
-    pub fn message(node: NodeId, data: Message) -> Self {
-        Self::message_with(node, data, StopReason::End)
-    }
-
-    pub fn message_with(node: NodeId, data: Message, stop_reason: StopReason) -> Self {
-        if data.role.is_system() {
-            Self::new(
-                node,
-                Kind::Prompt {
-                    data,
-                    sources: None,
-                },
-            )
-        } else {
-            Self::new(
-                node,
-                Kind::Message {
-                    data,
-                    stop_reason,
-                    updates: None,
-                    model: None,
-                    adapter: None,
-                    prompt_parts: None,
-                },
-            )
-        }
-    }
-
-    pub(crate) fn interrupted_tool(&self, node: NodeId, call_id: &str, text: &str) -> Self {
-        let message = Message::new(
-            Role::Tool,
-            vec![Content::new_tool_result(
-                call_id,
-                Value::String(text.into()),
-            )],
-        );
-        let mut result = Self::message_with(node, message, StopReason::Aborted);
-        result.parent_id = self.parent_id.clone();
-        result
-    }
-
-    pub fn prompt(node: NodeId, data: Message) -> Option<Self> {
-        Kind::from_prompt(data).map(|kind| Self::new(node, kind))
-    }
-
-    pub fn approve(
-        node: NodeId,
-        call_id: impl Into<String>,
-        tool: impl Into<String>,
-        args: Value,
-        options: CallOptions,
-    ) -> Self {
-        Self::new(
-            node,
-            Kind::Approve {
-                call_id: call_id.into(),
-                tool: tool.into(),
-                args,
-                options,
-            },
-        )
     }
 
     pub fn has_prompt_sync(&self) -> bool {
@@ -236,29 +208,11 @@ impl Context {
         )
     }
 
-    pub fn phase(node: NodeId, to: Phase) -> Self {
-        Self::new(node, Kind::Phase { to })
-    }
-
-    pub fn delta(node: NodeId, delta: Vec<BlockDelta>) -> Self {
-        Self::new(node, Kind::Delta { delta })
-    }
-
-    pub fn fault(node: NodeId, error: impl Into<String>) -> Self {
-        Self::new(
-            node,
-            Kind::Fault {
-                error: error.into(),
-            },
-        )
-    }
-
     /// Whether it goes into the session log
     pub fn should_record(&self) -> bool {
         matches!(
             self.data,
             Kind::Spawn { .. }
-                | Kind::Fork { .. }
                 | Kind::Message { .. }
                 | Kind::Prompt { .. }
                 | Kind::PromptUpdate { .. }
@@ -271,32 +225,8 @@ impl Context {
         matches!(self.data, Kind::Message { .. } | Kind::Prompt { .. })
     }
 
-    fn into_request(mut self) -> Option<Self> {
-        match self.data {
-            Kind::Prompt { ref data, .. } if data.role.is_system() => self.parent_id = None,
-            Kind::Message {
-                ref data,
-                ref updates,
-                ..
-            } if !data.role.is_system()
-                && data.role.is_user() == self.parent_id.is_none()
-                && (data.role.is_user() || updates.is_none()) => {}
-            _ => return None,
-        }
-        Some(self)
-    }
-
-    pub fn is_message(&self) -> bool {
-        matches!(self.data, Kind::Message { .. })
-    }
-
     pub fn message_data(&self) -> Option<&Message> {
-        match &self.data {
-            Kind::Message { data, .. }
-            | Kind::Prompt { data, .. }
-            | Kind::PromptUpdate { data } => Some(data),
-            _ => None,
-        }
+        self.data.message_data()
     }
 
     pub fn model(&self) -> Option<&ModelId> {
@@ -304,6 +234,11 @@ impl Context {
             Kind::Message { model, .. } => model.as_ref(),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_terminal_reply(&self) -> bool {
+        matches!(&self.data, Kind::Message { data, stop_reason, .. }
+            if data.role.is_assistant() && *stop_reason != StopReason::ToolCalls)
     }
 
     pub fn stop_reason(&self) -> Option<StopReason> {
@@ -318,7 +253,12 @@ impl Context {
 #[derive(Clone, Default)]
 pub struct Contexts {
     entries: Vec<Context>,
-    marked: OnceLock<Vec<usize>>,
+    turns: HashMap<TurnId, Range<usize>>,
+    requests: HashMap<String, usize>,
+    tool_batch: Option<usize>,
+    last_message: Option<usize>,
+    latest_model_reply: Option<usize>,
+    marked: Vec<usize>,
 }
 
 impl Contexts {
@@ -334,56 +274,83 @@ impl Contexts {
         &self.entries
     }
 
-    // pub fn latest_reply(&self, node: NodeId) -> Option<&Context> {
-    //     self.entries
-    //         .iter()
-    //         .rev()
-    //         .find(|entry| entry.node == node && entry.model().is_some())
-    // }
+    /// First through last message of a turn, excluding its leading system prompts
+    pub fn turn(&self, id: &TurnId) -> &[Context] {
+        self.turns
+            .get(id)
+            .map_or(&[], |range| &self.entries[range.clone()])
+    }
+
+    pub fn tool_request(&self, id: &TurnId, call_id: &str) -> Option<&Context> {
+        let request = self.entries.get(*self.requests.get(call_id)?)?;
+        (&request.turn_id == id).then_some(request)
+    }
+
+    pub(crate) fn before_turn(&self, node: NodeId, id: &TurnId) -> Option<&[Context]> {
+        let start = self.turns.get(id)?.start;
+        let first = &self.entries[start];
+        (first.node == node && first.message_data()?.role.is_user()).then(|| &self.entries[..start])
+    }
+
+    pub fn last_message(&self) -> Option<&Context> {
+        self.entries.get(self.last_message?)
+    }
+
+    pub(crate) fn latest_model_reply(&self) -> Option<&Context> {
+        self.entries.get(self.latest_model_reply?)
+    }
 
     /// Markers are indexed only within the effective history, including inherited prefixes
     pub fn marked_entries(&self) -> impl DoubleEndedIterator<Item = &Context> {
-        self.marked
-            .get_or_init(|| {
-                self.entries
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, entry)| entry.has_prompt_sync().then_some(index))
-                    .collect()
-            })
-            .iter()
-            .map(|&index| &self.entries[index])
+        self.marked.iter().map(|&index| &self.entries[index])
     }
 
     pub fn push(&mut self, context: Context) -> bool {
-        let Some(context) = context.into_request() else {
-            return false;
-        };
-        if context.has_prompt_sync()
-            && let Some(marked) = self.marked.get_mut()
-        {
-            marked.push(self.entries.len());
+        let index = self.entries.len();
+        match &context.data {
+            Kind::Prompt { data, .. } if data.role.is_system() => {}
+            Kind::Message {
+                data,
+                updates,
+                model,
+                stop_reason,
+                ..
+            } if !data.role.is_system() && (data.role.is_user() || updates.is_none()) => {
+                let range = self
+                    .turns
+                    .entry(context.turn_id.clone())
+                    .or_insert(index..index);
+                if range.start < range.end
+                    && (data.role.is_user()
+                        || self.last_message != Some(range.end - 1)
+                        || self.entries[range.start].node != context.node)
+                {
+                    return false;
+                }
+                range.end = index + 1;
+                self.last_message = Some(index);
+                if data.role.is_assistant() && model.is_some() {
+                    self.latest_model_reply = Some(index);
+                }
+                if data.role.is_assistant() && *stop_reason == StopReason::ToolCalls {
+                    self.tool_batch = Some(index);
+                    for part in &data.content {
+                        if let Content::ToolCallReq { call_id, .. } = part {
+                            self.requests.insert(call_id.clone(), index);
+                        }
+                    }
+                } else if !data.role.is_tool() {
+                    self.tool_batch = None;
+                }
+            }
+            _ => return false,
+        }
+        if context.has_prompt_sync() {
+            self.marked.push(index);
         }
         self.entries.push(context);
         true
     }
-
-    // pub fn last(&self) -> Option<&Message> {
-    //     self.last_message().map(|(message, _)| message)
-    // }
-
-    // /// Last message and its stop reason
-    // pub fn last_message(&self) -> Option<(&Message, StopReason)> {
-    //     self.entries
-    //         .iter()
-    //         .rev()
-    //         .find_map(|context| match &context.data {
-    //             Kind::Message {
-    //                 data, stop_reason, ..
-    //             } => Some((data, *stop_reason)),
-    //             _ => None,
-    //         })
-    // }
 
     /// History projected for a model request
     pub fn messages(&self) -> Vec<Message> {
@@ -400,80 +367,80 @@ impl Contexts {
         }
     }
 
-    pub(crate) fn unanswered(&self) -> Vec<(&Context, usize, &str)> {
-        let mut missing = Vec::new();
-        let mut responses = HashMap::new();
-        for entry in self.entries.iter().rev() {
-            let Kind::Message { data, .. } = &entry.data else {
-                continue;
-            };
-            // every call of the previous task was delivered before the next task started
-            if data.role.is_user() {
-                break;
-            }
-            let Some(anchor) = &entry.parent_id else {
-                continue;
-            };
-            let before = missing.len();
-            for (index, part) in data.content.iter().enumerate().rev() {
-                match part {
-                    Content::ToolCallRes { call_id, .. } if data.role.is_tool() => {
-                        *responses.entry((anchor, call_id)).or_insert(0usize) += 1;
-                    }
-                    Content::ToolCallReq { call_id, .. } if data.role.is_assistant() => {
-                        match responses.get_mut(&(anchor, call_id)) {
-                            Some(count) if *count > 0 => *count -= 1,
-                            _ => missing.push((entry, index, call_id.as_str())),
-                        }
-                    }
-                    _ => (),
-                }
-            }
-            // this round adds no gap, so earlier rounds add none either
-            if data.role.is_assistant() && missing.len() == before {
-                break;
-            }
+    pub(crate) fn unanswered(&self, turn: &TurnId) -> Vec<(&Context, usize, &str)> {
+        let Some(index) = self.tool_batch else {
+            return vec![];
+        };
+        let request = &self.entries[index];
+        if request.turn_id != *turn {
+            return vec![];
         }
-        missing.reverse();
-        missing
+        let Kind::Message { data, .. } = &request.data else {
+            return vec![];
+        };
+        let responses: HashSet<_> = self.entries[index + 1..]
+            .iter()
+            .filter_map(Context::message_data)
+            .filter(|message| message.role.is_tool())
+            .flat_map(|message| &message.content)
+            .filter_map(|part| match part {
+                Content::ToolCallRes { call_id, .. } => Some(call_id),
+                _ => None,
+            })
+            .collect();
+        data.content
+            .iter()
+            .enumerate()
+            .filter_map(|(index, part)| match part {
+                Content::ToolCallReq { call_id, .. } if !responses.contains(call_id) => {
+                    Some((request, index, call_id.as_str()))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
-    pub(crate) fn backfill(&mut self) {
-        let mut missing = HashMap::<String, Vec<Context>>::new();
-        for (request, index, call_id) in self.unanswered() {
-            if let Some(anchor) = &request.parent_id {
-                let mut result = request.interrupted_tool(request.node, call_id, "interrupted");
-                result.id = format!("{}:{index}:interrupted", request.id);
-                result.at = request.at;
-                missing.entry(anchor.clone()).or_default().push(result);
-            }
+    pub(crate) fn backfill(&mut self, turn: &TurnId) {
+        if self.tool_batch.is_none() {
+            return;
         }
+        let missing: Vec<_> = self
+            .unanswered(turn)
+            .into_iter()
+            .map(|(request, index, call_id)| Context {
+                node: request.node,
+                turn_id: turn.clone(),
+                by_turn: request.by_turn.clone(),
+                id: format!("{}:{index}:interrupted", request.id),
+                at: request.at,
+                data: Kind::interrupted_tool(call_id, "interrupted"),
+            })
+            .collect();
+        self.tool_batch = None;
         if missing.is_empty() {
             return;
         }
-        self.marked.take();
-        // appended at the end of the owning task, keeping later rounds in order
-        for entry in mem::take(&mut self.entries).into_iter().rev() {
-            if let Some(results) = entry.parent_id.as_ref().and_then(|id| missing.remove(id)) {
-                self.entries.extend(results.into_iter().rev());
-            }
-            self.entries.push(entry);
-        }
-        self.entries.reverse();
+        let end = self.turns[turn].end;
+        // Prompts for the next turn may already follow the interrupted call
+        let prompts = self.entries.split_off(end);
+        self.marked
+            .truncate(self.marked.partition_point(|index| *index < end));
+        self.extend(missing);
+        self.extend(prompts);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Context, Contexts, Kind, StopReason};
+    use super::{Context, Contexts, Kind, StopReason, TurnId};
     use crate::tree::Phase;
     use ai::{Content, Message, Role};
     use serde_json::json;
 
     #[test]
-    fn message_records_default_to_end_and_omit_absent_fields() {
+    fn records_carry_a_turn_and_omit_absent_fields() {
         let user = json!({
-            "node": 3, "id": "task", "at": 17, "kind": "message",
+            "node": 3, "id": "input", "turn_id": "task", "at": 17, "kind": "message",
             "data": {
                 "role": "user", "content": [{"kind": "text", "content": "go"}],
                 "created_at": null, "usage": null
@@ -481,39 +448,39 @@ mod tests {
         });
         let entry: Context = serde_json::from_value(user.clone()).unwrap();
         assert_eq!(entry.stop_reason(), Some(StopReason::End));
-        assert_eq!(entry.parent_id, None);
-        assert_eq!(serde_json::to_value(entry).unwrap(), user);
+        assert_eq!(entry.by_turn, None);
+        assert_eq!(serde_json::to_value(&entry).unwrap(), user);
 
         let aborted = json!({
-            "node": 3, "id": "reply", "at": 18, "kind": "message",
-            "parent_id": "task", "stop_reason": "aborted",
+            "node": 4, "id": "reply", "at": 18, "kind": "message",
+            "turn_id": "child", "by_turn": "task", "stop_reason": "aborted",
             "data": {"role": "assistant", "content": [], "created_at": null, "usage": null}
         });
-        let entry: Context = serde_json::from_value(aborted.clone()).unwrap();
-        assert_eq!(entry.stop_reason(), Some(StopReason::Aborted));
-        assert_eq!(entry.parent_id.as_deref(), Some("task"));
-        assert_eq!(serde_json::to_value(entry).unwrap(), aborted);
+        let child: Context = serde_json::from_value(aborted.clone()).unwrap();
+        assert_eq!(child.stop_reason(), Some(StopReason::Aborted));
+        assert_eq!(child.by_turn, Some(entry.turn_id));
+        assert_eq!(serde_json::to_value(child).unwrap(), aborted);
     }
 
     #[test]
-    fn single_and_bulk_insertion_apply_the_same_request_projection() {
+    fn single_and_bulk_insertion_index_only_the_request_history() {
+        let turn = TurnId::generate();
+        let entry = |kind| Context::new(1, turn.clone(), kind);
         let system = Message::new(Role::System, vec![Content::new_text("system")]);
-        let prompt = Context::message(1, system.clone());
-        let user = Context::message(1, Message::new(Role::User, vec![Content::new_text("task")]));
-        let orphan = Context::message_with(
-            1,
+        let prompt = entry(Kind::message(system.clone()));
+        let user = entry(Kind::message(Message::new(
+            Role::User,
+            vec![Content::new_text("task")],
+        )));
+        let reply = entry(Kind::message_with(
             Message::new(Role::Assistant, vec![Content::new_text("end")]),
             StopReason::Aborted,
-        );
-        let reply = Context {
-            parent_id: Some(user.id.clone()),
-            ..orphan.clone()
-        };
+        ));
         let inputs = [
             prompt.clone(),
             user.clone(),
-            Context::prompt(1, user.message_data().unwrap().clone()).unwrap(),
-            orphan,
+            entry(Kind::prompt(user.message_data().unwrap().clone()).unwrap()),
+            user.clone(),
             reply.clone(),
         ];
         let mut single = Contexts::default();
@@ -525,12 +492,12 @@ mod tests {
         for history in [single, bulk] {
             let entries = history.entries();
             assert_eq!(entries.len(), 3);
-            assert_eq!(entries[0].id, prompt.id);
+            assert_eq!(history.before_turn(1, &turn).unwrap()[0].id, prompt.id);
+            assert!(history.before_turn(2, &turn).is_none());
             assert!(matches!(&entries[0].data, Kind::Prompt { data, .. } if data == &system));
-            assert!(entries[0].parent_id.is_none());
-            assert_eq!(entries[1].id, user.id);
-            assert_eq!(entries[2].id, reply.id);
-            assert_eq!(entries[2].parent_id, reply.parent_id);
+            assert_eq!(history.turn(&turn)[0].id, user.id);
+            assert_eq!(history.turn(&turn).len(), 2);
+            assert_eq!(history.last_message().unwrap().id, reply.id);
             assert_eq!(entries[2].stop_reason(), Some(StopReason::Aborted));
         }
     }
@@ -538,65 +505,90 @@ mod tests {
     #[test]
     fn record_filter_covers_structural_entries_messages_prompts_and_faults() {
         let user = Message::new(Role::User, vec![Content::new_text("task")]);
-        for entry in [
-            Context::spawn(2, Some(1), None),
-            Context::fork(2, 1, "task"),
-            Context::message(2, user.clone()),
-            Context::prompt(2, user).unwrap(),
-            Context::fault(2, "failed"),
+        let turn = TurnId::generate();
+        for kind in [
+            Kind::Spawn {
+                parent: Some(1),
+                data: None,
+            },
+            Kind::message(user.clone()),
+            Kind::prompt(user).unwrap(),
+            Kind::Fault {
+                error: "failed".into(),
+            },
         ] {
-            assert!(entry.should_record(), "{:?}", entry.data);
+            assert!(Context::new(2, turn.clone(), kind).should_record());
         }
-        for entry in [
-            Context::approve(2, "id", "tool", json!({}), Default::default()),
-            Context::phase(2, Phase::Done),
-            Context::delta(2, vec![]),
+        for kind in [
+            Kind::Approve {
+                call_id: "id".into(),
+                tool: "tool".into(),
+                args: json!({}),
+                options: Default::default(),
+            },
+            Kind::Phase { to: Phase::Done },
+            Kind::Delta { delta: vec![] },
+            Kind::ToolDelta {
+                call_id: "id".into(),
+                delta: vec![],
+            },
         ] {
-            assert!(!entry.should_record(), "{:?}", entry.data);
+            assert!(!Context::new(2, turn.clone(), kind).should_record());
         }
     }
 
     #[test]
-    fn backfill_preserves_call_order_and_uses_the_original_content_indices() {
+    fn backfill_preserves_turn_call_order_prompt_markers_and_content_indices() {
         let call = |id| Content::new_tool_req(id, "tool", None::<String>);
         let mut history = Contexts::default();
-        let user = Context::message(7, Message::new(Role::User, vec![Content::new_text("run")]));
-        let mut request = Context::message(
-            7,
-            Message::new(
-                Role::Assistant,
-                vec![
-                    Content::new_text("calls"),
-                    call("repeat"),
-                    call("repeat"),
-                    call("last"),
-                ],
-            ),
-        );
+        let turn = TurnId::generate();
+        let parent = TurnId::generate();
+        let entry = |data| {
+            let mut context = Context::new(7, turn.clone(), Kind::message(data));
+            context.by_turn = Some(parent.clone());
+            context
+        };
+        let user = entry(Message::new(Role::User, vec![Content::new_text("run")]));
+        let mut request = entry(Message::new(
+            Role::Assistant,
+            vec![
+                Content::new_text("calls"),
+                call("first"),
+                call("second"),
+                call("last"),
+            ],
+        ));
+        if let Kind::Message { stop_reason, .. } = &mut request.data {
+            *stop_reason = StopReason::ToolCalls;
+        }
         request.id = "request".into();
         request.at = 35;
-        request.parent_id = Some(user.id.clone());
-        let mut result = Context::message(
+        let result = entry(Message::new(
+            Role::Tool,
+            vec![Content::new_tool_result("second", json!(true))],
+        ));
+        let next = TurnId::generate();
+        let prompt = Context::new(
             7,
-            Message::new(
-                Role::Tool,
-                vec![Content::new_tool_result("repeat", json!(true))],
-            ),
+            next.clone(),
+            Kind::Prompt {
+                data: Message::new(Role::System, vec![]),
+                sources: Some(Default::default()),
+            },
         );
-        result.parent_id = Some(user.id.clone());
-        history.extend([user.clone(), request, result]);
-
-        history.backfill();
-        let repaired = &history.entries()[3..];
+        history.extend([user, request, result, prompt.clone()]);
+        history.backfill(&turn);
+        let repaired = &history.turn(&turn)[3..];
         assert_eq!(repaired.len(), 2);
         for (entry, (id, call_id)) in repaired.iter().zip([
-            ("request:1:interrupted", "repeat"),
+            ("request:1:interrupted", "first"),
             ("request:3:interrupted", "last"),
         ]) {
             assert_eq!(entry.id, id);
             assert_eq!(entry.node, 7);
             assert_eq!(entry.at, 35);
-            assert_eq!(entry.parent_id.as_deref(), Some(user.id.as_str()));
+            assert_eq!(entry.turn_id, turn);
+            assert_eq!(entry.by_turn.as_ref(), Some(&parent));
             assert_eq!(entry.stop_reason(), Some(StopReason::Aborted));
             assert_eq!(
                 entry.message_data(),
@@ -606,8 +598,18 @@ mod tests {
                 ))
             );
         }
+        assert_eq!(history.tool_request(&turn, "second").unwrap().id, "request");
+        assert!(history.tool_request(&next, "second").is_none());
+        assert_eq!(history.marked_entries().next().unwrap().id, prompt.id);
+        assert_eq!(history.last_message().unwrap().id, "request:3:interrupted");
         let once = serde_json::to_value(history.entries()).unwrap();
-        history.backfill();
+        history.backfill(&turn);
         assert_eq!(serde_json::to_value(history.entries()).unwrap(), once);
+        history.push(Context::new(
+            7,
+            next.clone(),
+            Kind::message(Message::new(Role::User, vec![])),
+        ));
+        assert_eq!(history.before_turn(7, &next).unwrap().len(), 6);
     }
 }

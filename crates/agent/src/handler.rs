@@ -236,7 +236,7 @@ impl Agent {
     }
 
     pub fn read_snapshot(path: &Path) -> Vec<Node> {
-        fold(Log::read(path))
+        fold(Log::iter(path))
     }
 
     pub fn start(options: AgentOptions) -> AgentHandle {
@@ -304,15 +304,6 @@ impl Agent {
     }
 
     fn record(&mut self, context: Context) -> Option<Event> {
-        debug_assert!(
-            !context.is_request_context()
-                || self.tree.node(context.node).is_some_and(|node| node
-                    .contexts()
-                    .entries()
-                    .iter()
-                    .any(|entry| entry.id == context.id)),
-            "record a request after adding it to the node"
-        );
         if !matches!(context.data, Kind::Fault { .. }) && !self.tree.restorable(context.node) {
             return None;
         }
@@ -322,8 +313,7 @@ impl Agent {
             return None;
         }
         Some(Event::RecordFailed {
-            node: context.node,
-            structural: matches!(context.data, Kind::Spawn { .. } | Kind::Fork { .. }),
+            record: context,
             error: error.to_string(),
         })
     }
@@ -473,7 +463,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_prompt_or_merged_anchor_only_requires_resync_after_recovery() {
+    async fn a_failed_prompt_or_user_record_only_requires_resync_after_recovery() {
         for role in [Role::System, Role::User] {
             let dir = tempfile::tempdir().expect("temp dir");
             let path = dir.path().join("session.jsonl");
@@ -598,14 +588,14 @@ mod tests {
         });
         agent.apply(task());
         let live = agent.tree.node(1).unwrap();
-        assert!(live.restorable());
+        assert!(agent.tree.restorable(live.id()));
         let live = live.contexts().entries();
         assert_eq!(live.len(), 6);
         let records = Log::read(&path);
         assert!(
             records
                 .iter()
-                .any(|r| r.id == live[3].id && r.parent_id.as_ref() == Some(&live[2].id))
+                .any(|r| r.id == live[3].id && r.turn_id == live[2].turn_id)
         );
         let nodes = fold(records);
         assert_eq!(nodes[0].phase(), Phase::Done);
@@ -632,14 +622,12 @@ mod tests {
         let job = agent.tree.node(1).unwrap().job().unwrap();
         agent.apply(Event::Completed {
             job,
-            result: Context::message(
-                1,
-                Message::new(
-                    Role::Assistant,
-                    ids.map(|id| Content::new_tool_req(id, "missing-tool", None::<String>))
-                        .to_vec(),
-                ),
-            ),
+            node: 1,
+            result: Kind::message(Message::new(
+                Role::Assistant,
+                ids.map(|id| Content::new_tool_req(id, "missing-tool", None::<String>))
+                    .to_vec(),
+            )),
             plan: Some(Plan {
                 steps: ids
                     .map(|id| {

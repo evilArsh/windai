@@ -1,7 +1,7 @@
 use super::{App, DOWN, Dialog, draw, key, line, mouse, present, running};
 use crate::backend::{Current, Stream, Update, View};
 use agent::block::Block;
-use agent::context::Context;
+use agent::context::{Context, Kind, TurnId};
 use agent::log::fold;
 use agent::tree::{Tree, event};
 use ai::{Content, Message, Role};
@@ -49,17 +49,15 @@ fn reasoning_is_independent_per_block_and_remains_open_when_the_stream_finishes(
     assert!(app.main.pane.doc.text().contains("思路延续"));
     tree.reduce(event::Event::Completed {
         job: 1,
-        result: Context::message(
-            1,
-            Message::new(
-                Role::Assistant,
-                vec![
-                    reasoning("思路延续至终值"),
-                    Content::new_text("正式回答"),
-                    reasoning("另一段思考"),
-                ],
-            ),
-        ),
+        node: 1,
+        result: Kind::message(Message::new(
+            Role::Assistant,
+            vec![
+                reasoning("思路延续至终值"),
+                Content::new_text("正式回答"),
+                reasoning("另一段思考"),
+            ],
+        )),
         plan: None,
     });
     present(&mut app, &tree, None);
@@ -100,13 +98,11 @@ fn child_popup_can_expand_streamed_reasoning_and_keep_it_across_reopening() {
     );
     tree.reduce(event::Event::Completed {
         job: 2,
-        result: Context::message(
-            2,
-            Message::new(
-                Role::Assistant,
-                vec![reasoning("子节点推理"), Content::new_text("结果")],
-            ),
-        ),
+        node: 2,
+        result: Kind::message(Message::new(
+            Role::Assistant,
+            vec![reasoning("子节点推理"), Content::new_text("结果")],
+        )),
         plan: None,
     });
     present(&mut app, &tree, None);
@@ -139,11 +135,30 @@ fn child_popup_can_expand_streamed_reasoning_and_keep_it_across_reopening() {
 
 #[test]
 fn restored_reasoning_starts_collapsed_and_toggling_never_changes_the_message() {
-    let user = Context::message(1, Message::new(Role::User, vec![Content::new_text("问题")]));
+    let turn = TurnId::generate();
+    let user = Context::new(
+        1,
+        turn.clone(),
+        Kind::message(Message::new(Role::User, vec![Content::new_text("问题")])),
+    );
     let content = vec![reasoning("已恢复的推理"), Content::new_text("结论")];
-    let mut assistant = Context::message(1, Message::new(Role::Assistant, content.clone()));
-    assistant.parent_id = Some(user.id.clone());
-    let nodes = Arc::new(fold(vec![Context::spawn(1, None, None), user, assistant]));
+    let assistant = Context::new(
+        1,
+        turn.clone(),
+        Kind::message(Message::new(Role::Assistant, content.clone())),
+    );
+    let nodes = Arc::new(fold(vec![
+        Context::new(
+            1,
+            turn,
+            Kind::Spawn {
+                parent: None,
+                data: None,
+            },
+        ),
+        user,
+        assistant,
+    ]));
     let mut app = App::default();
     app.update(Update::Current(Current {
         id: "restored".into(),
@@ -158,7 +173,15 @@ fn restored_reasoning_starts_collapsed_and_toggling_never_changes_the_message() 
     key(&mut app, KeyCode::F(5));
     draw(&mut app, 100, 24);
     assert!(app.main.pane.doc.text().contains("已恢复的推理"));
-    assert_eq!(nodes[0].contexts().last().unwrap().content, content);
+    assert_eq!(
+        nodes[0]
+            .contexts()
+            .last_message()
+            .and_then(Context::message_data)
+            .unwrap()
+            .content,
+        content
+    );
 }
 
 #[test]
@@ -174,16 +197,14 @@ fn toggling_one_reply_reuses_the_other_reasoning_headers_and_markdown() {
         }
         tree.reduce(event::Event::Completed {
             job,
-            result: Context::message(
-                1,
-                Message::new(
-                    Role::Assistant,
-                    vec![
-                        reasoning(&format!("推理 {job}")),
-                        Content::new_text("**正文**"),
-                    ],
-                ),
-            ),
+            node: 1,
+            result: Kind::message(Message::new(
+                Role::Assistant,
+                vec![
+                    reasoning(&format!("推理 {job}")),
+                    Content::new_text("**正文**"),
+                ],
+            )),
             plan: None,
         });
     }

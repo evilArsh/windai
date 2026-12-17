@@ -1,4 +1,4 @@
-use agent::context::{Context, Kind};
+use agent::context::{Context, Kind, TurnId};
 use agent::log::Log;
 use ai::{Content, Message, Role};
 use std::io::Write;
@@ -8,7 +8,11 @@ fn reader_continues_after_invalid_json_and_utf8() {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     writeln!(file, "{{broken").unwrap();
     file.write_all(b"\xff\n").unwrap();
-    let user = Context::message(1, Message::new(Role::User, vec![Content::new_text("task")]));
+    let user = Context::new(
+        1,
+        TurnId::generate(),
+        Kind::message(text(Role::User, "task")),
+    );
     serde_json::to_writer(&mut file, &user).unwrap();
     let records = Log::read(file.path());
     assert_eq!(records.len(), 1);
@@ -23,7 +27,7 @@ use agent::tools::{CallOptions, Mode};
 use agent::tree::event::{Effect, Event};
 use agent::tree::{NodeId, Outcome, Phase, Plan, Spawn, SpawnTarget, Step, TaskSnapshot, Tree};
 use serde_json::json;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use tokio::sync::broadcast;
 
 fn text(role: Role, value: &str) -> Message {
@@ -70,11 +74,7 @@ impl Session {
                         && !matches!(context.data, Kind::Fault { .. })
                     {
                         failures.push_back(Event::RecordFailed {
-                            node: context.node,
-                            structural: matches!(
-                                context.data,
-                                Kind::Spawn { .. } | Kind::Fork { .. }
-                            ),
+                            record: context,
                             error: error.to_string(),
                         });
                     }
@@ -104,14 +104,15 @@ impl Session {
         let job = self.tree.node(node).unwrap().job().unwrap();
         self.apply(Event::Completed {
             job,
-            result: Context::message(node, result),
+            node,
+            result: Kind::message(result),
             plan,
         });
     }
     fn call(&mut self, spawn: Spawn) {
         self.complete(
             1,
-            tool_requests(&["call"]),
+            tool_requests(&[spawn.call_id().unwrap()]),
             Some(Plan {
                 steps: vec![Step::Spawn(spawn)],
             }),
@@ -122,22 +123,17 @@ impl Session {
     }
     fn verify_restore(&self) {
         let records = self.records();
-        let mut anchors = HashSet::new();
+        let mut turns = HashMap::new();
         for entry in &records {
-            match &entry.data {
-                Kind::Message { data, .. } if data.role.is_user() => {
-                    assert!(entry.parent_id.is_none());
-                    anchors.insert(entry.id.clone());
-                }
-                Kind::Message { .. } => {
-                    assert!(anchors.contains(entry.parent_id.as_ref().unwrap()))
-                }
-                Kind::Spawn {
-                    data: Some(spawn), ..
-                } if spawn.is_call() || spawn.options.approval => {
-                    assert!(anchors.contains(entry.parent_id.as_ref().unwrap()))
-                }
-                _ => assert!(entry.parent_id.is_none()),
+            let owner = (entry.node, entry.by_turn.as_ref());
+            let first = turns.entry(&entry.turn_id).or_insert(owner);
+            assert_eq!(*first, owner);
+            if let Some(parent) = &entry.by_turn {
+                assert_eq!(
+                    self.tree.node(entry.node).unwrap().parent(),
+                    Some(turns[parent].0)
+                );
+                assert_ne!(parent, &entry.turn_id);
             }
         }
         let restored = Tree::restore(fold(records), broadcast::channel(2).0);
@@ -149,10 +145,12 @@ impl Session {
             assert_eq!(node.outcome(), live.outcome());
             assert_eq!(node.created_at(), live.created_at());
             assert_eq!(node.task_result().output, live.task_result().output);
-            assert_eq!(node.anchor(), live.anchor());
+            assert_eq!(node.turn_id(), live.turn_id());
+            assert_eq!(node.by_turn(), live.by_turn());
+            assert!(node.waiting_children().is_empty());
             assert_eq!(node.children(), live.children());
             assert!(
-                node.restorable()
+                restored.restorable(node.id())
                     && node.delivered()
                     && node.pending().is_empty()
                     && node.job().is_none()
@@ -248,7 +246,7 @@ fn run_tool_chain(s: &mut Session) {
     s.enqueue("first");
     s.complete(1, text(Role::Assistant, "answer"), None);
     s.enqueue("second");
-    let anchor = s.tree.node(1).unwrap().anchor().unwrap().to_owned();
+    let turn = s.tree.node(1).unwrap().turn_id().clone();
     s.call(tool(false, true));
     let child = s.tree.node(2).unwrap();
     assert_eq!(child.contexts().len(), 2);
@@ -265,25 +263,19 @@ fn run_tool_chain(s: &mut Session) {
     let root = s.tree.node(1).unwrap();
     assert_eq!(root.pending().len(), 2);
     assert_eq!(
-        root.contexts().last().unwrap().content,
+        root.contexts()
+            .last_message()
+            .and_then(Context::message_data)
+            .unwrap()
+            .content,
         [Content::new_tool_result("call", json!({"n": 3}))]
     );
-    assert_eq!(
-        root.contexts().entries().last().unwrap().parent_id.as_ref(),
-        Some(&anchor)
-    );
-    assert_eq!(
-        s.tree
-            .node(2)
-            .unwrap()
-            .contexts()
-            .entries()
-            .last()
-            .unwrap()
-            .parent_id
-            .as_ref(),
-        Some(&anchor)
-    );
+    assert_eq!(root.turn_id(), &turn);
+    let child = s.tree.node(2).unwrap();
+    let output = child.turn_output().unwrap();
+    assert_eq!(output.by_turn.as_ref(), Some(&turn));
+    assert_eq!(&output.turn_id, child.turn_id());
+    assert_ne!(output.turn_id, turn);
     s.complete(1, text(Role::Assistant, "finished"), None);
     let root = s.tree.node(1).unwrap();
     assert_eq!(
@@ -320,20 +312,28 @@ fn tool_continuation_and_fork_survive_restart_and_writer_failures() {
 }
 
 #[test]
-fn detached_delivery_opens_a_new_task_and_preserves_the_original_tool_anchor() {
+fn detached_delivery_opens_a_new_task_and_preserves_the_original_tool_turn() {
     let mut s = Session::new();
     s.enqueue("first");
-    let original = s.tree.node(1).unwrap().anchor().unwrap().to_owned();
+    let original = s.tree.node(1).unwrap().turn_id().clone();
     s.call(tool(true, false));
     s.complete(1, text(Role::Assistant, "background started"), None);
     s.enqueue("second");
     s.enqueue("third");
     s.complete(2, text(Role::Assistant, "result"), None);
     let output = s.tree.node(2).unwrap().contexts().entries().last().unwrap();
-    assert_eq!(output.parent_id.as_ref(), Some(&original));
+    assert_eq!(output.by_turn.as_ref(), Some(&original));
+    assert_ne!(output.turn_id, original);
     s.complete(1, text(Role::Assistant, "second done"), None);
     assert_eq!(
-        s.tree.node(1).unwrap().contexts().last().unwrap().content,
+        s.tree
+            .node(1)
+            .unwrap()
+            .contexts()
+            .last_message()
+            .and_then(Context::message_data)
+            .unwrap()
+            .content,
         [Content::new_text("third"), Content::new_text("result")]
     );
     s.complete(1, text(Role::Assistant, "last"), None);
@@ -344,7 +344,7 @@ fn detached_delivery_opens_a_new_task_and_preserves_the_original_tool_anchor() {
 fn a_late_background_result_reopens_the_parent_after_its_sync_call_finishes() {
     let mut s = Session::new();
     s.enqueue("task");
-    let original = s.tree.node(1).unwrap().anchor().unwrap().to_owned();
+    let original = s.tree.node(1).unwrap().turn_id().clone();
     let background = model_call(
         "background",
         "background work",
@@ -363,12 +363,21 @@ fn a_late_background_result_reopens_the_parent_after_its_sync_call_finishes() {
     let root = s.tree.node(1).unwrap();
     assert_eq!(root.phase(), Phase::Awaiting);
     assert_eq!(root.job(), None);
-    assert!(matches!(root.contexts().last().unwrap().content.as_slice(),
-        [Content::ToolCallRes { call_id, .. }] if call_id == "background"));
+    assert!(
+        matches!(root.contexts().last_message().and_then(Context::message_data).unwrap().content.as_slice(),
+        [Content::ToolCallRes { call_id, .. }] if call_id == "background")
+    );
 
     s.complete(3, text(Role::Assistant, "sync done"), None);
     assert_eq!(
-        s.tree.node(1).unwrap().contexts().last().unwrap().content,
+        s.tree
+            .node(1)
+            .unwrap()
+            .contexts()
+            .last_message()
+            .and_then(Context::message_data)
+            .unwrap()
+            .content,
         [Content::new_tool_result("call", json!("sync done"))]
     );
     s.complete(1, text(Role::Assistant, "sync summarized"), None);
@@ -379,10 +388,13 @@ fn a_late_background_result_reopens_the_parent_after_its_sync_call_finishes() {
     let root = s.tree.node(1).unwrap();
     assert_eq!(root.phase(), Phase::Running);
     assert_eq!(
-        root.contexts().last(),
+        root.contexts()
+            .last_message()
+            .and_then(Context::message_data),
         Some(&text(Role::User, "background done"))
     );
-    assert_ne!(root.anchor().unwrap(), original);
+    assert_ne!(root.turn_id(), &original);
+    assert!(root.by_turn().is_none());
     assert!(!s.tree.is_quiescent());
     s.complete(1, text(Role::Assistant, "final"), None);
     assert!(s.tree.is_quiescent());
@@ -396,7 +408,7 @@ fn a_reopened_model_fork_keeps_its_history_and_delivers_only_once() {
     s.complete(1, text(Role::Assistant, "previous answer"), None);
     s.enqueue("delegate");
     s.call(model_call(
-        "call",
+        "delegated",
         "child task",
         CallOptions {
             fork: true,
@@ -425,6 +437,16 @@ fn a_reopened_model_fork_keeps_its_history_and_delivers_only_once() {
         node: Some(2),
         input: text(Role::User, "revisit"),
     });
+    let child = s.tree.node(2).unwrap();
+    assert_eq!(child.current_turn().len(), 1);
+    assert_eq!(child.by_turn(), None);
+    assert!(child.turn_output().is_none());
+    assert!(child.current_turn().iter().all(|e| e.by_turn.is_none()));
+    let root = s.tree.node(1).unwrap();
+    assert_eq!(root.children(), &[2, 3]);
+    assert_eq!(root.waiting_children(), &[3]);
+    let status = serde_json::to_value(root).unwrap();
+    assert_eq!(status["waiting_for"]["node_ids"], json!([3]));
     s.complete(2, text(Role::Assistant, "second child answer"), None);
     let root = s.tree.node(1).unwrap();
     assert_eq!(root.phase(), Phase::Awaiting);
@@ -437,7 +459,7 @@ fn a_reopened_model_fork_keeps_its_history_and_delivers_only_once() {
 }
 
 #[test]
-fn model_result_uses_the_parent_anchor_on_delivery() {
+fn model_result_uses_the_parent_turn_on_delivery() {
     let mut s = Session::new();
     s.enqueue("parent");
     s.call(model_call(
@@ -452,14 +474,22 @@ fn model_result_uses_the_parent_anchor_on_delivery() {
     s.complete(2, text(Role::User, "recognized"), None);
     for node in s.tree.nodes() {
         let entry = node.contexts().entries().last().unwrap();
-        assert_eq!(entry.parent_id.as_deref(), node.anchor());
+        assert_eq!(&entry.turn_id, node.turn_id());
+        assert_eq!(entry.by_turn.as_ref(), node.by_turn());
     }
     assert_ne!(
-        s.tree.node(1).unwrap().anchor(),
-        s.tree.node(2).unwrap().anchor()
+        s.tree.node(1).unwrap().turn_id(),
+        s.tree.node(2).unwrap().turn_id()
     );
     assert_eq!(
-        s.tree.node(1).unwrap().contexts().last().unwrap().content,
+        s.tree
+            .node(1)
+            .unwrap()
+            .contexts()
+            .last_message()
+            .and_then(Context::message_data)
+            .unwrap()
+            .content,
         [Content::new_tool_result("call", json!("recognized"))]
     );
     s.complete(1, text(Role::Assistant, "done"), None);
@@ -483,101 +513,144 @@ fn abort_restores_the_recorded_tool_and_assistant_messages() {
     s.verify_restore();
 }
 
-#[test]
-fn aborted_user_anchors_later_messages_and_orphans_do_not_change_the_phase() {
-    let mut user = Context::message_with(1, text(Role::User, "task"), StopReason::Aborted);
-    user.parent_id = Some("stale".into());
-    let mut answer = Context::message(1, text(Role::Assistant, "done"));
-    answer.parent_id = Some(user.id.clone());
-    let orphan = Context::message_with(
+fn root_spawn(turn: &TurnId) -> Context {
+    Context::new(
         1,
-        text(Role::Assistant, "missing parent"),
-        StopReason::Aborted,
+        turn.clone(),
+        Kind::Spawn {
+            parent: None,
+            data: None,
+        },
+    )
+}
+
+#[test]
+fn recovery_rejects_unrelated_messages_and_repeated_terminal_outputs() {
+    let turn = TurnId::generate();
+    let user = Context::new(
+        1,
+        turn.clone(),
+        Kind::message_with(text(Role::User, "task"), StopReason::Aborted),
     );
-    let mut dangling = orphan.clone();
-    dangling.parent_id = Some("unknown".into());
+    let answer = Context::new(
+        1,
+        turn.clone(),
+        Kind::message(text(Role::Assistant, "done")),
+    );
+    let orphan = Context::new(
+        1,
+        TurnId::generate(),
+        Kind::message_with(text(Role::Assistant, "missing parent"), StopReason::Aborted),
+    );
+    let late = Context::new(
+        1,
+        turn.clone(),
+        Kind::message_with(text(Role::Assistant, "late"), StopReason::Failed),
+    );
     let ids = [user.id.clone(), answer.id.clone()];
-    let nodes = fold(vec![
-        Context::spawn(1, None, None),
-        user,
-        answer,
-        orphan,
-        dangling,
-    ]);
+    let nodes = fold(vec![root_spawn(&turn), user, orphan, answer, late]);
     let entries = nodes[0].contexts().entries();
     assert_eq!(
         entries.iter().map(|entry| &entry.id).collect::<Vec<_>>(),
         ids.iter().collect::<Vec<_>>()
     );
-    assert_eq!(nodes[0].anchor(), Some(ids[0].as_str()));
+    assert_eq!(nodes[0].turn_id(), &turn);
     assert_eq!(nodes[0].phase(), Phase::Done);
 }
 
 #[test]
-fn system_entries_recover_as_independent_prompts_without_a_user_anchor() {
-    let message = text(Role::System, "system message");
-    let system = Context::message(1, message.clone());
-    assert!(matches!(system.data, Kind::Prompt { .. }));
-    let mut prompt = Context::prompt(1, text(Role::System, "system prompt")).unwrap();
-    prompt.parent_id = Some("unknown".into());
-    let mut reply = Context::message(1, text(Role::Assistant, "orphan"));
-    reply.parent_id = Some(system.id.clone());
-    let nodes = fold(vec![Context::spawn(1, None, None), system, prompt, reply]);
-    let root = &nodes[0];
-    assert_eq!(
-        root.contexts().messages(),
-        [message, text(Role::System, "system prompt")]
+fn system_prompts_do_not_start_a_model_turn() {
+    let turn = TurnId::generate();
+    let system = Context::new(
+        1,
+        turn.clone(),
+        Kind::message(text(Role::System, "system message")),
     );
+    let prompt = Context::new(
+        1,
+        TurnId::generate(),
+        Kind::prompt(text(Role::System, "system prompt")).unwrap(),
+    );
+    let reply = Context::new(
+        1,
+        turn.clone(),
+        Kind::message(text(Role::Assistant, "orphan")),
+    );
+    let nodes = fold(vec![root_spawn(&turn), system, prompt, reply]);
+    let root = &nodes[0];
+    assert_eq!(root.contexts().len(), 2);
     assert!(
         root.contexts()
             .entries()
             .iter()
-            .all(|entry| matches!(entry.data, Kind::Prompt { .. }) && entry.parent_id.is_none())
+            .all(|entry| matches!(entry.data, Kind::Prompt { .. }))
     );
-    assert!(root.anchor().is_none());
-    assert!(root.phase().is_aborted());
+    assert!(root.current_turn().is_empty());
+    assert_eq!(root.phase(), Phase::Aborted);
 }
 
 #[test]
-fn recovery_only_accepts_anchors_already_seen_in_user_messages() {
-    let prompt = Context::prompt(1, text(Role::User, "prefix")).unwrap();
-    let user = Context::message(1, text(Role::User, "task"));
-    let mut child = Context::spawn(2, Some(1), None);
-    child.parent_id = Some(user.id.clone());
-    let response = |id: &str| {
-        let mut entry = Context::message(2, text(Role::Assistant, "response"));
-        entry.parent_id = Some(id.into());
-        entry
+fn a_parent_turn_cannot_authorize_messages_on_another_node() {
+    let parent = TurnId::generate();
+    let child = TurnId::generate();
+    let prompt = Context::new(
+        1,
+        parent.clone(),
+        Kind::prompt(text(Role::User, "prefix")).unwrap(),
+    );
+    let user = Context::new(1, parent.clone(), Kind::message(text(Role::User, "task")));
+    let spawn = Context::new(
+        2,
+        child.clone(),
+        Kind::Spawn {
+            parent: Some(1),
+            data: None,
+        },
+    );
+    let response = |turn: &TurnId| {
+        Context::new(
+            2,
+            turn.clone(),
+            Kind::message(text(Role::Assistant, "response")),
+        )
     };
     let nodes = fold(vec![
-        Context::spawn(3, Some(1), None),
-        Context::spawn(1, None, None),
-        child,
+        Context::new(
+            3,
+            TurnId::generate(),
+            Kind::Spawn {
+                parent: Some(1),
+                data: None,
+            },
+        ),
+        root_spawn(&parent),
+        spawn,
         prompt.clone(),
-        response(&prompt.id),
-        response(&user.id),
-        user.clone(),
-        response(&user.id),
+        response(&parent),
+        user,
+        response(&parent),
+        response(&child),
+        Context::new(2, child.clone(), Kind::message(text(Role::User, "own"))),
+        response(&parent),
+        response(&child),
     ]);
     assert_eq!(nodes.len(), 2);
     assert_eq!(nodes[0].contexts().len(), 1);
-    assert!(nodes[1].anchor().is_none());
     assert_eq!(
         nodes[1].contexts().messages(),
-        [text(Role::Assistant, "response")]
+        [text(Role::User, "own"), text(Role::Assistant, "response")]
     );
     assert_eq!(nodes[1].phase(), Phase::Done);
     let mut projection = Contexts::default();
     assert!(!projection.push(prompt));
-    assert!(!projection.push(Context::message(1, text(Role::Assistant, "unanchored"))));
-    assert!(Context::prompt(1, text(Role::Tool, "invalid")).is_none());
+    assert!(Kind::prompt(text(Role::Tool, "invalid")).is_none());
 }
 
 #[test]
 fn appending_after_a_truncated_tail_preserves_the_next_record() {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(b"{\"node\":").unwrap();
-    let record = Context::spawn(1, None, None);
+    let record = root_spawn(&TurnId::generate());
     Log::open(file.path()).append(&record).unwrap();
     let records = Log::read(file.path());
     assert_eq!(records.len(), 1);
@@ -612,10 +685,10 @@ fn cancelling_only_the_tool_preserves_the_parents_completed_continuation() {
 }
 
 #[test]
-fn delayed_approval_keeps_the_detached_tools_original_anchor() {
+fn delayed_approval_keeps_the_detached_tools_original_turn() {
     let mut s = Session::new();
     s.enqueue("first");
-    let original = s.tree.node(1).unwrap().anchor().unwrap().to_owned();
+    let original = s.tree.node(1).unwrap().turn_id().clone();
     let mut spawn = tool(true, false);
     spawn.options.approval = true;
     s.call(spawn);
@@ -626,7 +699,7 @@ fn delayed_approval_keeps_the_detached_tools_original_anchor() {
         call_id: "call".into(),
     });
     let restored = fold(s.records());
-    assert_eq!(restored[1].anchor(), Some(original.as_str()));
+    assert_eq!(restored[1].by_turn(), Some(&original));
     assert!(restored[1].contexts().is_empty());
     s.complete(2, text(Role::Assistant, "result"), None);
     s.complete(1, text(Role::Assistant, "second done"), None);
@@ -668,7 +741,8 @@ fn late_job_events_are_ignored_while_the_next_task_is_running() {
     });
     s.apply(Event::Completed {
         job: old_job,
-        result: Context::message(1, text(Role::Assistant, "late answer")),
+        node: 1,
+        result: Kind::message(text(Role::Assistant, "late answer")),
         plan: None,
     });
     assert!(matches!(
@@ -828,9 +902,9 @@ fn recovery_matches_each_tool_result_to_one_earlier_call() {
     s.call(tool(false, false));
     let nodes = fold(s.records());
     let last = nodes[0].contexts().last_message().unwrap();
-    assert_eq!(last.1, StopReason::Aborted);
+    assert_eq!(last.stop_reason(), Some(StopReason::Aborted));
     assert_eq!(
-        last.0.content,
+        last.message_data().unwrap().content,
         [Content::new_tool_result("call", json!("interrupted"))]
     );
 }
@@ -876,11 +950,10 @@ fn a_failed_fork_suppresses_only_its_branch_and_still_reports_faults() {
     let fork = s
         .records()
         .into_iter()
-        .find(|e| matches!(e.data, Kind::Fork { .. }))
+        .find(|e| matches!(&e.data, Kind::Spawn { data: Some(spawn), .. } if spawn.options.fork))
         .unwrap();
     s.apply(Event::RecordFailed {
-        node: fork.node,
-        structural: true,
+        record: fork,
         error: "write failed".into(),
     });
     let start = s.records().len();
@@ -1021,15 +1094,12 @@ fn denied_or_aborted_model_input_never_reaches_a_later_job() {
             }
         });
         assert!(s.tree.node(2).expect("closed").job().is_none());
-        assert!(
-            !s.records()
-                .iter()
-                .any(|event| event.node == 2 && matches!(event.data, Kind::Fork { .. }))
-        );
+        assert!(!s.records().iter().any(|event| event.node == 2
+            && matches!(&event.data, Kind::Spawn { data: Some(spawn), .. } if spawn.options.fork)));
         let mut restored = Tree::restore(fold(s.records()), broadcast::channel(16).0);
         assert_eq!(
-            restored.node(2).unwrap().anchor(),
-            s.tree.node(2).unwrap().anchor()
+            restored.node(2).unwrap().turn_id(),
+            s.tree.node(2).unwrap().turn_id()
         );
         for tree in [&mut s.tree, &mut restored] {
             let denied = tree.node(2).unwrap();
@@ -1099,25 +1169,227 @@ fn log_iterator_preserves_the_boundary_between_updates_and_user_input() {
 
 #[test]
 fn task_status_uses_local_timestamps_and_ignores_late_records_for_an_older_task() {
-    let mut spawn = Context::spawn(1, None, None);
+    let first_turn = TurnId::generate();
+    let mut spawn = root_spawn(&first_turn);
     spawn.at = 10;
-    let first = Context::message(1, text(Role::User, "first"));
-    let mut second = Context::message(1, text(Role::User, "second"));
+    let first = Context::new(
+        1,
+        first_turn.clone(),
+        Kind::message(text(Role::User, "first")),
+    );
+    let mut second = Context::new(
+        1,
+        TurnId::generate(),
+        Kind::message(text(Role::User, "second")),
+    );
     second.at = 80;
-    let mut answer = Context::message(1, text(Role::Assistant, "second answer"));
-    answer.parent_id = Some(second.id.clone());
+    let mut answer = Context::new(
+        1,
+        second.turn_id.clone(),
+        Kind::message(text(Role::Assistant, "second answer")),
+    );
     answer.at = 100;
-    let mut stale =
-        Context::message_with(1, text(Role::Assistant, "first failed"), StopReason::Failed);
-    stale.parent_id = Some(first.id.clone());
+    let mut stale = Context::new(
+        1,
+        first_turn,
+        Kind::message_with(text(Role::Assistant, "first failed"), StopReason::Failed),
+    );
     stale.at = 120;
     let snapshot = TaskSnapshot::new(fold(vec![spawn, first, second, answer, stale]));
     let node = snapshot.node(1).unwrap();
-    let status = snapshot.status(node);
+    let status = serde_json::to_value(node).unwrap();
+    assert_eq!(node.contexts().len(), 3);
     assert_eq!(node.created_at(), 10);
-    assert_eq!(status.started_at_ms, 80);
-    assert_eq!(status.finished_at_ms, Some(100));
-    assert_eq!(status.elapsed_ms, 20);
-    assert_eq!(status.outcome, Some(Outcome::Succeeded));
+    assert_eq!(status["created_at"], 10);
+    assert_eq!(status["turn_id"], json!(node.turn_id()));
+    assert_eq!(status["started_at_ms"], 80);
+    assert_eq!(status["finished_at_ms"], 100);
+    assert_eq!(status["elapsed_ms"], 20);
+    assert_eq!(status["outcome"], "succeeded");
     assert_eq!(node.task_result().output, Some(json!("second answer")));
+}
+
+#[test]
+fn delayed_background_fork_keeps_the_dispatch_turn_and_its_prompt_boundary() {
+    let mut s = Session::new();
+    s.enqueue("history");
+    s.complete(1, text(Role::Assistant, "previous"), None);
+    s.prompt(Role::System, "inherited");
+    s.prompt(Role::User, "only parent");
+    s.enqueue("dispatch");
+    let dispatch = s.tree.node(1).unwrap().turn_id().clone();
+    s.call(model_call(
+        "call",
+        "child input",
+        CallOptions {
+            mode: Mode::Background,
+            approval: true,
+            fork: true,
+        },
+    ));
+    let child = s.tree.node(2).unwrap();
+    let delegated = child.turn_id().clone();
+    assert_ne!(dispatch, delegated);
+    assert_eq!(child.by_turn(), Some(&dispatch));
+    assert!(child.current_turn().is_empty());
+    assert!(child.turn_output().is_none());
+    let status = serde_json::to_value(child).unwrap();
+    assert_eq!(status["by_turn"], json!(dispatch));
+    assert_eq!(status["turn_id"], json!(delegated));
+    assert_eq!(status["waiting_for"]["reason"], "approval");
+    assert!(status.get("contexts").is_none() && status.get("pending").is_none());
+    assert!(!status.to_string().contains("child input"));
+    assert!(!status.to_string().contains("previous"));
+    assert!(s.records().iter().all(|entry| entry.node == 1));
+    s.complete(1, text(Role::Assistant, "started"), None);
+    s.enqueue("while waiting");
+    let other = s.tree.node(1).unwrap().turn_id().clone();
+    s.apply(Event::Approve {
+        node: 2,
+        call_id: "call".into(),
+    });
+    let child = s.tree.node(2).unwrap();
+    assert_eq!(child.turn_id(), &delegated);
+    assert_eq!(child.by_turn(), Some(&dispatch));
+    assert_eq!(
+        child.contexts().messages(),
+        [
+            text(Role::User, "history"),
+            text(Role::Assistant, "previous"),
+            text(Role::System, "inherited"),
+            text(Role::User, "child input"),
+        ]
+    );
+    assert_eq!(child.contexts().entries()[2].turn_id, dispatch);
+    assert_eq!(child.current_turn().len(), 1);
+    s.complete(2, text(Role::Assistant, "child done"), None);
+    s.complete(1, text(Role::Assistant, "next"), None);
+    let root = s.tree.node(1).unwrap();
+    assert_ne!(root.turn_id(), &dispatch);
+    assert_ne!(root.turn_id(), &other);
+    assert!(root.by_turn().is_none());
+    assert_eq!(
+        root.current_turn()[0].message_data(),
+        Some(&text(Role::User, "child done"))
+    );
+    s.complete(1, text(Role::Assistant, "final"), None);
+
+    let mut approvals = 0;
+    let mut spawns = 0;
+    while let Ok(event) = s.events.try_recv() {
+        if event.node == 2 {
+            assert_eq!(event.turn_id, delegated);
+            assert_eq!(event.by_turn.as_ref(), Some(&dispatch));
+            match &event.data {
+                Kind::Approve { .. } => approvals += 1,
+                Kind::Spawn {
+                    data: Some(spawn), ..
+                } => {
+                    spawns += 1;
+                    assert!(spawn.options.fork);
+                }
+                _ => (),
+            }
+        }
+        if matches!(event.data, Kind::Prompt { .. } | Kind::PromptUpdate { .. }) {
+            assert_eq!(event.turn_id, dispatch);
+        }
+    }
+    assert_eq!((approvals, spawns), (1, 1));
+    s.verify_restore();
+}
+
+#[test]
+fn nested_turns_track_replies_deltas_and_waiting_children_across_continuations() {
+    let mut s = Session::new();
+    s.enqueue("root");
+    let root = s.tree.node(1).unwrap().turn_id().clone();
+    s.call(model_call("call", "middle", CallOptions::default()));
+    let middle = s.tree.node(2).unwrap().turn_id().clone();
+    let job = s.tree.node(2).unwrap().job().unwrap();
+    s.apply(Event::Delta {
+        node: 2,
+        job,
+        delta: vec![BlockDelta {
+            index: 0,
+            content: Content::new_text("delta"),
+        }],
+    });
+    s.complete(
+        2,
+        tool_requests(&["inner"]),
+        Some(Plan {
+            steps: vec![Step::Spawn(model_call(
+                "inner",
+                "deep",
+                CallOptions {
+                    fork: true,
+                    ..Default::default()
+                },
+            ))],
+        }),
+    );
+    let deep = s.tree.node(3).unwrap().turn_id().clone();
+    let status = serde_json::to_value(s.tree.node(2).unwrap()).unwrap();
+    assert_eq!(
+        status["waiting_for"],
+        json!({"reason":"children","node_ids":[3]})
+    );
+    assert_eq!(status["by_turn"], json!(root));
+    assert_eq!(status["turn_id"], json!(middle));
+    s.complete(3, text(Role::Assistant, "inner reply"), None);
+    let resumed = s.tree.node(2).unwrap();
+    assert_eq!(resumed.turn_id(), &middle);
+    assert_ne!(resumed.job(), Some(job));
+    assert!(resumed.waiting_children().is_empty());
+    assert!(resumed.turn_output().is_none());
+    assert!(
+        resumed
+            .current_turn()
+            .iter()
+            .all(|entry| entry.by_turn.as_ref() == Some(&root))
+    );
+    s.complete(2, text(Role::Assistant, "middle reply"), None);
+    s.complete(1, text(Role::Assistant, "end"), None);
+    let mut delta = false;
+    while let Ok(event) = s.events.try_recv() {
+        let (turn, by_turn) = match event.node {
+            1 => (&root, None),
+            2 => (&middle, Some(&root)),
+            3 => (&deep, Some(&middle)),
+            _ => unreachable!(),
+        };
+        assert_eq!(&event.turn_id, turn);
+        assert_eq!(event.by_turn.as_ref(), by_turn);
+        delta |= matches!(event.data, Kind::Delta { .. });
+    }
+    assert!(delta);
+    s.verify_restore();
+}
+
+#[test]
+fn a_record_failure_reports_the_failed_turn_when_the_next_turn_already_started() {
+    let mut s = Session::new();
+    s.enqueue("first");
+    s.enqueue("next");
+    s.complete(1, text(Role::Assistant, "done"), None);
+    let failed = s
+        .records()
+        .into_iter()
+        .find(|entry| entry.message_data().is_some_and(|m| m.role.is_assistant()))
+        .unwrap();
+    let first = failed.turn_id.clone();
+    let current = s.tree.node(1).unwrap().turn_id().clone();
+    assert_ne!(first, current);
+    s.apply(Event::RecordFailed {
+        record: failed,
+        error: "write failed".into(),
+    });
+    let log = s.records();
+    let fault = log.last().unwrap();
+    assert!(matches!(fault.data, Kind::Fault { .. }));
+    assert_eq!(fault.turn_id, first);
+    assert_eq!(s.tree.node(1).unwrap().turn_id(), &current);
+    s.complete(1, text(Role::Assistant, "ok"), None);
+    s.verify_restore();
 }

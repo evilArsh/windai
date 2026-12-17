@@ -4,12 +4,12 @@ pub mod phase;
 mod reduce;
 mod report;
 
-use crate::context::Context;
+use crate::context::{Context, Kind, TurnId};
 use crate::handler::TaskSource;
 pub use node::{Node, Outcome, Pending, Plan, Spawn, SpawnTarget, Step};
 pub use phase::Phase;
-pub use report::{NodeStatus, TaskResult, TaskSnapshot, WaitingFor};
-use std::collections::BTreeMap;
+pub use report::{TaskResult, TaskSnapshot};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -23,6 +23,7 @@ pub fn is_busy(nodes: &[Node]) -> bool {
 pub struct Tree {
     pub(crate) source: Option<Arc<dyn TaskSource>>,
     nodes: BTreeMap<NodeId, Node>,
+    unrecorded: HashSet<NodeId>,
     root: Option<NodeId>,
     node_seq: NodeId,
     job_seq: JobId,
@@ -37,6 +38,7 @@ impl Tree {
         Self {
             source: None,
             nodes: BTreeMap::new(),
+            unrecorded: HashSet::new(),
             root: None,
             node_seq: 0,
             job_seq: 0,
@@ -78,17 +80,6 @@ impl Tree {
         self.active == 0
     }
 
-    pub fn all_children_terminal(&self, id: NodeId) -> bool {
-        let Some(node) = self.node(id) else {
-            return true;
-        };
-        node.children().iter().all(|child| {
-            self.node(*child).is_none_or(|node| {
-                node.spawn().is_some_and(Spawn::is_detached) || node.phase().is_terminal()
-            })
-        })
-    }
-
     pub fn subtree_post_order(&self, root: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
         let mut stack = vec![(root, false)];
@@ -114,7 +105,10 @@ impl Tree {
     }
 
     pub fn restorable(&self, node: NodeId) -> bool {
-        self.ancestors(node).all(Node::restorable)
+        self.unrecorded.is_empty()
+            || self
+                .ancestors(node)
+                .all(|node| !self.unrecorded.contains(&node.id()))
     }
 
     pub(crate) fn set_phase(&mut self, node: NodeId, phase: Phase) {
@@ -134,7 +128,13 @@ impl Tree {
             (false, true) => self.active += 1,
             _ => (),
         }
-        self.publish(&Context::phase(node, phase));
+        if phase.is_terminal()
+            && let Some(parent) = self.node(node).and_then(Node::parent)
+            && let Some(parent) = self.node_mut(parent)
+        {
+            parent.child_finished(node);
+        }
+        self.publish(node, Kind::Phase { to: phase });
     }
 
     pub(crate) fn insert_node(
@@ -143,56 +143,32 @@ impl Tree {
         phase: Phase,
         spawn: Option<Spawn>,
     ) -> Option<NodeId> {
-        if let Some(parent_id) = parent
-            && !self.nodes.contains_key(&parent_id)
-        {
-            log::warn!("[tree] unknown parent ignored: {parent_id}");
-            return None;
-        }
         let node_id = self.next_node_id();
-        let fork = spawn.as_ref().is_some_and(|spawn| spawn.options.fork);
+        let caller = match parent {
+            Some(id) => Some(self.node_mut(id)?),
+            None => None,
+        };
         let mut node = Node::new(
             node_id,
             parent,
             phase,
             chrono::Utc::now().timestamp_millis(),
+            TurnId::generate(),
+            caller.as_ref().map(|parent| parent.turn_id().clone()),
+            spawn,
         );
-        if phase.is_suspended() || spawn.as_ref().is_some_and(Spawn::is_call) {
-            node.set_anchor(
-                parent
-                    .and_then(|id| self.ancestors(id).find_map(Node::anchor))
-                    .map(str::to_owned),
-            );
-        }
-        node.set_spawn(spawn);
-        if fork && let Some(parent) = parent.and_then(|parent| self.node(parent)) {
-            let entries = parent.contexts().entries();
-            let anchor = entries.iter().rposition(|context| {
-                context
-                    .message_data()
-                    .is_some_and(|message| message.role.is_user())
-            });
-            // inherit only the rounds the parent already completed
-            if let Some(index) = anchor {
-                node.extend_contexts(entries[..index].iter().cloned());
-                node.set_fork_upto(Some(entries[index].id.clone()));
+        if let Some(parent) = caller {
+            node.inherit(parent);
+            parent.push_child(node_id);
+            if !node.spawn().is_some_and(Spawn::is_detached) {
+                parent.wait_for(node_id);
             }
+        } else {
+            self.root.get_or_insert(node_id);
         }
         self.nodes.insert(node_id, node);
         if phase.is_busy() {
             self.active += 1;
-        }
-        match parent {
-            Some(parent_id) => {
-                if let Some(parent) = self.node_mut(parent_id) {
-                    parent.push_child(node_id);
-                }
-            }
-            None => {
-                if self.root.is_none() {
-                    self.root = Some(node_id);
-                }
-            }
         }
         Some(node_id)
     }

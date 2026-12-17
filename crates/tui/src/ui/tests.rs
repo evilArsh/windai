@@ -9,7 +9,7 @@ use super::{Action, App};
 use crate::backend::{Catalog, Current, Refresh, Request, Resource, Stream, Update, View};
 use crate::logging::Entry;
 use agent::block::Block;
-use agent::context::{Context, Kind, ModelId};
+use agent::context::{Context, Kind, ModelId, TurnId};
 use agent::log::fold;
 use agent::tree::event;
 use agent::tree::{Plan, Spawn, SpawnTarget, Step, Tree};
@@ -108,10 +108,11 @@ fn running(text: &str, children: i64) -> Tree {
             .collect();
         tree.reduce(event::Event::Completed {
             job: 1,
-            result: Context::message(
-                1,
-                Message::new(Role::Assistant, vec![Content::new_text("根节点等待")]),
-            ),
+            node: 1,
+            result: Kind::message(Message::new(
+                Role::Assistant,
+                vec![Content::new_text("根节点等待")],
+            )),
             plan: Some(Plan { steps }),
         });
     }
@@ -159,18 +160,18 @@ fn usage_bar_and_details_use_only_the_latest_root_reply() {
         context_window: Some("100Kb".into()),
     });
     let turn = |node, usage| {
-        let question = Context::message(
+        let question = Context::new(
             node,
-            Message::new(Role::User, vec![Content::new_text("task")]),
+            TurnId::generate(),
+            Kind::message(Message::new(Role::User, vec![Content::new_text("task")])),
         );
         let mut answer = Message::new(Role::Assistant, vec![Content::new_text("answer")]);
         answer.meta.usage = usage;
-        let mut entry = Context::message(node, answer);
+        let mut entry = Context::new(node, question.turn_id.clone(), Kind::message(answer));
         if let Kind::Message { model, adapter, .. } = &mut entry.data {
             *model = Some(id.clone());
             *adapter = Some(AdapterType::OpenAICompletion);
         }
-        entry.parent_id = Some(question.id.clone());
         [question, entry]
     };
     let previous = Usage {
@@ -184,10 +185,24 @@ fn usage_bar_and_details_use_only_the_latest_root_reply() {
         cached_input_tokens: Some(8000),
         cache_write_tokens: Some(100),
     };
-    let mut log = vec![Context::spawn(1, None, None)];
+    let mut log = vec![Context::new(
+        1,
+        TurnId::generate(),
+        Kind::Spawn {
+            parent: None,
+            data: None,
+        },
+    )];
     log.extend(turn(1, Some(previous)));
     log.extend(turn(1, Some(latest)));
-    log.push(Context::spawn(2, Some(1), None));
+    log.push(Context::new(
+        2,
+        TurnId::generate(),
+        Kind::Spawn {
+            parent: Some(1),
+            data: None,
+        },
+    ));
     log.extend(turn(2, Some(previous)));
     let snapshot = |log| {
         Update::Current(Current {
@@ -931,10 +946,11 @@ fn node_popup_tracks_live_context_while_the_root_stays_pinned() {
     assert_eq!(main, app.main.pane.doc.text());
     tree.reduce(event::Event::Completed {
         job: tree.node(2).unwrap().job().unwrap(),
-        result: Context::message(
-            2,
-            Message::new(Role::Assistant, vec![Content::new_text("## 最终回答")]),
-        ),
+        node: 2,
+        result: Kind::message(Message::new(
+            Role::Assistant,
+            vec![Content::new_text("## 最终回答")],
+        )),
         plan: None,
     });
     present(&mut app, &tree, None);
@@ -988,17 +1004,15 @@ fn tool_results() -> Tree {
     let mut tree = running("列出文件", 0);
     tree.reduce(event::Event::Completed {
         job: 1,
-        result: Context::message(
-            1,
-            Message::new(
-                Role::Assistant,
-                vec![
-                    Content::new_text("## 查询中"),
-                    Content::new_tool_req("a", "app_m_builtin_m_fs_m_list_files", Some("{}")),
-                    Content::new_tool_req("b", "read_file", Some("{}")),
-                ],
-            ),
-        ),
+        node: 1,
+        result: Kind::message(Message::new(
+            Role::Assistant,
+            vec![
+                Content::new_text("## 查询中"),
+                Content::new_tool_req("a", "app_m_builtin_m_fs_m_list_files", Some("{}")),
+                Content::new_tool_req("b", "read_file", Some("{}")),
+            ],
+        )),
         plan: Some(Plan {
             steps: vec![
                 Step::Deny {
@@ -1066,16 +1080,14 @@ fn repeated_tool_calls_have_distinct_headers_even_on_narrow_screens() {
     let name = "很长的工具名称".repeat(10);
     tree.reduce(event::Event::Completed {
         job: 1,
-        result: Context::message(
-            1,
-            Message::new(
-                Role::Assistant,
-                vec![
-                    Content::new_tool_req("one", &name, None::<String>),
-                    Content::new_tool_req("two", &name, None::<String>),
-                ],
-            ),
-        ),
+        node: 1,
+        result: Kind::message(Message::new(
+            Role::Assistant,
+            vec![
+                Content::new_tool_req("one", &name, None::<String>),
+                Content::new_tool_req("two", &name, None::<String>),
+            ],
+        )),
         plan: Some(Plan {
             steps: vec![
                 Step::Deny {
@@ -1282,10 +1294,11 @@ fn finishing_a_stream_and_toggling_context_details_reuse_assistant_markdown() {
     MARKDOWN_PARSES.set(0);
     tree.reduce(event::Event::Completed {
         job: 1,
-        result: Context::message(
-            1,
-            Message::new(Role::Assistant, vec![Content::new_text("## 正文")]),
-        ),
+        node: 1,
+        result: Kind::message(Message::new(
+            Role::Assistant,
+            vec![Content::new_text("## 正文")],
+        )),
         plan: None,
     });
     present(&mut app, &tree, None);
@@ -1636,13 +1649,11 @@ fn live_selection_stays_on_the_same_text_through_completion_and_reflow() {
     assert_eq!(ctrl(&mut app, 'c'), Action::Copy("输出".into()));
     tree.reduce(event::Event::Completed {
         job: 1,
-        result: Context::message(
-            1,
-            Message::new(
-                Role::Assistant,
-                vec![Content::new_text("延迟 **输出** 完成")],
-            ),
-        ),
+        node: 1,
+        result: Kind::message(Message::new(
+            Role::Assistant,
+            vec![Content::new_text("延迟 **输出** 完成")],
+        )),
         plan: None,
     });
     present(&mut app, &tree, None);
@@ -1659,10 +1670,11 @@ fn denying_a_fork_can_remove_the_entire_inherited_prefix_while_the_popup_is_open
     let mut tree = running("继承任务", 0);
     tree.reduce(event::Event::Completed {
         job: 1,
-        result: Context::message(
-            1,
-            Message::new(Role::Assistant, vec![Content::new_text("继承结果")]),
-        ),
+        node: 1,
+        result: Kind::message(Message::new(
+            Role::Assistant,
+            vec![Content::new_text("继承结果")],
+        )),
         plan: None,
     });
     tree.reduce(event::Event::Enqueue {
@@ -1671,13 +1683,11 @@ fn denying_a_fork_can_remove_the_entire_inherited_prefix_while_the_popup_is_open
     });
     tree.reduce(event::Event::Completed {
         job: 2,
-        result: Context::message(
-            1,
-            Message::new(
-                Role::Assistant,
-                vec![Content::new_tool_req("call", "model", Some("{}"))],
-            ),
-        ),
+        node: 1,
+        result: Kind::message(Message::new(
+            Role::Assistant,
+            vec![Content::new_tool_req("call", "model", Some("{}"))],
+        )),
         plan: Some(Plan {
             steps: vec![Step::Spawn(Spawn {
                 tool: "model".into(),

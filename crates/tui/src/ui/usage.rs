@@ -16,7 +16,7 @@ fn latest(view: &View, catalog: &Catalog) -> Option<(Usage, Option<u64>)> {
         adapter: Some(adapter),
         data,
         ..
-    } = &root.contexts().latest_reply(root.id())?.data
+    } = &root.latest_model_reply()?.data
     else {
         return None;
     };

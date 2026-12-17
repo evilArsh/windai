@@ -113,9 +113,7 @@ fn chat(source: &str) -> ModelId {
 }
 
 fn latest_model(node: &Node) -> Option<&ModelId> {
-    node.contexts()
-        .latest_reply(node.id())
-        .and_then(Context::model)
+    node.latest_model_reply().and_then(Context::model)
 }
 
 fn model_tools(body: &Value) -> Vec<&str> {

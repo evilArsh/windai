@@ -1,5 +1,5 @@
 use super::{Job, TaskContext};
-use crate::context::{Context, Contexts};
+use crate::context::{Contexts, Kind};
 use crate::error::{CoreError, Result};
 use crate::handler::Command;
 use crate::tools::ToolId;
@@ -51,8 +51,9 @@ impl ToolCallJob {
             tool_name: self.tool.tool_name,
             arguments: self.arguments,
         };
+        let timeout = self.host.prepare(&request)?;
         let deadline = Instant::now()
-            .checked_add(self.host.prepare(&request)?)
+            .checked_add(timeout)
             .ok_or_else(|| CoreError::Denied("invalid tool timeout".into()))?;
         let mut ctx = CallCtx {
             extensions: task.extensions.clone(),
@@ -180,11 +181,12 @@ impl Job for ToolCallJob {
         let result = self.call(&task, &event_tx).await;
         let event = match result {
             Ok(content) => Event::Completed {
+                node,
                 job,
-                result: Context::message(
-                    node,
-                    Message::new(Role::Tool, vec![Content::new_tool_result(call_id, content)]),
-                ),
+                result: Kind::message(Message::new(
+                    Role::Tool,
+                    vec![Content::new_tool_result(call_id, content)],
+                )),
                 plan: None,
             },
             Err(error) => {

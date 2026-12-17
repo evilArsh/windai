@@ -118,7 +118,7 @@ async fn streamed_usage_stays_with_each_model_message_across_delegation_and_repl
         };
         assert_eq!(child.parent(), Some(root.id()));
         for (node, expected) in [(root, resumed), (child, delegated)] {
-            let reply = node.contexts().latest_reply(node.id()).unwrap();
+            let reply = node.latest_model_reply().unwrap();
             assert_eq!(reply.model().unwrap().name, "chat");
             assert!(matches!(
                 reply.data,

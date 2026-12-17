@@ -1,34 +1,65 @@
 use super::{Node, NodeId, Outcome, Phase, Spawn};
-use crate::context::{Context, ModelId};
+use crate::context::Context;
 use crate::error::{CoreError, Result};
 use ai::Content;
-use serde::Serialize;
+use serde::ser::SerializeStruct;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
-pub enum WaitingFor {
+enum WaitingFor<'a> {
     Approval,
-    Children { node_ids: Vec<NodeId> },
+    Children { node_ids: &'a [NodeId] },
 }
 
-#[derive(Debug, Serialize)]
-pub struct NodeStatus {
-    pub node_id: NodeId,
-    pub parent_id: Option<NodeId>,
-    pub children: Vec<NodeId>,
-    pub model: Option<ModelId>,
-    pub tool: Option<String>,
-    pub call_id: Option<String>,
-    pub phase: Phase,
-    pub outcome: Option<Outcome>,
-    pub waiting_for: Option<WaitingFor>,
-    pub background: bool,
-    pub pending_count: usize,
-    pub started_at_ms: i64,
-    pub finished_at_ms: Option<i64>,
-    pub elapsed_ms: i64,
+impl Serialize for Node {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let waiting = match self.phase() {
+            Phase::Suspended => Some(WaitingFor::Approval),
+            Phase::Awaiting => Some(WaitingFor::Children {
+                node_ids: self.waiting_children(),
+            }),
+            _ => None,
+        };
+        let started = self
+            .current_turn()
+            .first()
+            .filter(|entry| {
+                entry
+                    .message_data()
+                    .is_some_and(|message| message.role.is_user())
+            })
+            .map_or(self.created_at(), |entry| entry.at);
+        let finished = self
+            .phase()
+            .is_terminal()
+            .then(|| self.turn_output().map_or(started, |entry| entry.at));
+        let elapsed = finished
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
+            .saturating_sub(started)
+            .max(0);
+        let mut state = serializer.serialize_struct("Node", 17)?;
+        state.serialize_field("node_id", &self.id())?;
+        state.serialize_field("parent_id", &self.parent())?;
+        state.serialize_field("children", self.children())?;
+        state.serialize_field("turn_id", self.turn_id())?;
+        state.serialize_field("by_turn", &self.by_turn())?;
+        state.serialize_field("model", &self.latest_model_reply().and_then(Context::model))?;
+        state.serialize_field("tool", &self.spawn().map(Spawn::tool))?;
+        state.serialize_field("call_id", &self.spawn().and_then(Spawn::call_id))?;
+        state.serialize_field("phase", &self.phase())?;
+        state.serialize_field("outcome", &self.outcome())?;
+        state.serialize_field("waiting_for", &waiting)?;
+        state.serialize_field("background", &self.spawn().is_some_and(Spawn::is_detached))?;
+        state.serialize_field("pending_count", &self.pending().len())?;
+        state.serialize_field("created_at", &self.created_at())?;
+        state.serialize_field("started_at_ms", &started)?;
+        state.serialize_field("finished_at_ms", &finished)?;
+        state.serialize_field("elapsed_ms", &elapsed)?;
+        state.end()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -51,7 +82,7 @@ impl Node {
             error: None,
         };
         if self.phase().is_terminal()
-            && let Some(message) = self.task_output().and_then(Context::message_data)
+            && let Some(message) = self.turn_output().and_then(Context::message_data)
         {
             if outcome == Some(Outcome::Succeeded) {
                 result.output = Some(match message.content.as_slice() {
@@ -76,14 +107,12 @@ impl Node {
 
 pub struct TaskSnapshot {
     nodes: BTreeMap<NodeId, Node>,
-    at_ms: i64,
 }
 
 impl TaskSnapshot {
     pub fn new(nodes: Vec<Node>) -> Self {
         Self {
             nodes: nodes.into_iter().map(|node| (node.id(), node)).collect(),
-            at_ms: chrono::Utc::now().timestamp_millis(),
         }
     }
 
@@ -103,9 +132,9 @@ impl TaskSnapshot {
         self.nodes.values()
     }
 
-    pub fn subtree(&self, root: Option<NodeId>) -> Result<Vec<&Node>> {
+    pub fn into_subtree(mut self, root: Option<NodeId>) -> Result<Vec<Node>> {
         let Some(id) = root else {
-            return Ok(self.nodes().collect());
+            return Ok(self.nodes.into_values().collect());
         };
         let mut ids = BTreeSet::new();
         let mut stack = vec![self.node(id)?];
@@ -120,57 +149,7 @@ impl TaskSnapshot {
         }
         Ok(ids
             .into_iter()
-            .filter_map(|id| self.nodes.get(&id))
+            .filter_map(|id| self.nodes.remove(&id))
             .collect())
-    }
-
-    pub fn status(&self, node: &Node) -> NodeStatus {
-        let waiting_for = match node.phase() {
-            Phase::Suspended => Some(WaitingFor::Approval),
-            Phase::Awaiting => Some(WaitingFor::Children {
-                node_ids: node
-                    .children()
-                    .iter()
-                    .filter_map(|id| self.nodes.get(id))
-                    .filter(|child| {
-                        child.phase().is_busy() && !child.spawn().is_some_and(Spawn::is_detached)
-                    })
-                    .map(Node::id)
-                    .collect(),
-            }),
-            _ => None,
-        };
-        let started_at_ms = node
-            .task_messages()
-            .rev()
-            .find(|entry| entry.parent_id.is_none())
-            .map_or(node.created_at(), |entry| entry.at);
-        let finished_at_ms = node
-            .phase()
-            .is_terminal()
-            .then(|| node.task_output().map_or(started_at_ms, |entry| entry.at));
-        NodeStatus {
-            node_id: node.id(),
-            parent_id: node.parent(),
-            children: node.children().to_vec(),
-            model: node
-                .contexts()
-                .latest_reply(node.id())
-                .and_then(Context::model)
-                .cloned(),
-            tool: node.spawn().map(|spawn| spawn.tool().to_owned()),
-            call_id: node.spawn().and_then(Spawn::call_id).map(str::to_owned),
-            phase: node.phase(),
-            outcome: node.outcome(),
-            waiting_for,
-            background: node.spawn().is_some_and(Spawn::is_detached),
-            pending_count: node.pending().len(),
-            started_at_ms,
-            finished_at_ms,
-            elapsed_ms: finished_at_ms
-                .unwrap_or(self.at_ms)
-                .saturating_sub(started_at_ms)
-                .max(0),
-        }
     }
 }

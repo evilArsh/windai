@@ -1,6 +1,6 @@
 use super::{Job, TaskContext};
 use crate::block::BlockAbsorb;
-use crate::context::{Context, Contexts, Kind};
+use crate::context::{Contexts, Kind};
 use crate::error::{CoreError, Result};
 use crate::handler::Command;
 use crate::jobs::Lines;
@@ -119,13 +119,14 @@ impl Job for ModelJob {
         let event = match self.request(&ctx, &tools.declarations, &event_tx).await {
             Ok(message) => {
                 let plan = tools.plan(&message);
-                let mut result = Context::message(node, message);
-                if let Kind::Message { model, adapter, .. } = &mut result.data {
+                let mut result = Kind::message(message);
+                if let Kind::Message { model, adapter, .. } = &mut result {
                     let current = self.registered.model();
                     *model = Some(current.into());
                     *adapter = Some(current.adapter);
                 }
                 Event::Completed {
+                    node,
                     job,
                     result,
                     plan: Some(plan),

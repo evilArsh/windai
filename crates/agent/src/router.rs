@@ -6,7 +6,7 @@ use self::names::ToolNames;
 use super::error::{CoreError, Result};
 use super::jobs::{Job, model::ModelJob, toolcall::ToolCallJob};
 use super::tree::{Plan, Spawn, SpawnTarget, Step};
-use crate::context::{Context, Contexts};
+use crate::context::Contexts;
 use crate::rule::{context_of, rules_of};
 use crate::tools::{self, MODEL_SOURCE, ToolArg, ToolId};
 use ::tools::{Tool, ToolCapabilities, ToolHost};
@@ -181,7 +181,7 @@ impl Router {
         spawn: &mut Spawn,
         contexts: Arc<Contexts>,
     ) -> Result<Box<dyn Job>> {
-        if !spawn.is_call() && !contexts.entries().iter().any(Context::is_message) {
+        if !spawn.is_call() && contexts.last_message().is_none() {
             return Err(CoreError::Denied("input content is empty".into()));
         }
         let tool_name = spawn.tool();
@@ -306,9 +306,10 @@ fn content_input(params: Value) -> Result<Vec<Content>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CatalogQuery, Context, Contexts, CoreError, Router, SpawnTarget, Step, Tool,
-        ToolCapabilities, ToolHost, ToolId,
+        CatalogQuery, Contexts, CoreError, Router, SpawnTarget, Step, Tool, ToolCapabilities,
+        ToolHost, ToolId,
     };
+    use crate::context::{Context, Kind, TurnId};
     use crate::handler::Command;
     use crate::jobs::TaskContext;
     use crate::tree::event::Event;
@@ -702,7 +703,11 @@ mod tests {
         let router = Arc::new(router);
         let mut contexts = Contexts::default();
         let message = Message::new(Role::User, vec![Content::new_text("earlier")]);
-        contexts.push(Context::message(1, message.clone()));
+        contexts.push(Context::new(
+            1,
+            TurnId::generate(),
+            Kind::message(message.clone()),
+        ));
         for (fork, snapshot, expected) in [
             (true, contexts.clone(), json!([message])),
             (true, Contexts::default(), json!([])),
@@ -828,9 +833,13 @@ mod tests {
         let mut router = Router::new();
         router.tool_host(Arc::new(Host::new("local"))).unwrap();
         let router = Arc::new(router);
-        let user = Context::message(
+        let user = Context::new(
             1,
-            Message::new(Role::User, vec![Content::new_text("echo hello")]),
+            TurnId::generate(),
+            Kind::message(Message::new(
+                Role::User,
+                vec![Content::new_text("echo hello")],
+            )),
         );
         let call = Content::new_tool_req(
             "c",
@@ -842,8 +851,7 @@ mod tests {
         let [Step::Spawn(spawn)] = plan.steps.as_slice() else {
             panic!("expected tool call");
         };
-        let mut request = Context::message(1, message);
-        request.parent_id = Some(user.id.clone());
+        let request = Context::new(1, user.turn_id.clone(), Kind::message(message));
         let mut contexts = Contexts::default();
         assert!(contexts.push(user));
         assert!(contexts.push(request));

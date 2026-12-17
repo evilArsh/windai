@@ -3,7 +3,7 @@ use crate::context::{Context, ModelId};
 use crate::error::{CoreError, Result};
 use crate::handler::{AgentHandle, Caller, CancelReport, WaitResult};
 use crate::router::{Catalog, CatalogQuery};
-use crate::tree::{NodeId, NodeStatus, Spawn, TaskResult, TaskSnapshot};
+use crate::tree::{Node, NodeId, Spawn, TaskResult, TaskSnapshot};
 use ::tools::{ToolRequest, tool, tool_router};
 use ai::Usage;
 use schemars::JsonSchema;
@@ -92,59 +92,43 @@ impl AgentTools {
             node_id: node.id(),
             parent_id: node.parent(),
             executor_id: actor.executor_id(),
-            model: node
-                .contexts()
-                .latest_reply(node.id())
-                .and_then(Context::model)
-                .cloned(),
+            model: node.latest_model_reply().and_then(Context::model).cloned(),
         })
     }
 
     #[tool(
         description = "Inspect a node's parent, children, call, execution phase, outcome, wait reason, start time and elapsed time."
     )]
-    pub async fn status(
-        &self,
-        args: Target,
-        #[context] actor: Arc<AgentCaller>,
-    ) -> Result<NodeStatus> {
-        let snapshot = actor.snapshot().await?;
-        Ok(snapshot.status(snapshot.node(args.node_id)?))
+    pub async fn status(&self, args: Target, #[context] actor: Arc<AgentCaller>) -> Result<Node> {
+        actor.handle()?.node(args.node_id).await
     }
 
     #[tool(description = "Inspect all nodes in this session or the subtree rooted at node_id.")]
-    pub async fn tree(
-        &self,
-        args: Scope,
-        #[context] actor: Arc<AgentCaller>,
-    ) -> Result<Vec<NodeStatus>> {
-        let snapshot = actor.snapshot().await?;
-        Ok(snapshot
-            .subtree(args.node_id)?
-            .into_iter()
-            .map(|node| snapshot.status(node))
-            .collect())
+    pub async fn tree(&self, args: Scope, #[context] actor: Arc<AgentCaller>) -> Result<Vec<Node>> {
+        actor.snapshot().await?.into_subtree(args.node_id)
     }
 
     #[tool(description = "List all background tasks in this session, including completed tasks.")]
-    pub async fn background(&self, #[context] actor: Arc<AgentCaller>) -> Result<Vec<NodeStatus>> {
-        let snapshot = actor.snapshot().await?;
-        Ok(snapshot
-            .nodes()
+    pub async fn background(&self, #[context] actor: Arc<AgentCaller>) -> Result<Vec<Node>> {
+        Ok(actor
+            .handle()?
+            .snapshot()
+            .await?
+            .into_iter()
             .filter(|node| node.spawn().is_some_and(Spawn::is_detached))
-            .map(|node| snapshot.status(node))
             .collect())
     }
 
     #[tool(
         description = "List calls waiting for user approval with caller, executor, tool, and call ID."
     )]
-    pub async fn approvals(&self, #[context] actor: Arc<AgentCaller>) -> Result<Vec<NodeStatus>> {
-        let snapshot = actor.snapshot().await?;
-        Ok(snapshot
-            .nodes()
+    pub async fn approvals(&self, #[context] actor: Arc<AgentCaller>) -> Result<Vec<Node>> {
+        Ok(actor
+            .handle()?
+            .snapshot()
+            .await?
+            .into_iter()
             .filter(|node| node.phase().is_suspended())
-            .map(|node| snapshot.status(node))
             .collect())
     }
 
@@ -201,8 +185,7 @@ impl AgentTools {
         let id = args.node_id.unwrap_or_else(|| actor.node_id());
         let node = actor.handle()?.node(id).await?;
         Ok(node
-            .contexts()
-            .latest_reply(id)
+            .latest_model_reply()
             .and_then(Context::message_data)
             .and_then(|message| message.meta.usage))
     }

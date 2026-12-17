@@ -120,7 +120,7 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::Log;
-    use crate::context::Context;
+    use crate::context::{Context, Kind, TurnId};
     use std::fs::File;
     use std::io::{self, Write};
 
@@ -157,11 +157,24 @@ mod tests {
             file: file.reopen().unwrap(),
             remaining: Some(6),
         }));
-        let failed = Context::spawn(1, None, None);
+        let failed = Context::new(
+            1,
+            TurnId::generate(),
+            Kind::Spawn {
+                parent: None,
+                data: None,
+            },
+        );
         assert!(log.append(&failed).is_err());
         assert_eq!(file.as_file().metadata().unwrap().len(), 6);
 
-        let next = Context::fault(1, "next");
+        let next = Context::new(
+            1,
+            failed.turn_id,
+            Kind::Fault {
+                error: "next".into(),
+            },
+        );
         log.append(&next).unwrap();
         let entries = Log::read(file.path());
         assert_eq!(entries.len(), 1);
