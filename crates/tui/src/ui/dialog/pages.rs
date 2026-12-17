@@ -2,7 +2,7 @@ use crate::backend::Catalog;
 use crate::ui::REASONS;
 use crate::ui::command::Command;
 use crate::ui::text::Document;
-use crate::ui::theme::{MINT, MUTED, RED, SKY, TEXT, fg};
+use crate::ui::theme::{MINT, MUTED, REASON_COLORS, RED, SKY, TEXT, fg};
 use module::ResourceInfo;
 use ratatui::text::{Line, Span};
 
@@ -84,10 +84,18 @@ fn resources(doc: &mut Document, items: &[&ResourceInfo]) {
 
 pub fn help(doc: &mut Document) {
     doc.raw("输入与退出", fg(MINT).bold());
+    instruction(doc, "Enter", "发送消息或执行选中的指令");
+    instruction(doc, "Shift+Tab", "切换并保存思考级别，下个模型请求生效");
+    let mut levels = Line::from(Span::styled("思考级别  ", fg(SKY)));
+    for (level, color) in REASONS.into_iter().zip(REASON_COLORS) {
+        if level != REASONS[0] {
+            levels.push_span(Span::styled(" → ", fg(MUTED)));
+        }
+        levels.push_span(Span::styled(level, fg(color)));
+    }
+    doc.push(levels);
+    instruction(doc, "输入框边框", "颜色越暖，推理可能消耗的 token 越多");
     for (key, hint) in [
-        ("Enter", "发送消息或执行选中的指令"),
-        ("Shift+Tab", "切换并保存思考级别，下个模型请求生效"),
-        ("思考级别", &REASONS.join(" → ")),
         ("Shift+Enter / Alt+Enter / Ctrl+J", "换行"),
         ("Ctrl+A / Ctrl+E", "移动到当前行的开头或末尾"),
         ("Ctrl+B / Ctrl+F", "向左或向右移动一个字符"),

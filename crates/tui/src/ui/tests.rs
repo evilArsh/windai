@@ -4,7 +4,7 @@ mod reasoning;
 
 use super::command::Command;
 use super::dialog::Dialog;
-use super::theme::{BG, MINT, RED, SELECTED};
+use super::theme::{BG, CORAL, GOLD, LINE, MINT, MUTED, ORANGE, RED, SELECTED, SKY};
 use super::{Action, App};
 use crate::backend::{Catalog, Current, Refresh, Request, Resource, Stream, Update, View};
 use crate::logging::Entry;
@@ -706,7 +706,14 @@ fn shift_tab_requests_a_persisted_level_without_editing_the_draft() {
     let mut app = App::default();
     app.event(Event::Paste("中文草稿".into()));
     assert_eq!(app.catalog.reason().label(), "medium");
-    for level in ["high", "xhigh", "max", "none", "low", "medium"] {
+    for (level, color) in [
+        ("high", GOLD),
+        ("xhigh", ORANGE),
+        ("max", CORAL),
+        ("none", MUTED),
+        ("low", SKY),
+        ("medium", MINT),
+    ] {
         assert_eq!(
             key(&mut app, KeyCode::BackTab),
             Action::Request(Request::NextReason)
@@ -715,7 +722,11 @@ fn shift_tab_requests_a_persisted_level_without_editing_the_draft() {
         catalog.snapshot.config = app.catalog.reason().next().config();
         app.update(Update::Resources(catalog, Refresh::Sync));
         let frame = draw(&mut app, 60, 18);
-        assert!(line(&frame, app.screen.input_box.bottom() - 1).contains(level));
+        let area = app.screen.input_box;
+        let bottom = area.bottom() - 1;
+        assert!(line(&frame, bottom).contains(level));
+        assert_eq!(frame[(area.x, area.y)].fg, color);
+        assert_eq!(frame[(area.right() - 3, bottom)].fg, color);
         assert_eq!(app.editor.value, "中文草稿");
     }
     assert_eq!(
@@ -726,6 +737,25 @@ fn shift_tab_requests_a_persisted_level_without_editing_the_draft() {
         key(&mut app, KeyCode::Enter),
         Action::Request(Request::Send("中文草稿".into()))
     );
+}
+
+#[test]
+fn reason_border_dims_during_session_search_and_keeps_error_feedback_distinct() {
+    let mut app = App::default();
+    app.catalog
+        .snapshot
+        .config
+        .insert("reason".into(), "xhigh".into());
+    app.open(Dialog::Sessions(vec![]));
+    let frame = draw(&mut app, 72, 22);
+    let area = app.screen.input_box;
+    assert_eq!(frame[(area.x, area.y)].fg, LINE);
+    key(&mut app, KeyCode::Esc);
+    app.error("保存失败".into());
+    let frame = draw(&mut app, 72, 22);
+    assert_eq!(frame[(area.x, area.y)].fg, ORANGE);
+    assert_eq!(frame[(area.x + 2, area.bottom() - 1)].fg, RED);
+    assert!(line(&frame, area.bottom() - 1).contains("xhigh"));
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use super::REASONS;
 use ratatui::style::{Color, Modifier, Style};
 use tui_markdown::StyleSheet;
 
@@ -12,7 +13,10 @@ pub const MINT: Color = Color::Rgb(86, 218, 186);
 pub const SKY: Color = Color::Rgb(119, 190, 250);
 pub const IRIS: Color = Color::Rgb(183, 160, 251);
 pub const GOLD: Color = Color::Rgb(250, 199, 123);
+pub const ORANGE: Color = Color::Rgb(255, 151, 76);
+pub const CORAL: Color = Color::Rgb(255, 103, 99);
 pub const RED: Color = Color::Rgb(247, 135, 142);
+pub const REASON_COLORS: [Color; REASONS.len()] = [MUTED, SKY, MINT, GOLD, ORANGE, CORAL];
 pub const SELECTED: Style = Style::new()
     .fg(Color::Rgb(47, 84, 110))
     .bg(Color::White)

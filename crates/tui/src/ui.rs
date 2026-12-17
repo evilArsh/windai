@@ -77,6 +77,10 @@ impl Reason {
     pub fn label(self) -> &'static str {
         REASONS[self.0]
     }
+
+    fn color(self) -> Color {
+        theme::REASON_COLORS[self.0]
+    }
 }
 
 #[derive(Debug, PartialEq)]

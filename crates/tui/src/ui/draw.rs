@@ -112,13 +112,14 @@ impl App {
         if self.draft.is_some() {
             frame.render_widget(Clear, self.screen.input_box);
         }
-        let color = if focused { MINT } else { LINE };
+        let level = self.catalog.reason();
+        let color = if focused { level.color() } else { LINE };
         let mut block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(fg(color))
             .style(Style::new().bg(PANEL));
         if self.popup.is_none() || self.draft.is_some() {
-            let reason = format!(" {} ", self.catalog.reason().label());
+            let reason = format!(" {} ", level.label());
             let feedback = if let Some(notice) = self.notice.as_ref() {
                 Some((notice.text.as_str(), notice.color))
             } else if !self.current.approvals.is_empty() {
@@ -131,7 +132,7 @@ impl App {
                 let text = fit(message, usize::from(room).saturating_sub(reason.width()));
                 block = block.title_bottom(Span::styled(format!(" {text} "), fg(color)));
             }
-            block = block.title_bottom(Line::styled(reason, fg(SKY)).right_aligned());
+            block = block.title_bottom(Line::styled(reason, fg(level.color())).right_aligned());
         }
         frame.render_widget(block, self.screen.input_box);
         let input = self.screen.input;
