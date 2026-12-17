@@ -8,6 +8,7 @@ use ai::Usage;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy)]
 pub(super) struct Totals {
@@ -85,56 +86,63 @@ fn context_window(view: &View, catalog: &Catalog) -> Option<(u64, u64)> {
 pub(super) fn draw(
     frame: &mut Frame,
     screen: &mut Screen,
-    totals: Totals,
+    totals: Option<Totals>,
     view: &View,
     catalog: &Catalog,
+    expanded: bool,
 ) {
-    if screen.main.height < 2 || !screen.menu.is_empty() {
-        return;
+    let input = screen.input_box;
+    let row = Rect::new(input.x + 2, input.y - 1, input.width - 3, 1);
+    let level = catalog.reason();
+    let total = totals
+        .map(|t| short(t.input + t.output))
+        .unwrap_or_default();
+    let suffix = total.len() + usize::from(!total.is_empty());
+    let full = if expanded {
+        "[▾ 模型列表]"
+    } else {
+        "[▴ 模型列表]"
+    };
+    let button = if usize::from(row.width) >= full.width() + 1 + level.label().len() + suffix {
+        full
+    } else if expanded {
+        "[▾]"
+    } else {
+        "[▴]"
+    };
+    let mut line = Line::from(Span::styled(button, fg(SKY).bold()));
+    screen.models = Rect::new(row.x, row.y, line.width() as u16, 1);
+    line.push_span(Span::styled(
+        format!(" {}", level.label()),
+        fg(level.color()).bold(),
+    ));
+    if let Some(totals) = totals {
+        let room = usize::from(row.width).saturating_sub(line.width() + suffix);
+        let arrows = format!(" ↑{} ↓{} │", short(totals.input), short(totals.output));
+        if arrows.width() <= room {
+            let remaining = room - arrows.width();
+            line.push_span(Span::styled(arrows, fg(MUTED)));
+            let detail = if let Some((used, limit)) = context_window(view, catalog) {
+                let fill = used as f64 * 100.0 / limit as f64;
+                Some(format!(" {fill:.0}%/{}", short(limit)))
+            } else {
+                totals
+                    .reads
+                    .map(|reads| format!(" 实际消耗 {}", totals.input + totals.output - reads))
+            };
+            if let Some(detail) = detail
+                && detail.width() + 2 <= remaining
+            {
+                line.push_span(Span::styled(detail, fg(SKY)));
+                line.push_span(Span::styled(" │", fg(MUTED)));
+            }
+        }
+        line.push_span(" ");
+        let x = row.x + line.width() as u16;
+        screen.usage = Rect::new(x, row.y, total.len() as u16, 1).intersection(row);
+        line.push_span(Span::styled(total, fg(MINT).bold().underlined()));
     }
-    screen.main.height -= 1;
-    let row = Rect::new(screen.main.x, screen.main.bottom(), screen.main.width, 1);
-    let Totals {
-        input,
-        output,
-        reads,
-    } = totals;
-    let total = input + output;
-    let window = context_window(view, catalog);
-    let label = Span::styled(short(total), fg(MINT).bold().underlined());
-    let width = label.width().min(usize::from(row.width)) as u16;
-    screen.usage = Rect::new(row.right() - width, row.y, width, 1);
-    frame.render_widget(label, screen.usage);
-    let mut line = Line::default();
-    if let Some((used, limit)) = window {
-        let fill = used as f64 * 100.0 / limit as f64;
-        line.push_span(Span::styled(
-            format!("{fill:.0}%/{}", short(limit)),
-            fg(SKY),
-        ));
-        line.push_span(Span::styled(" │ ", fg(MUTED)));
-    } else if let Some(reads) = reads {
-        line.push_span(Span::styled(format!("实际消耗 {}", total - reads), fg(SKY)));
-        line.push_span(Span::styled(" │ ", fg(MUTED)));
-    }
-    let available = usize::from(row.width - width);
-    if line.width() > available {
-        line = Line::default();
-    }
-    let arrows = Span::styled(
-        format!("↑{} ↓{} │ ", short(input), short(output)),
-        fg(MUTED),
-    );
-    if arrows.width() + line.width() <= available {
-        line.spans.insert(0, arrows);
-    }
-    frame.render_widget(
-        line.right_aligned(),
-        Rect {
-            width: row.width - width,
-            ..row
-        },
-    );
+    frame.render_widget(line, row);
 }
 
 pub(super) fn details(doc: &mut Document, view: &View, catalog: &Catalog) {

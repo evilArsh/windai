@@ -85,7 +85,7 @@ fn resources(doc: &mut Document, items: &[&ResourceInfo]) {
 pub fn help(doc: &mut Document) {
     doc.raw("输入与退出", fg(MINT).bold());
     instruction(doc, "Enter", "发送消息或执行选中的指令");
-    instruction(doc, "Shift+Tab", "切换并保存思考级别，下个模型请求生效");
+    instruction(doc, "Shift+Tab", "循环切换思考级别，下个模型请求生效");
     let mut levels = Line::from(Span::styled("思考级别  ", fg(SKY)));
     for (level, color) in REASONS.into_iter().zip(REASON_COLORS) {
         if level != REASONS[0] {
@@ -109,7 +109,10 @@ pub fn help(doc: &mut Document) {
         ),
         ("草稿", "在草稿开头输入 / 执行指令，执行后保留原文"),
         ("Shift + 方向键", "选择草稿中的文字"),
-        ("Ctrl+C", "有选区时复制，2 秒内连按两次停止所有会话并退出"),
+        (
+            "Ctrl+C",
+            "先清空输入。输入为空时可复制选区，2 秒内连按两次退出",
+        ),
         ("退出期间", "再次按 Ctrl+C 强制退出，未写入的内容可能丢失"),
     ] {
         instruction(doc, key, hint);
@@ -132,18 +135,23 @@ pub fn help(doc: &mut Document) {
     }
     doc.raw("面板与弹窗", fg(MINT).bold());
     for (key, hint) in [
-        ("正文", "点击工具结果展开或收起，点击用量查看明细"),
+        ("正文", "点击 📄 展开或收起工具输出，点击用量查看明细"),
         (
-            "思考过程",
+            "thinking",
             "点击标题展开或收起，F5 切换当前可见的最后一个标题",
         ),
         ("实例树", "○ 空闲  ▶ 运行  ◷ 等待  ◆ 审批  ✔ 完成  ✘ 中止"),
+        ("F9", "侧栏打开时，展开或收起默认折叠的工具实例"),
         (
             "Alt+↑ / Alt+↓",
             "选择侧栏实例，输入框为空时按 Enter 查看详情",
         ),
         ("单击", "查看侧栏实例或 Mod 的详情"),
         ("↑ / ↓", "选择列表项或滚动内容"),
+        (
+            "模型列表",
+            "单击输入框上方的模型列表，单击模型或按 Enter、空格切换勾选",
+        ),
         ("会话列表", "输入标题或标识筛选"),
         ("按钮", "用 ← →、Tab 或鼠标选择，Enter 确认"),
         ("F6", "查看待审批调用，Esc 稍后处理"),

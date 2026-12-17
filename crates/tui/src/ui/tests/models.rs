@@ -1,0 +1,119 @@
+use super::*;
+
+fn model(source: &str, name: &str, enabled: bool) -> ModelInfo {
+    ModelInfo {
+        id: ModelId {
+            source: source.into(),
+            name: name.into(),
+        },
+        description: String::new(),
+        adapter: AdapterType::OpenAICompletion,
+        context_window: None,
+        enabled,
+        available: true,
+        unavailable_reason: None,
+    }
+}
+
+fn catalog(second: bool) -> Catalog {
+    let mut catalog = Catalog::default();
+    catalog.snapshot.models = vec![
+        model("mod_a", "chat", true),
+        model("mod_a", "small", false),
+        model("mod_b", "chat", second),
+    ];
+    catalog
+}
+
+#[test]
+fn model_drawer_groups_choices_above_the_prompt_without_changing_the_draft() {
+    let mut app = App::default();
+    app.update(Update::Resources(catalog(false), Refresh::Sync));
+    app.event(Event::Paste("草稿".into()));
+    let frame = draw(&mut app, 86, 22);
+    let link = app.screen.models;
+    assert_eq!(line(&frame, link.y).trim(), "[▴ 模型列表] medium");
+    assert!(app.screen.usage.is_empty());
+    mouse(&mut app, DOWN, link.x + 2, link.y);
+    let frame = draw(&mut app, 86, 22);
+    let popup = app.popup.as_ref().unwrap();
+    assert_eq!(popup.area.bottom(), link.y);
+    assert!(line(&frame, link.y).contains("[▾ 模型列表]"));
+    let body = popup.body;
+    for (row, expected) in body
+        .rows()
+        .zip(["mod_a", "✓ chat", "○ small", "mod_b", "○ chat"])
+    {
+        assert!(line(&frame, row.y).contains(expected));
+    }
+    assert_eq!(mouse(&mut app, DOWN, body.x, body.y), Action::None);
+    let second = Resource::Model(model("mod_b", "chat", false).id);
+    assert_eq!(
+        mouse(&mut app, DOWN, body.x + 2, body.y + 4),
+        Action::Request(Request::SetEnabled(second.clone(), true))
+    );
+    app.update(Update::Resources(
+        catalog(true),
+        Refresh::Selection(second.clone()),
+    ));
+    let frame = draw(&mut app, 86, 22);
+    assert!(line(&frame, body.y + 4).contains("✓ chat"));
+    assert_eq!(
+        key(&mut app, KeyCode::Char(' ')),
+        Action::Request(Request::SetEnabled(second.clone(), false))
+    );
+    app.update(Update::Resources(
+        catalog(false),
+        Refresh::Selection(second),
+    ));
+    draw(&mut app, 86, 22);
+    key(&mut app, KeyCode::Up);
+    assert_eq!(app.popup.as_ref().unwrap().list.selected, 2);
+    key(&mut app, KeyCode::Down);
+    assert_eq!(app.popup.as_ref().unwrap().list.selected, 4);
+    key(&mut app, KeyCode::Home);
+    assert_eq!(key(&mut app, KeyCode::Enter), Action::None);
+    assert!(app.management.is_some());
+    key(&mut app, KeyCode::Esc);
+    assert!(app.management.is_none());
+    mouse(&mut app, DOWN, link.x, link.y);
+    assert!(app.popup.is_none());
+    assert_eq!(app.editor.value, "草稿");
+}
+
+#[test]
+fn model_drawer_scrolls_across_groups_and_works_in_short_terminals() {
+    let mut app = App::default();
+    command(&mut app, "/models");
+    let frame = draw(&mut app, 42, 16);
+    assert!((0..frame.area.height).any(|y| line(&frame, y).contains("暂无模型")));
+    key(&mut app, KeyCode::Esc);
+    app.catalog.snapshot.models = (0..25)
+        .map(|i| model(&format!("mod{i:02}"), "chat", true))
+        .collect();
+    key(&mut app, KeyCode::F(8));
+    draw(&mut app, 40, 15);
+    key(&mut app, KeyCode::End);
+    let frame = draw(&mut app, 40, 15);
+    let body = app.popup.as_ref().unwrap().body;
+    assert!(line(&frame, body.bottom() - 2).contains("mod24"));
+    let expected = Action::Request(Request::SetEnabled(
+        Resource::Model(model("mod24", "chat", true).id),
+        false,
+    ));
+    assert_eq!(
+        mouse(&mut app, DOWN, body.x + 2, body.bottom() - 1),
+        expected
+    );
+    mouse(&mut app, MouseEventKind::ScrollUp, body.x, body.y);
+    draw(&mut app, 40, 15);
+    let popup = app.popup.as_ref().unwrap();
+    assert!(!popup.heading(popup.list.selected));
+    key(&mut app, KeyCode::Home);
+    let frame = draw(&mut app, 20, 6);
+    let body = app.popup.as_ref().unwrap().body;
+    assert!(line(&frame, body.y).contains("mod00"));
+    assert!(line(&frame, body.y + 1).contains("✓ chat"));
+    key(&mut app, KeyCode::F(8));
+    assert!(app.popup.is_none());
+}

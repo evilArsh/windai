@@ -34,10 +34,25 @@ pub enum Dialog {
     Module(String),
     Sessions(Vec<SessionRow>),
     Manage,
+    Models,
     Diagnostics,
     Logs(LogView),
     Usage,
     Help,
+}
+
+struct Row {
+    index: usize,
+    heading: bool,
+}
+
+impl Row {
+    fn item(index: usize) -> Self {
+        Self {
+            index,
+            heading: false,
+        }
+    }
 }
 
 pub struct Popup {
@@ -48,7 +63,7 @@ pub struct Popup {
     pub list: List,
     pub transcript: Transcript,
     pub filter: Editor,
-    visible: Vec<usize>,
+    visible: Vec<Row>,
     tab: usize,
 }
 
@@ -88,7 +103,7 @@ impl Popup {
     }
 
     fn models(&self) -> bool {
-        self.has_tabs() && self.tab == 1
+        matches!(self.kind, Dialog::Models) || (self.has_tabs() && self.tab == 1)
     }
 
     pub fn scroll(&mut self) -> &mut Scroll {
@@ -99,10 +114,26 @@ impl Popup {
         }
     }
 
+    pub fn heading(&self, index: usize) -> bool {
+        self.visible.get(index).is_some_and(|row| row.heading)
+    }
+
+    pub fn step(&mut self, by: isize) {
+        self.list.step(by);
+        if self.heading(self.list.selected) {
+            self.list.step(if by < 0 && self.list.selected > 0 {
+                -1
+            } else {
+                1
+            });
+        }
+    }
+
     pub fn action(&self, catalog: &Catalog) -> Option<Request> {
         let i = self.list.selected;
         if self.models() {
-            let model = catalog.snapshot.models.get(*self.visible.get(i)?)?;
+            let row = self.visible.get(i).filter(|row| !row.heading)?;
+            let model = catalog.snapshot.models.get(row.index)?;
             return Some(Request::SetEnabled(
                 Resource::Model(model.id.clone()),
                 !model.enabled,
@@ -110,7 +141,7 @@ impl Popup {
         }
         match &self.kind {
             Dialog::Sessions(items) => Some(Request::Resume(
-                items.get(*self.visible.get(i)?)?.id.clone(),
+                items.get(self.visible.get(i)?.index)?.id.clone(),
             )),
             Dialog::Manage => {
                 let item = Resource::Mod(catalog.installed.get(i)?.clone());
@@ -180,6 +211,7 @@ impl Popup {
             Dialog::Node(_) | Dialog::Logs(_) => (110, 44),
             Dialog::Module(_) => (78, 21),
             Dialog::Sessions(items) => (90, list_height(items.len()) + 1),
+            Dialog::Models => return self.layout_models(input, catalog),
             Dialog::Manage => {
                 let count = if self.models() {
                     catalog.snapshot.models.len()
@@ -219,6 +251,10 @@ impl Popup {
             Dialog::Module(name) => format!("◇ {name}"),
             Dialog::Sessions(_) => "切换会话".into(),
             Dialog::Manage => "Mod 管理".into(),
+            Dialog::Models => {
+                let selected = catalog.snapshot.models.iter().filter(|m| m.enabled).count();
+                format!("模型列表 {selected}/{}", catalog.snapshot.models.len())
+            }
             Dialog::Logs(view) => view.title(logs, &self.transcript.pane),
             Dialog::Diagnostics => "Mod 扫描诊断".into(),
             Dialog::Help => "使用帮助".into(),
@@ -238,16 +274,28 @@ impl Popup {
             .border_style(fg(LINE))
             .title(Span::styled(format!(" {title} "), fg(MINT).bold()))
             .title(Line::styled(" × ", fg(MUTED)).right_aligned());
-        frame.buffer_mut().set_style(screen, Style::new().dim());
+        let drawer = matches!(self.kind, Dialog::Models);
+        if !drawer {
+            frame.buffer_mut().set_style(screen, Style::new().dim());
+        }
         frame.render_widget(Clear, self.area);
-        frame.render_widget(block, self.area);
-        self.body = inset(self.area, 2, if self.area.height >= 8 { 2 } else { 1 });
+        if drawer && self.area.height < 4 {
+            self.body = self.area;
+            frame.render_widget(Block::new().style(fg(TEXT).bg(PANEL)), self.area);
+        } else {
+            frame.render_widget(block, self.area);
+            self.body = inset(
+                self.area,
+                2,
+                if !drawer && self.area.height >= 8 {
+                    2
+                } else {
+                    1
+                },
+            );
+        }
         if self.has_tabs() {
             self.draw_tabs(frame);
-        }
-        if self.models() {
-            self.draw_models(frame, catalog);
-            return;
         }
         let width = self.body.width.saturating_sub(1).max(1);
         match &mut self.kind {
@@ -275,10 +323,10 @@ impl Popup {
                                 .as_ref()
                                 .is_some_and(|s| s.to_lowercase().contains(&filter))
                     })
-                    .map(|(i, _)| i)
+                    .map(|(i, _)| Row::item(i))
                     .collect();
                 draw_list(frame, self.body, &mut self.list, self.visible.len(), |i| {
-                    let item = &items[self.visible[i]];
+                    let item = &items[self.visible[i].index];
                     let busy = current.busy.contains(&item.id);
                     let (icon, color) = match (current.id == item.id, busy) {
                         (true, true) => ("◆▶", MINT),
@@ -308,6 +356,10 @@ impl Popup {
                     ])
                 });
                 return;
+            }
+            Dialog::Models => return self.draw_quick_models(frame, catalog),
+            Dialog::Manage | Dialog::Module(_) if self.tab == 1 => {
+                return self.draw_models(frame, catalog);
             }
             Dialog::Manage => {
                 self.draw_mods(frame, catalog);

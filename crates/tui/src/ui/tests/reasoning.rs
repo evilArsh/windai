@@ -1,5 +1,6 @@
-use super::{App, DOWN, Dialog, draw, key, line, mouse, present, running};
+use super::{Action, App, DOWN, DRAG, Dialog, UP, draw, key, line, mouse, present, running};
 use crate::backend::{Current, Stream, Update, View};
+use crate::ui::theme::{BG, IRIS, REASONING_BG, SELECTED, TEXT};
 use agent::block::Block;
 use agent::context::{Context, Kind, TurnId};
 use agent::log::fold;
@@ -38,11 +39,17 @@ fn reasoning_is_independent_per_block_and_remains_open_when_the_stream_finishes(
     let screen = draw(&mut app, 100, 24);
     assert!(!app.main.pane.doc.text().contains("思路"));
     let row = (0..24)
-        .find(|&y| line(&screen, y).contains("▸ 思考过程"))
+        .find(|&y| line(&screen, y).contains("▸ thinking"))
         .unwrap();
     let x = app.screen.main.x;
+    assert_eq!(screen[(x, row)].fg, IRIS);
+    assert_eq!(screen[(x, row)].bg, REASONING_BG);
+    assert_eq!(screen[(x, row + 1)].bg, BG);
     mouse(&mut app, DOWN, x, row);
-    draw(&mut app, 100, 24);
+    let screen = draw(&mut app, 100, 24);
+    assert!(line(&screen, row).contains("▾ thinking"));
+    assert_eq!(screen[(x, row + 1)].fg, TEXT);
+    assert_eq!(screen[(x, row + 1)].bg, REASONING_BG);
     assert!(app.main.pane.doc.text().contains("思路"));
     streaming(&mut app, &tree, 1, "思路延续");
     draw(&mut app, 100, 24);
@@ -81,11 +88,13 @@ fn child_popup_can_expand_streamed_reasoning_and_keep_it_across_reopening() {
     app.open(Dialog::Node(2));
     let screen = draw(&mut app, 100, 26);
     let row = (0..26)
-        .find(|&y| line(&screen, y).contains("▸ 思考过程"))
+        .find(|&y| line(&screen, y).contains("▸ thinking"))
         .unwrap();
     let x = app.popup.as_ref().unwrap().body.x;
+    assert_eq!(screen[(x, row)].bg, REASONING_BG);
     mouse(&mut app, DOWN, x, row);
-    draw(&mut app, 100, 26);
+    let screen = draw(&mut app, 100, 26);
+    assert_eq!(screen[(x, row + 1)].bg, REASONING_BG);
     assert!(
         app.popup
             .as_ref()
@@ -141,7 +150,8 @@ fn restored_reasoning_starts_collapsed_and_toggling_never_changes_the_message() 
         turn.clone(),
         Kind::message(Message::new(Role::User, vec![Content::new_text("问题")])),
     );
-    let content = vec![reasoning("已恢复的推理"), Content::new_text("结论")];
+    let thought = "已恢复的推理包含自动换行的长段落和空行\n\n最后一行";
+    let content = vec![reasoning(thought), Content::new_text("结论")];
     let assistant = Context::new(
         1,
         turn.clone(),
@@ -168,11 +178,37 @@ fn restored_reasoning_starts_collapsed_and_toggling_never_changes_the_message() 
         },
         ..Current::default()
     }));
-    draw(&mut app, 100, 24);
-    assert!(!app.main.pane.doc.text().contains("已恢复的推理"));
+    draw(&mut app, 30, 24);
+    assert!(!app.main.pane.doc.text().contains(thought));
     key(&mut app, KeyCode::F(5));
-    draw(&mut app, 100, 24);
-    assert!(app.main.pane.doc.text().contains("已恢复的推理"));
+    let frame = draw(&mut app, 30, 24);
+    let area = app.screen.main;
+    let row = |text: &str| {
+        (area.y..area.bottom())
+            .find(|&y| line(&frame, y).contains(text))
+            .unwrap()
+    };
+    let heading = row("▾ thinking");
+    let answer = row("结论");
+    assert!(answer - heading >= 5);
+    assert_eq!(frame[(area.x, heading - 1)].bg, BG);
+    for y in heading..answer {
+        assert_eq!(frame[(area.x, y)].bg, REASONING_BG);
+        assert_eq!(frame[(area.right() - 2, y)].bg, REASONING_BG);
+    }
+    assert_eq!(frame[(area.x, answer)].bg, BG);
+    mouse(&mut app, DOWN, area.x, heading + 1);
+    mouse(&mut app, DRAG, area.right() - 2, answer - 1);
+    assert_eq!(
+        mouse(&mut app, UP, area.right() - 2, answer - 1),
+        Action::Copy(thought.into())
+    );
+    let frame = draw(&mut app, 30, 24);
+    assert_eq!(frame[(area.x, heading + 1)].bg, SELECTED.bg.unwrap());
+    key(&mut app, KeyCode::F(5));
+    let frame = draw(&mut app, 30, 24);
+    assert!(line(&frame, heading + 1).contains("结论"));
+    assert_eq!(frame[(area.x, heading + 1)].bg, BG);
     assert_eq!(
         nodes[0]
             .contexts()
@@ -217,7 +253,7 @@ fn toggling_one_reply_reuses_the_other_reasoning_headers_and_markdown() {
     let frame = draw(&mut app, 100, 28);
     assert_eq!(MARKDOWN_PARSES.get(), 1);
     let row = (0..28)
-        .find(|&y| line(&frame, y).contains("▸ 思考过程"))
+        .find(|&y| line(&frame, y).contains("▸ thinking"))
         .unwrap();
     let x = app.screen.main.x;
     mouse(&mut app, DOWN, x, row);

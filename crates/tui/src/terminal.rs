@@ -181,6 +181,10 @@ async fn run_app(
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         let next_frame = Instant::now() + Duration::from_millis(16);
+        let logs_visible = app.logs_visible();
+        if logs_visible {
+            logger.refresh(&mut app.logs);
+        }
         stdout().sync_update(|_| terminal.draw(|frame| app.draw(frame)))??;
         let mut scrolling = false;
         loop {
@@ -234,7 +238,7 @@ async fn run_app(
                     while let Ok(update) = updates.try_recv() { app.update(update); }
                 }
                 _ = ticks.tick() => {
-                    let changed = logger.refresh(&mut app.logs);
+                    let changed = logs_visible && logger.refresh(&mut app.logs);
                     if !app.tick() && !changed {continue;}
                 }
             }

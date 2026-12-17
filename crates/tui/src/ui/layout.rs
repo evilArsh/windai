@@ -5,10 +5,11 @@ use unicode_width::UnicodeWidthStr;
 #[derive(Default)]
 pub struct Screen {
     pub main: Rect,
+    pub activity: Rect,
+    pub models: Rect,
     pub usage: Rect,
     pub input_box: Rect,
     pub input: Rect,
-    pub logs: Rect,
     pub sidebar: Rect,
     pub menu: Rect,
 }
@@ -16,10 +17,7 @@ pub struct Screen {
 impl Screen {
     const SPLIT_WIDTH: u16 = 68;
 
-    pub fn split(mut area: Rect, visible: bool) -> (Rect, Rect, Rect) {
-        let log_height = u16::from(area.height >= 10);
-        area.height -= log_height;
-        let logs = Rect::new(area.x, area.bottom(), area.width, log_height);
+    pub fn split(mut area: Rect, visible: bool) -> (Rect, Rect) {
         let wide = area.width >= Self::SPLIT_WIDTH;
         let sidebar = if !visible {
             Rect::ZERO
@@ -30,12 +28,11 @@ impl Screen {
         } else {
             area
         };
-        (area, sidebar, logs)
+        (area, sidebar)
     }
 
-    pub fn new(left: Rect, mut sidebar: Rect, logs: Rect, rows: usize, commands: usize) -> Self {
-        let reserved = if commands > 0 { 3 } else { 2 };
-        let height = (rows.clamp(1, 6) as u16 + 2).min(left.height.saturating_sub(reserved));
+    pub fn new(left: Rect, mut sidebar: Rect, rows: usize, commands: usize, active: bool) -> Self {
+        let height = (rows.clamp(1, 6) as u16 + 2).min(left.height.saturating_sub(3));
         let input_box = Rect::new(
             left.x,
             left.bottom().saturating_sub(height),
@@ -48,14 +45,16 @@ impl Screen {
             left.width.saturating_sub(4),
             height.saturating_sub(2),
         );
+        let status_height = u16::from(commands == 0) + u16::from(active);
         let mut main = Rect::new(
             left.x.saturating_add(2),
             left.y,
             left.width.saturating_sub(3),
-            input_box.y.saturating_sub(left.y),
+            input_box.y.saturating_sub(left.y + status_height),
         );
+        let activity = Rect::new(main.x, main.bottom(), main.width, u16::from(active));
         if sidebar == left {
-            sidebar.height = input_box.y.saturating_sub(sidebar.y);
+            sidebar.height = main.height;
             main = Rect::ZERO;
         }
         let menu_height = if commands == 0 {
@@ -73,10 +72,11 @@ impl Screen {
         );
         Self {
             main,
+            activity,
+            models: Rect::ZERO,
             usage: Rect::ZERO,
             input_box,
             input,
-            logs,
             sidebar,
             menu,
         }

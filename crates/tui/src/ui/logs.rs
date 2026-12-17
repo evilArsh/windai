@@ -1,15 +1,11 @@
-use super::layout::fit;
 use super::text::Document;
-use super::theme::{BG, GOLD, IRIS, MINT, MUTED, PANEL, RED, SKY, TEXT, fg};
+use super::theme::{GOLD, IRIS, MINT, MUTED, RED, SKY, TEXT, fg};
 use super::transcript::Pane;
 use crate::logging::{Entry, History};
-use ratatui::Frame;
-use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
 use std::collections::VecDeque;
 use tracing::Level;
-use tracing::level_filters::LevelFilter;
 
 fn color(level: Level) -> Color {
     match level {
@@ -19,34 +15,6 @@ fn color(level: Level) -> Color {
         Level::DEBUG => SKY,
         Level::TRACE => IRIS,
     }
-}
-
-pub fn bar(frame: &mut Frame, area: Rect, history: &History) {
-    if area.is_empty() {
-        return;
-    }
-    let mut line = Line::styled(" 日志 ", fg(MUTED).bg(PANEL));
-    if history.level != LevelFilter::OFF
-        && let Some(entry) = history.entries.back()
-    {
-        let accent = color(entry.level);
-        line.push_span(Span::styled(
-            format!(" {} ", entry.level),
-            fg(BG).bg(accent).bold(),
-        ));
-        if area.width >= 84 {
-            line.push_span(Span::styled(
-                format!("  {} ", entry.time.format("%H:%M:%S")),
-                fg(MUTED),
-            ));
-        }
-        let room = usize::from(area.width).saturating_sub(line.width() + 2);
-        let first = entry.message.lines().next().unwrap_or(&entry.target);
-        line.push_span(Span::styled(format!(" {}", fit(first, room)), fg(TEXT)));
-    } else {
-        line.push_span(Span::raw(history.level.to_string()));
-    }
-    frame.render_widget(line, area);
 }
 
 #[derive(Default)]

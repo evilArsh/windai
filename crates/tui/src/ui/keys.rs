@@ -50,7 +50,9 @@ impl App {
     fn navigate(&mut self, code: KeyCode) {
         if let Some(popup) = &mut self.popup {
             if popup.is_list() {
-                choose(&mut popup.list, code);
+                if let Some(step) = navigation(code, popup.list.scroll.height) {
+                    popup.step(step);
+                }
             } else {
                 if code == KeyCode::End && matches!(popup.kind, Dialog::Logs(_)) {
                     popup.transcript.pane.selection = None;
@@ -82,6 +84,16 @@ impl App {
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Char('?')
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && self.popup.is_none()
+            && self.draft.is_none()
+            && self.editor.value.is_empty()
+        {
+            return self.execute(Command::Help);
+        }
         if key.code == KeyCode::F(6) {
             self.approvals.reopen(&self.current.approvals);
             return Action::None;
@@ -93,7 +105,7 @@ impl App {
                 _ => return Action::None,
             };
             if !transcript.toggle_reasoning(&mut self.reasoning, None) {
-                self.notice("没有可见的思考过程");
+                self.notice("没有可见的推理块");
             }
             return Action::None;
         }
@@ -131,6 +143,13 @@ impl App {
             return Action::Request(Request::NextReason);
         }
         match key.code {
+            KeyCode::F(9) if self.sidebar.visible && self.draft.is_none() => {
+                self.sidebar.toggle_tools(&self.current.view);
+            }
+            KeyCode::Esc if self.editor.argument().is_some() => {
+                self.editor = Default::default();
+                self.restore_draft();
+            }
             KeyCode::Esc => {
                 if self.draft.is_some() {
                     self.restore_draft();
@@ -143,11 +162,15 @@ impl App {
                 self.main.pane.selection = None;
                 return self.execute(Command::Cancel);
             }
-            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::PageUp | KeyCode::PageDown
+            KeyCode::Tab => {
+                if let Some(command) = self.editor.chosen() {
+                    self.complete(command);
+                }
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
                 if self.editor.chosen().is_some() =>
             {
                 match key.code {
-                    KeyCode::Tab => self.editor.complete(self.logs.level),
                     KeyCode::Down => self.editor.choose(1),
                     KeyCode::PageUp | KeyCode::PageDown => self.editor.page(
                         self.screen.menu.height.saturating_sub(2),
@@ -199,7 +222,9 @@ impl App {
             KeyCode::Enter if key.modifiers.is_empty() && popup.is_list() => {
                 return self.popup_action();
             }
-            KeyCode::Char(' ') if tabs && popup.is_list() => return self.popup_action(),
+            KeyCode::Char(' ') if popup.is_list() && !matches!(popup.kind, Dialog::Sessions(_)) => {
+                return self.popup_action();
+            }
             KeyCode::Tab | KeyCode::Right if tabs => popup.change_tab(1),
             KeyCode::BackTab | KeyCode::Left if tabs => popup.change_tab(-1),
             KeyCode::Char('d' | 'D') if plain && matches!(popup.kind, Dialog::Manage) => {

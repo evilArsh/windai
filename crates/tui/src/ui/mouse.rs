@@ -166,7 +166,9 @@ impl App {
                 if let Some(popup) = &mut self.popup
                     && popup.is_list()
                 {
-                    if let Some(index) = popup.list.hit(pos.y - popup.body.y) {
+                    if let Some(index) = popup.list.hit(pos.y - popup.body.y)
+                        && !popup.heading(index)
+                    {
                         popup.list.select(index);
                         return self.popup_action();
                     }
@@ -191,8 +193,8 @@ impl App {
             return Action::None;
         }
         self.main.pane.selection = None;
-        if self.screen.logs.contains(pos) {
-            self.open_logs();
+        if self.screen.models.contains(pos) {
+            self.open(Dialog::Models);
         } else if self.screen.usage.contains(pos) {
             self.open(Dialog::Usage);
         } else if self.screen.input_box.contains(pos) {
@@ -200,7 +202,9 @@ impl App {
                 self.start_text(Area::Input);
             }
         } else if self.screen.sidebar.contains(pos) {
-            if let Some(i) = self
+            if self.sidebar.tool_switch().contains(pos) {
+                self.sidebar.toggle_tools(&self.current.view);
+            } else if let Some(i) = self
                 .sidebar
                 .stack
                 .dividers

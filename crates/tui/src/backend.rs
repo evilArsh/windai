@@ -34,6 +34,7 @@ pub enum Request {
     List,
     Send(String),
     NextReason,
+    SetReason(Reason),
     Reload,
     SetEnabled(Resource, bool),
     Edit(Box<EditRequest>),
@@ -179,6 +180,11 @@ impl Backend {
         })
     }
 
+    async fn set_reason(&self, reason: Reason) -> Result<Update> {
+        self.topic.update_config(reason.config()).await?;
+        self.catalog(Refresh::Sync).await
+    }
+
     async fn request(&mut self, request: Request) -> Result<Update> {
         match request {
             Request::New => {
@@ -224,9 +230,9 @@ impl Backend {
                 let reason = Reason::selected(&snapshot.config)
                     .unwrap_or_default()
                     .next();
-                self.topic.update_config(reason.config()).await?;
-                return self.catalog(Refresh::Sync).await;
+                return self.set_reason(reason).await;
             }
+            Request::SetReason(reason) => return self.set_reason(reason).await,
             Request::Send(text) => {
                 tracing::trace!(session = %self.cache.current, "Enqueuing task");
                 self.cache
@@ -330,7 +336,7 @@ impl Backend {
 
 #[cfg(test)]
 mod tests {
-    use super::{Backend, Current, Request, Resource, SessionRow, Update};
+    use super::{Backend, Current, Reason, Request, Resource, SessionRow, Update};
     use agent::context::{Context, Kind, ModelId, TurnId};
     use agent::log::Log;
     use ai::{Content, Message, Role};
@@ -433,9 +439,12 @@ mod tests {
         assert_eq!(saved()["config"]["reason"], "medium");
         let config = [("temperature".into(), json!(0.2))].into_iter().collect();
         backend.topic.update_config(config).await.unwrap();
-        for level in ["high", "xhigh"] {
-            let Update::Resources(catalog, _) = backend.request(Request::NextReason).await.unwrap()
-            else {
+        for (request, level) in [
+            (Request::NextReason, "high"),
+            (Request::NextReason, "xhigh"),
+            (Request::SetReason(Reason::default().next()), "high"),
+        ] {
+            let Update::Resources(catalog, _) = backend.request(request).await.unwrap() else {
                 panic!("expected a topic snapshot")
             };
             assert_eq!(catalog.reason().label(), level);
@@ -450,14 +459,20 @@ mod tests {
         let mut reopened = open(tmp.path()).await.unwrap();
         assert_eq!(
             reopened.topic.snapshot().await.unwrap().config["reason"],
-            "xhigh"
+            "high"
         );
         fs::rename(&meta, meta.with_extension("backup")).unwrap();
         fs::create_dir(&meta).unwrap();
         assert!(reopened.request(Request::NextReason).await.is_err());
+        assert!(
+            reopened
+                .request(Request::SetReason(Reason::default()))
+                .await
+                .is_err()
+        );
         assert_eq!(
             reopened.topic.snapshot().await.unwrap().config["reason"],
-            "xhigh"
+            "high"
         );
         reopened.allocator.shutdown().await;
 

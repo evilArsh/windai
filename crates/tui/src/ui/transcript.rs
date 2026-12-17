@@ -6,7 +6,9 @@ use super::scroll::Scroll;
 #[cfg(test)]
 use super::tests::MARKDOWN_PARSES;
 use super::text::{Document, clean};
-use super::theme::{GOLD, IRIS, MINT, MUTED, Markdown, RED, SKY, TEXT, USER_BG, fg};
+use super::theme::{
+    GOLD, MINT, MUTED, Markdown, RED, SKY, TEXT, TOOL_REQUEST_BG, TOOL_RESULT_BG, USER_BG, fg,
+};
 use super::tool_name;
 use crate::backend::Stream;
 use agent::block::Block;
@@ -26,6 +28,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use tools::Tools;
 use tui_markdown::{Options, from_str_with_options};
+
+const TOOL_RESULT_ICON: &str = "📄";
 
 #[derive(Clone, Copy)]
 pub struct DisplayOptions<'a> {
@@ -78,7 +82,7 @@ pub struct Transcript {
     history_bytes: usize,
     tools: Tools,
     headings: Headings,
-    full_results: bool,
+    popup: bool,
     live: HashMap<i64, LiveBlock>,
     live_start: Option<usize>,
     details: bool,
@@ -88,7 +92,7 @@ pub struct Transcript {
 impl Transcript {
     pub fn for_popup() -> Self {
         Self {
-            full_results: true,
+            popup: true,
             ..Self::default()
         }
     }
@@ -147,7 +151,7 @@ impl Transcript {
         if switched {
             self.pane.scroll = Scroll::tail();
         }
-        if !self.full_results && !same_history {
+        if !self.popup && !same_history {
             let start = if switched || changed {
                 self.tools = Tools::default();
                 0
@@ -292,9 +296,10 @@ impl Transcript {
             if let Some(progress) = &live.progress {
                 doc.raw(progress, fg(GOLD));
             }
-        } else if node.phase().is_running() {
+            doc.background(offset, TOOL_RESULT_BG);
+        } else if self.popup && node.phase().is_running() {
             doc.push(Span::styled("◌ 正在请求…", fg(MINT)));
-        } else if node.phase().is_awaiting() {
+        } else if self.popup && node.phase().is_awaiting() {
             doc.push(Span::styled("◷ 等待子实例…", fg(GOLD)));
         }
         if !node.pending().is_empty() {
@@ -393,8 +398,7 @@ fn render_message(
     };
     let start = doc.len();
     match message.role {
-        Role::User | Role::Assistant => (),
-        Role::Tool => doc.push(Span::styled("↳ 工具结果", fg(IRIS))),
+        Role::User | Role::Assistant | Role::Tool => (),
         Role::System if !details => {
             doc.push(Span::styled("▸ 系统上下文", fg(MUTED)));
             doc.push("");
@@ -466,14 +470,18 @@ fn render_part(doc: &mut Document, part: &Content, markdown: bool) {
             call_arguments,
             ..
         } => {
-            doc.raw(&format!("🔧 {}", tool_name(call_name)), fg(IRIS).bold());
+            let start = doc.len();
+            doc.raw(&format!("🔧 {}", tool_name(call_name)), fg(GOLD).bold());
             if let Some(args) = call_arguments.as_deref().and_then(display_arguments) {
                 doc.raw(&args, fg(MUTED));
             }
+            doc.background(start, TOOL_REQUEST_BG);
         }
         Content::ToolCallRes { call_id, content } => {
-            doc.raw(&format!("└ {call_id}"), fg(IRIS));
+            let start = doc.len();
+            doc.raw(&format!("{TOOL_RESULT_ICON} {call_id}"), fg(MINT).bold());
             doc.raw(&pretty(content), fg(TEXT));
+            doc.background(start, TOOL_RESULT_BG);
         }
         Content::Image { .. } => doc.raw("▧ 图片", fg(MUTED)),
         Content::File { source, .. } => doc.raw(

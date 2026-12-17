@@ -3,7 +3,7 @@ use super::scroll::List;
 use super::theme::{GOLD, IRIS, LINE, MINT, MUTED, PANEL, RED, SKY, SURFACE, TEXT, fg};
 use super::tool_name;
 use crate::backend::{Catalog, View};
-use agent::tree::{Node, NodeId, Phase};
+use agent::tree::{Node, NodeId, Phase, Spawn};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -95,6 +95,8 @@ pub struct Sidebar {
     pub visible: bool,
     pub layers: Vec<Layer>,
     pub stack: Stack,
+    show_tools: bool,
+    tool_count: usize,
 }
 
 impl Default for Sidebar {
@@ -104,20 +106,38 @@ impl Default for Sidebar {
             visible: false,
             stack: Stack::new(layers.len()),
             layers,
+            show_tools: false,
+            tool_count: 0,
         }
     }
 }
 
 impl Sidebar {
+    pub fn toggle_tools(&mut self, view: &View) {
+        self.show_tools = !self.show_tools;
+        self.layers[0].list.scroll.follow = false;
+        self.tree(view, false);
+    }
+
     pub fn tree(&mut self, view: &View, reset: bool) {
         let layer = &mut self.layers[0];
         if reset {
             layer.list = List::default();
         }
+        let selected = match layer.target() {
+            Some(Target::Node(id)) if !reset => Some(id),
+            _ => None,
+        };
+        let mut selection = 0;
+        self.tool_count = 0;
         layer.items.clear();
         let Some(root) = view.root() else { return };
         let mut stack = vec![(root, String::new(), true)];
         while let Some((node, prefix, last)) = stack.pop() {
+            let row = layer.items.len();
+            if selected == Some(node.id()) {
+                selection = row;
+            }
             let branch = if node.parent().is_none() {
                 ""
             } else if last {
@@ -148,11 +168,25 @@ impl Sidebar {
             } else {
                 prefix + if last { "  " } else { "│ " }
             };
-            for (i, id) in node.children().iter().enumerate().rev() {
-                if let Some(child) = view.node(*id) {
-                    stack.push((child, child_prefix.clone(), i + 1 == node.children().len()));
+            let mut last = true;
+            for &id in node.children().iter().rev() {
+                let Some(child) = view.node(id) else { continue };
+                if child.spawn().is_some_and(Spawn::is_call) {
+                    self.tool_count += 1;
+                    if !self.show_tools {
+                        if selected == Some(id) {
+                            selection = row;
+                        }
+                        continue;
+                    }
                 }
+                stack.push((child, child_prefix.clone(), last));
+                last = false;
             }
+        }
+        if layer.list.selected != selection {
+            layer.list.update(layer.items.len(), layer.area.height);
+            layer.list.select(selection);
         }
     }
 
@@ -170,14 +204,36 @@ impl Sidebar {
             .collect();
     }
 
+    pub fn tool_switch(&self) -> Rect {
+        let panel = self.stack.panels[0];
+        Rect {
+            height: u16::from(panel.height > 1),
+            ..panel
+        }
+    }
+
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
         self.stack.split(area);
         if area.is_empty() {
             return;
         }
         frame.render_widget(Block::new().style(Style::new().bg(PANEL)), area);
+        let switch = self.tool_switch();
+        let arrow = if self.show_tools { "▾" } else { "▸" };
+        frame.render_widget(
+            Line::from(vec![
+                Span::styled(format!(" {arrow} 工具实例"), fg(MINT).bold()),
+                Span::styled(format!(" ({})  F9", self.tool_count), fg(MUTED)),
+            ]),
+            switch,
+        );
         for (i, layer) in self.layers.iter_mut().enumerate() {
-            layer.draw(frame, self.stack.panels[i]);
+            let mut panel = self.stack.panels[i];
+            if i == 0 {
+                panel.y += switch.height;
+                panel.height -= switch.height;
+            }
+            layer.draw(frame, panel);
         }
         for &divider in &self.stack.dividers {
             let line = "─".repeat(usize::from(divider.width));

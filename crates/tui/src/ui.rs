@@ -1,3 +1,4 @@
+mod activity;
 mod approval;
 mod arguments;
 mod command;
@@ -19,6 +20,7 @@ mod widgets;
 
 use crate::backend::{Catalog, Current, Refresh, Request, Resource, Update};
 use crate::logging::History;
+use activity::Activity;
 use agent::tools::{SEPARATOR, ToolId};
 use approval::Approvals;
 use command::Command;
@@ -103,6 +105,7 @@ pub struct App {
     draft: Option<Editor>,
     main: Transcript,
     reasoning: Reasoning,
+    activity: Option<Activity>,
     usage: Option<usage::Totals>,
     sidebar: Sidebar,
     popup: Option<Popup>,
@@ -150,15 +153,39 @@ impl App {
     pub fn tick(&mut self) -> bool {
         let now = Instant::now();
         let expired = self.notice.take_if(|n| n.until <= now).is_some();
-        self.auto_scroll() || expired
+        self.auto_scroll() || expired || !self.screen.activity.is_empty()
+    }
+
+    fn clear_active_input(&mut self) -> bool {
+        if let Some(popup) = &mut self.popup
+            && matches!(popup.kind, Dialog::Sessions(_))
+            && self.draft.is_none()
+        {
+            if popup.filter.value.is_empty() {
+                return false;
+            }
+            popup.filter = Editor::default();
+            popup.list = Default::default();
+        } else if !self.editor.value.is_empty() {
+            self.editor = self.draft.take().unwrap_or_default();
+        } else {
+            return false;
+        }
+        self.mouse = Mouse::default();
+        true
     }
 
     fn interrupt(&mut self, now: Instant) -> Action {
-        if self.interrupt.take().is_some_and(|until| until > now) {
+        let previous = self.interrupt.take();
+        let modal = self.approvals.visible() || self.management.is_some();
+        if !modal && self.clear_active_input() {
+            return Action::None;
+        }
+        if previous.is_some_and(|until| until > now) {
             return Action::Quit;
         }
         self.interrupt = Some(now + Duration::from_secs(2));
-        self.copy()
+        if modal { Action::None } else { self.copy() }
     }
 
     pub fn update(&mut self, update: Update) {
@@ -178,7 +205,9 @@ impl App {
                     switched || !Arc::ptr_eq(&current.view.nodes, &self.current.view.nodes);
                 if changed {
                     self.sidebar.tree(&current.view, switched);
-                    self.usage = current.view.root().and_then(usage::Totals::of);
+                    let root = current.view.root();
+                    self.activity = root.and_then(Activity::of);
+                    self.usage = root.and_then(usage::Totals::of);
                 }
                 self.current = current;
                 self.main.dirty = true;
@@ -240,14 +269,14 @@ impl App {
     fn open(&mut self, kind: Dialog) {
         self.restore_draft();
         self.mouse = Mouse::default();
-        if matches!(kind, Dialog::Manage | Dialog::Module(_)) {
+        if matches!(kind, Dialog::Manage | Dialog::Module(_) | Dialog::Models) {
             self.notice = None;
         }
         self.popup = Some(Popup::new(kind));
     }
 
-    fn open_logs(&mut self) {
-        self.open(Dialog::Logs(Default::default()));
+    pub fn logs_visible(&self) -> bool {
+        matches!(self.popup.as_ref().map(|p| &p.kind), Some(Dialog::Logs(_)))
     }
 
     fn activate(&mut self, i: usize) {
@@ -283,15 +312,15 @@ impl App {
             && self.editor.value.starts_with('/')
             && !self.editor.value.starts_with("//")
         {
-            if self.editor.level_argument().is_some() {
-                self.notice("无效日志等级");
-            } else {
-                self.notice("未知指令");
-            }
+            self.notice(match self.editor.argument() {
+                Some((Command::Efforts, _)) => "无效思考级别",
+                Some((Command::LogLevel, _)) => "无效日志等级",
+                _ => "未知指令",
+            });
             return Action::None;
         }
         if let Some(command) = command {
-            if command != Command::LogLevel {
+            if !matches!(command, Command::LogLevel | Command::Efforts) {
                 self.editor = Editor::default();
                 self.restore_draft();
             }

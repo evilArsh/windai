@@ -1,4 +1,4 @@
-use super::{Dialog, Popup, draw_list};
+use super::{Dialog, Popup, Row, draw_list};
 use crate::backend::Catalog;
 use crate::ui::layout::fit;
 use crate::ui::text::clean;
@@ -15,7 +15,13 @@ fn checkbox(width: u16, name: &str, checked: bool, available: bool) -> Line<'sta
     } else {
         ("○", MUTED)
     };
-    let status = if available { "" } else { "配置不可用" };
+    let status = if available {
+        ""
+    } else if width < 22 {
+        "!"
+    } else {
+        "配置不可用"
+    };
     let room = usize::from(width).saturating_sub(status.width() + 6);
     let name = fit(name, room);
     let mut line = Line::from(vec![
@@ -49,6 +55,52 @@ impl Popup {
         });
     }
 
+    pub(super) fn layout_models(&mut self, input: Rect, catalog: &Catalog) {
+        self.visible.clear();
+        let mut previous = None;
+        let mut width = 30;
+        for (index, model) in catalog.snapshot.models.iter().enumerate() {
+            let source = model.id.source.as_str();
+            if previous != Some(source) {
+                self.visible.push(Row {
+                    index,
+                    heading: true,
+                });
+                width = width.max(source.width() + 6);
+                previous = Some(source);
+            }
+            self.visible.push(Row::item(index));
+            width = width.max(model.id.name.width() + if model.available { 10 } else { 20 });
+        }
+        let bottom = input.y.saturating_sub(1);
+        let height = (self.visible.len() + 2).clamp(4, 18) as u16;
+        let height = height.min(bottom);
+        let width = width.min(usize::from(input.width.saturating_sub(2))) as u16;
+        self.area = Rect::new(input.x + 1, bottom - height, width, height);
+    }
+
+    pub(super) fn draw_quick_models(&mut self, frame: &mut Frame, catalog: &Catalog) {
+        let area = self.body;
+        self.list.update(self.visible.len(), area.height);
+        if self.visible.is_empty() {
+            frame.render_widget(Span::styled("暂无模型", fg(GOLD)), area);
+            return;
+        }
+        if self.heading(self.list.selected) {
+            self.list.step(1);
+        }
+        draw_list(frame, area, &mut self.list, self.visible.len(), |i| {
+            let row = &self.visible[i];
+            let model = &catalog.snapshot.models[row.index];
+            if row.heading {
+                let label = fit(&model.id.source, usize::from(area.width.saturating_sub(2)));
+                Line::styled(label, fg(SKY).bold())
+            } else {
+                checkbox(area.width, &model.id.name, model.enabled, model.available)
+            }
+        });
+    }
+
     pub(super) fn draw_models(&mut self, frame: &mut Frame, catalog: &Catalog) {
         let source = match &self.kind {
             Dialog::Module(name) => Some(name),
@@ -59,7 +111,7 @@ impl Popup {
             .iter()
             .enumerate()
             .filter(|(_, model)| source.is_none_or(|name| name == &model.id.source))
-            .map(|(i, _)| i)
+            .map(|(i, _)| Row::item(i))
             .collect();
         if self.visible.is_empty() {
             self.list.update(0, self.body.height);
@@ -77,7 +129,7 @@ impl Popup {
         self.body.height -= height;
         let area = self.body;
         draw_list(frame, area, &mut self.list, self.visible.len(), |i| {
-            let model = &models[self.visible[i]];
+            let model = &models[self.visible[i].index];
             let name = if source.is_some() {
                 model.id.name.clone()
             } else {
@@ -88,7 +140,7 @@ impl Popup {
         if height == 0 {
             return;
         }
-        let model = &models[self.visible[self.list.selected]];
+        let model = &models[self.visible[self.list.selected].index];
         let preview = Rect::new(area.x, area.bottom() + 1, area.width, height - 1);
         let mut text = Vec::new();
         if let Some(window) = &model.context_window {

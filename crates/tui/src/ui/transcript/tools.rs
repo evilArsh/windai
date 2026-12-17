@@ -1,7 +1,7 @@
-use super::{Transcript, pretty, render_part};
+use super::{TOOL_RESULT_ICON, Transcript, pretty, render_part};
 use crate::ui::layout::fit;
 use crate::ui::text::Document;
-use crate::ui::theme::{IRIS, MUTED, RED, fg};
+use crate::ui::theme::{MINT, MUTED, RED, TOOL_RESULT_BG, fg};
 use crate::ui::tool_name;
 use agent::context::{Context, StopReason};
 use ai::{Content, Role};
@@ -25,23 +25,23 @@ pub(super) struct ToolItem {
 impl ToolItem {
     fn header(&self, width: usize) -> Line<'static> {
         let marker = if self.expanded { "▾ " } else { "▸ " };
-        let label = match (self.aborted, width >= 32) {
-            (true, true) => "已中止 ",
-            (true, false) => "×",
-            (false, true) => "结果 ",
-            (false, false) => "",
+        let (icon, color) = match (self.aborted, width >= 32) {
+            (true, true) => ("已中止", RED),
+            (true, false) => ("×", RED),
+            (false, _) => (TOOL_RESULT_ICON, MINT),
         };
-        let number = format!("#{} ", self.number);
-        let room = width.saturating_sub(marker.width() + label.width() + number.width());
+        let number = format!(" #{} ", self.number);
+        let room = width.saturating_sub(marker.width() + icon.width() + number.width());
         Line::from(vec![
-            Span::styled(marker, fg(IRIS).bold()),
-            Span::styled(label, fg(if self.aborted { RED } else { MUTED })),
+            Span::styled(marker, fg(color).bold()),
+            Span::styled(icon, fg(color)),
             Span::styled(number, fg(MUTED)),
-            Span::styled(fit(&self.name, room), fg(IRIS)),
+            Span::styled(fit(&self.name, room), fg(color)),
         ])
     }
 
     pub(super) fn render(&self, doc: &mut Document, context: &Context) {
+        let start = doc.len();
         doc.push(self.header(doc.width()));
         if self.expanded
             && let Some(message) = context.message_data()
@@ -52,6 +52,9 @@ impl ToolItem {
                     _ => render_part(doc, part, false),
                 }
             }
+        }
+        doc.background(start, TOOL_RESULT_BG);
+        if self.expanded {
             doc.push("");
         }
     }

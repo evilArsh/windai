@@ -1,6 +1,6 @@
 use super::Transcript;
 use crate::ui::text::Document;
-use crate::ui::theme::{IRIS, MUTED, fg};
+use crate::ui::theme::{IRIS, REASONING_BG, TEXT, fg};
 use agent::context::Context;
 use agent::tree::NodeId;
 use ratatui::text::Span;
@@ -109,13 +109,15 @@ impl Transcript {
 }
 
 pub(super) fn render(doc: &mut Document, content: &str, expanded: bool) {
+    let start = doc.len();
     let label = if expanded {
-        "▾ 思考过程"
+        "▾ thinking"
     } else {
-        "▸ 思考过程"
+        "▸ thinking"
     };
     doc.push(Span::styled(label, fg(IRIS).bold()));
     if expanded {
-        doc.raw(content, fg(MUTED).italic());
+        doc.raw(content, fg(TEXT).italic());
     }
+    doc.background(start, REASONING_BG);
 }

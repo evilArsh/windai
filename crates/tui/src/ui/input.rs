@@ -2,6 +2,7 @@ use super::command::Command;
 use super::scroll::Scroll;
 use super::text::{Document, clean};
 use super::theme::{TEXT, fg};
+use super::{REASONS, Reason};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -37,21 +38,31 @@ impl Editor {
         self.cursor == 0 || self.selection().is_some_and(|range| range.start == 0)
     }
 
-    pub fn level_argument(&self) -> Option<&str> {
+    pub fn argument(&self) -> Option<(Command, &str)> {
         if self.options.is_some() {
             return None;
         }
-        let (cmd, arg) = self.value.split_once(char::is_whitespace)?;
-        cmd.eq_ignore_ascii_case(Command::LogLevel.as_ref())
-            .then(|| arg.trim())
+        let (name, arg) = self.value.split_once(char::is_whitespace)?;
+        let command = [Command::Efforts, Command::LogLevel]
+            .into_iter()
+            .find(|command| name.eq_ignore_ascii_case(command.as_ref()))?;
+        Some((command, arg.trim()))
     }
 
     pub fn commands(&self) -> Vec<Command> {
         if !self.value.starts_with('/') {
             return Vec::new();
         }
-        if let Some(arg) = self.level_argument() {
+        if let Some((command, arg)) = self.argument() {
             let prefix = arg.to_ascii_lowercase();
+            if command == Command::Efforts {
+                return REASONS
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, label)| label.starts_with(&prefix))
+                    .map(|(index, _)| Command::SetReason(Reason(index)))
+                    .collect();
+            }
             return LEVELS
                 .into_iter()
                 .filter(|level| level.to_string().starts_with(&prefix))
@@ -95,24 +106,16 @@ impl Editor {
         }
     }
 
-    pub fn show_levels(&mut self, level: LevelFilter) {
-        *self = Self::default();
-        self.insert(Command::LogLevel.as_ref());
-        self.insert(" ");
-        self.choice = LEVELS
-            .iter()
-            .position(|item| *item == level)
-            .unwrap_or_default();
-    }
-
-    pub fn complete(&mut self, level: LevelFilter) {
-        if let Some(cmd) = self.chosen() {
-            if cmd == Command::LogLevel {
-                self.show_levels(level);
-            } else {
-                self.select(0, self.value.len());
-                self.insert(&cmd.name());
-            }
+    pub fn complete(&mut self, command: Command, current: Option<Command>) {
+        self.select(0, self.value.len());
+        self.insert(&command.name());
+        if let Some(current) = current {
+            self.insert(" ");
+            self.choice = self
+                .commands()
+                .iter()
+                .position(|&item| item == current)
+                .unwrap_or_default();
         }
     }
 
@@ -323,7 +326,7 @@ mod tests {
         assert_eq!(editor.chosen(), Some(Command::Resume));
         editor.choose(-1);
         assert_eq!(editor.chosen(), Some(Command::Reload));
-        editor.complete(LevelFilter::INFO);
+        editor.complete(editor.chosen().unwrap(), None);
         assert_eq!(editor.value, "/reload");
     }
 

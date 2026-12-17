@@ -1,6 +1,6 @@
 use super::dialog::{Dialog, Popup};
 use super::mouse::Mouse;
-use super::{Action, App};
+use super::{Action, App, Reason};
 use crate::backend::Request;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::borrow::Cow;
@@ -14,6 +14,9 @@ pub enum Command {
     Help,
     Init,
     Mods,
+    Models,
+    Efforts,
+    SetReason(Reason),
     Context,
     Logs,
     Usage,
@@ -33,6 +36,8 @@ impl Command {
         Self::Help,
         Self::Init,
         Self::Mods,
+        Self::Models,
+        Self::Efforts,
         Self::Context,
         Self::Logs,
         Self::Sidebar,
@@ -47,6 +52,9 @@ impl Command {
 
     pub fn name(&self) -> Cow<'_, str> {
         match self {
+            Self::SetReason(reason) => {
+                format!("{} {}", Self::Efforts.as_ref(), reason.label()).into()
+            }
             Self::SetLevel(level) => format!("{} {level}", Self::LogLevel.as_ref()).into(),
             _ => self.as_ref().into(),
         }
@@ -57,11 +65,14 @@ impl Command {
             Self::Help => ("使用帮助", "F1"),
             Self::Init => ("配置语言模型", ""),
             Self::Mods => ("管理 Mod 和模型", "F2"),
+            Self::Models => ("快速选择模型", "F8"),
+            Self::Efforts => ("选择思考级别", "Shift+Tab"),
+            Self::SetReason(_) => ("", ""),
             Self::Context => ("展开或折叠系统上下文和资源更新", "F3"),
             Self::Logs => ("运行日志", "F4"),
             Self::Usage => ("查看会话用量和缓存命中率", ""),
             Self::Sidebar => ("切换侧栏", "F7"),
-            Self::New => ("新建会话", ""),
+            Self::New => ("新建会话", "Ctrl+L"),
             Self::Resume => ("切换会话", ""),
             Self::Reload => ("重新扫描 Mod", ""),
             Self::LogLevel => ("设置日志等级", ""),
@@ -91,7 +102,9 @@ impl Command {
             KeyCode::F(3) => Self::Context,
             KeyCode::F(4) => Self::Logs,
             KeyCode::F(7) => Self::Sidebar,
+            KeyCode::F(8) => Self::Models,
             KeyCode::Char('d') if ctrl => Self::Quit,
+            KeyCode::Char('l') if ctrl => Self::New,
             KeyCode::Char('x') if ctrl => Self::Cancel,
             _ => return None,
         })
@@ -132,19 +145,23 @@ impl App {
             Command::Help => self.open(Dialog::Help),
             Command::Init => self.start_init(),
             Command::Mods => self.open(Dialog::Manage),
-            Command::Context => self.details = !self.details,
-            Command::Logs
-                if matches!(self.popup.as_ref().map(|p| &p.kind), Some(Dialog::Logs(_))) =>
-            {
-                self.popup = None
+            Command::Models => {
+                if matches!(self.popup.as_ref().map(|p| &p.kind), Some(Dialog::Models)) {
+                    self.popup = None;
+                } else {
+                    self.open(Dialog::Models);
+                }
             }
-            Command::Logs => self.open_logs(),
+            Command::Context => self.details = !self.details,
+            Command::Logs if self.logs_visible() => self.popup = None,
+            Command::Logs => self.open(Dialog::Logs(Default::default())),
             Command::Usage => self.open(Dialog::Usage),
             Command::Sidebar => self.toggle_sidebar(),
             Command::New => return Action::Request(Request::New),
             Command::Resume => return Action::Request(Request::List),
             Command::Reload => return Action::Request(Request::Reload),
-            Command::LogLevel => self.editor.show_levels(self.logs.level),
+            Command::Efforts | Command::LogLevel => self.complete(command),
+            Command::SetReason(reason) => return Action::Request(Request::SetReason(reason)),
             Command::SetLevel(level) => return Action::LogLevel(level),
             Command::Cancel => {
                 let node = match self.popup.as_ref().map(|p| &p.kind) {
@@ -161,6 +178,15 @@ impl App {
             Command::Quit => return Action::Quit,
         }
         Action::None
+    }
+
+    pub(super) fn complete(&mut self, command: Command) {
+        let current = match command {
+            Command::Efforts => Some(Command::SetReason(self.catalog.reason())),
+            Command::LogLevel => Some(Command::SetLevel(self.logs.level)),
+            _ => None,
+        };
+        self.editor.complete(command, current);
     }
 
     fn toggle_sidebar(&mut self) {
