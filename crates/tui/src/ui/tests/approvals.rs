@@ -2,9 +2,9 @@ use super::{App, DOWN, Dialog, draw, key, line, mouse, running};
 use crate::backend::{Approval, ApprovalId, Current, Request, Update, View};
 use crate::ui::Action;
 use agent::context::{Kind, ModelId};
-use agent::tools::{CallOptions, Mode};
+use agent::tools::{CallOptions, Mode, ToolId};
 use agent::tree::event;
-use agent::tree::{Plan, Spawn, SpawnTarget, Step};
+use agent::tree::{Plan, Spawn, Step};
 use ai::{Content, Message, Role};
 use crossterm::event::{Event, KeyCode};
 use serde_json::json;
@@ -25,23 +25,22 @@ fn request(session: &str) -> Arc<Approval> {
             source: "demo".into(),
             name: "chat".into(),
         }),
-        spawn: Spawn {
-            tool: "edit".into(),
-            options: CallOptions {
+        spawn: Spawn::new(
+            ToolId::new("local", "demo", "fs", "edit"),
+            "shared",
+            json!({
+                "path": "/tmp/demo",
+                "nested": [{"api_key": "do-not-display"}],
+                "headers": {"Authorization": "do-not-display"},
+                "env": {"X": "do-not-display"}
+            }),
+            CallOptions {
                 approval: true,
                 mode: Mode::Background,
                 ..Default::default()
             },
-            target: SpawnTarget::ToolCall {
-                call_id: "shared".into(),
-                params: json!({
-                    "path": "/tmp/demo",
-                    "nested": [{"api_key": "do-not-display"}],
-                    "headers": {"Authorization": "do-not-display"},
-                    "env": {"X": "do-not-display"}
-                }),
-            },
-        },
+        )
+        .unwrap(),
     })
 }
 

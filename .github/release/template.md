@@ -9,8 +9,6 @@
 [![Linux ARM64](https://img.shields.io/badge/Linux-ARM64-C47500?style=for-the-badge&logo=linux&logoColor=white&labelColor=26334D)]({{linux-arm64}})
 [![Android Termux ARM64](https://img.shields.io/badge/Android-Termux%20ARM64-07834D?style=for-the-badge&logo=android&logoColor=white&labelColor=26334D)]({{android-arm64}})
 
-Extract the archive, start `windai` in a terminal, and enter `/login` to add a model. Repeat `/login` for additional models and use `/models` to select them.
-
 [SHA-256 checksums]({{SHA256SUMS}})
 
 <!-- windai:/downloads -->

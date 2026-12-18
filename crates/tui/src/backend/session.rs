@@ -80,7 +80,7 @@ pub struct View {
 impl View {
     pub fn approval(&self, topic: &str, session: &str, node: &Node) -> Option<Approval> {
         let spawn = node.approval()?;
-        let call_id = spawn.call_id()?;
+        let call_id = spawn.info.call_id()?;
         let caller = node.parent().and_then(|id| self.node(id));
         let request =
             caller.and_then(|parent| parent.contexts().tool_request(node.by_turn()?, call_id));

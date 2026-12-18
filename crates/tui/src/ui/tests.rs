@@ -15,8 +15,9 @@ use crate::logging::Entry;
 use agent::block::Block;
 use agent::context::{Context, Kind, ModelId, TurnId};
 use agent::log::fold;
+use agent::tools::ToolId;
 use agent::tree::event;
-use agent::tree::{Plan, Spawn, SpawnTarget, Step, Tree};
+use agent::tree::{Plan, Spawn, Step, Tree};
 use ai::{AdapterType, Content, Message, Role, Usage};
 use chrono::NaiveTime;
 use crossterm::event::{
@@ -26,7 +27,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::Modifier;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::cell::Cell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -102,14 +103,15 @@ fn running(text: &str, children: i64) -> Tree {
     if children > 0 {
         let steps = (0..children)
             .map(|i| {
-                Step::Spawn(Spawn {
-                    tool: format!("child{i}"),
-                    options: Default::default(),
-                    target: SpawnTarget::ModelRun {
-                        call_id: Some(format!("call{i}")),
-                        input: vec![Content::new_text("child task")],
-                    },
-                })
+                Step::Spawn(
+                    Spawn::new(
+                        ToolId::model("demo", &format!("child{i}")),
+                        format!("call{i}"),
+                        json!([Content::new_text("child task")]),
+                        Default::default(),
+                    )
+                    .unwrap(),
+                )
             })
             .collect();
         tree.reduce(event::Event::Completed {
@@ -727,14 +729,15 @@ fn sidebar_toggle_gives_space_to_the_transcript_and_keeps_input_on_narrow_termin
 }
 
 fn tool_step(id: impl ToString) -> Step {
-    Step::Spawn(Spawn {
-        tool: "read".into(),
-        options: Default::default(),
-        target: SpawnTarget::ToolCall {
-            call_id: id.to_string(),
-            params: Value::Null,
-        },
-    })
+    Step::Spawn(
+        Spawn::new(
+            ToolId::new("local", "demo", "fs", "read"),
+            id.to_string(),
+            Value::Null,
+            Default::default(),
+        )
+        .unwrap(),
+    )
 }
 
 #[test]
@@ -747,14 +750,15 @@ fn sidebar_folds_tools_without_hiding_models_or_losing_the_selected_instance() {
     for _ in 0..2 {
         app.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
     }
-    let model = Step::Spawn(Spawn {
-        tool: "review".into(),
-        options: Default::default(),
-        target: SpawnTarget::ModelRun {
-            call_id: Some("delegate".into()),
-            input: vec![Content::new_text("Check")],
-        },
-    });
+    let model = Step::Spawn(
+        Spawn::new(
+            ToolId::model("demo", "review"),
+            "delegate",
+            json!([Content::new_text("Check")]),
+            Default::default(),
+        )
+        .unwrap(),
+    );
     tree.reduce(event::Event::Completed {
         node: 2,
         job: 2,
@@ -2378,18 +2382,19 @@ fn denying_a_fork_keeps_the_inherited_history_in_the_open_popup() {
             vec![Content::new_tool_req("call", "model", Some("{}"))],
         )),
         plan: Some(Plan {
-            steps: vec![Step::Spawn(Spawn {
-                tool: "model".into(),
-                options: CallOptions {
-                    fork: true,
-                    approval: true,
-                    ..Default::default()
-                },
-                target: SpawnTarget::ModelRun {
-                    call_id: Some("call".into()),
-                    input: vec![Content::new_text("Approval task")],
-                },
-            })],
+            steps: vec![Step::Spawn(
+                Spawn::new(
+                    ToolId::model("demo", "model"),
+                    "call",
+                    json!([Content::new_text("Approval task")]),
+                    CallOptions {
+                        fork: true,
+                        approval: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )],
         }),
     });
     present(&mut app, &tree, None);

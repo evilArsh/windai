@@ -57,7 +57,7 @@ fn open_session(
 - `append_prompt(node, prompt).await` queues a system or user prompt for the next batch of tasks. A prompt alone does not start a request.
 - Both methods fall back to the root for a missing or unknown node ID and create the root if necessary. External tool nodes and nodes waiting for approval ignore both commands.
 - `subscribe()` returns a receiver for future `Context` entries. Use `context.node` to group events by node. `Kind::Message` carries a complete message and `Kind::Phase` reports a transition.
-- On `Kind::Approve { call_id, tool, args, options }`, call `approve(node, call_id).await` or `deny(node, call_id, reason).await` with the **child node ID** from the entry. The request includes the original call name, the proposed input, and the scheduling options. The decision takes effect only if the child is still `Suspended` with the same call ID.
+- On `Kind::Approve { call_id, tool, args, options }`, call `approve(node, call_id).await` or `deny(node, call_id, reason).await` with the **child node ID** from the entry. The `tool` field contains the full structured address (`ToolId`) of the proposed model or external tool. The decision takes effect only if the child is still `Suspended` with the same call ID.
 
 These async commands return once the loop has processed them. Jobs run independently. The command channel holds 1,024 entries and senders wait when it fills. A stopped agent or closed channel yields `CoreError::Closed`. The broadcast channel retains 256 entries. A slow subscriber can receive `RecvError::Lagged` and use `snapshot().await` to refresh its view. The log cannot recover missed streaming deltas or phase changes.
 
@@ -121,7 +121,9 @@ When a model requests calls, the parent records the assistant message with `Stop
 
 Before continuing, the parent records the tool results and combines queued tasks in arrival order into one user message. The turn keeps its `turn_id` and `by_turn`. If the model gives a final answer instead of requesting calls, queued tasks start a new turn.
 
-System prompts enter history as `Kind::Prompt`. The agent records user prompts as `Kind::PromptUpdate` and prepends their content to the combined user message. Prompts remain pending until a task arrives. With `Agent::with_source`, a `TaskSource` also supplies the current router and can prepare a full system prompt or a user-level update from history.
+Prompts remain pending until a task arrives. With `Agent::with_source`, a `TaskSource` supplies the current router and can prepare a full system prompt or a user-level resource update from history. System prompts enter history as separate `Kind::Prompt` entries.
+
+Each user `Kind::Message` stores the task content in `data` and any user-level prompt blocks in `prompts`. The resource update comes first, followed by queued user prompts in arrival order. The `updates` field records which resources changed. Consumers can read the task through `Context::message_data()` and the prompt blocks through `Context::prompts()`. When building a model request, `Contexts::messages()` prepends these blocks to the task in a single user message and leaves the stored entry unchanged.
 
 ## Models, tools, and call plans
 
@@ -131,7 +133,9 @@ The [router](../crates/agent/src/router.rs) identifies each model and external t
 
 The router escapes each period as `_d_` and joins the parts with `_m_`. For example, `gpt-6.2` becomes `gpt-6_d_2`. Each escaped part must be nonempty and contain only ASCII letters, digits, underscores, or hyphens. Decoding must reproduce the original four parts. The router rejects invalid model addresses at registration and skips invalid or duplicate tool declarations. Duplicate model names within a source, duplicate host sources, and hosts claiming `agent` produce `ToolNameConflict`.
 
-[Names exposed to the model](../crates/agent/src/router/names.rs) are limited to 64 bytes. For longer names, the router replaces the first three parts with a shared 16-digit hexadecimal alias. If the name still exceeds the limit, the router adds a second alias for the full name and truncates the escaped tool name. The request retains the mapping to the original `ToolId`.
+[Names exposed to the model](../crates/agent/src/router/names.rs) are limited to 64 bytes. For longer names, the router replaces the first three parts with a shared 16-digit hexadecimal alias. If the name still exceeds the limit, the router adds a second alias for the full name and truncates the escaped tool name.
+
+`RequestTools::decide` resolves the returned name using the mapping captured for that request. The parent's assistant message preserves the name exactly as returned by the model. Approval, execution, and replay use the resolved `ToolId`. The session log therefore needs no alias table.
 
 When the root needs a model or its previous choice becomes unavailable, the router randomly selects a language model with a nonempty API key. If none qualify, it considers all models with a key. A child model call fails if the requested model is unavailable.
 
@@ -155,7 +159,18 @@ At the start of each model job, `Router::prepare_tools` captures the available d
 
 `RequestTools::plan` processes `ToolCallReq` items in response order. Each becomes a `Step::Spawn` or `Step::Deny`. An unknown tool, malformed arguments, invalid model input, or an unsupported nondefault option denies that call. [`ToolArg` and `CallOptions`](../crates/agent/src/tools/options.rs) reject unknown fields. The host validates external tool parameters during job preparation.
 
-The tree checks that call IDs are nonblank and unique within the response and that approval steps have the required request and input. A failed plan check fails the node. An individual `Step::Deny` records a fault and a tool response on the parent, allowing the remaining steps to proceed.
+The tree checks that call IDs are nonblank and unique within the response and that each approval step refers to a request in the response. A failed plan check fails the node. An individual `Step::Deny` records a fault and a tool response on the parent, allowing the remaining steps to proceed.
+
+### Recording a delegated task
+
+A [planned call](../crates/agent/src/tree/spawn.rs) (`Spawn`) contains a prepared input message and routing information (`SpawnInfo`). The routing information consists of a structured `ToolId`, a call ID, and scheduling options. Only the root has no caller. The tree records the parent relationship and routing information in a `Spawn` entry and stores the input in the child's history.
+
+`ToolId::is_model()` identifies the reserved model host even if the model is no longer available. This selects the model execution path for both language and OCR models. The adapter determines which capabilities the model supports.
+
+- A model child prepares the current prompts and records the proposed task as a user message. The approval dialog reads the task directly from `data`.
+- An external tool child records a tool message containing a `ToolCallReq` block with the call ID, tool name, and JSON arguments. The tool host receives these arguments and, when requested, the inherited history preceding this message.
+
+The tree records these entries before deciding whether to suspend the call. Approval launches the prepared task once. Denial or cancellation appends an assistant reply with `StopReason::Denied` or `StopReason::Aborted`. In either case, the transcript retains the input and inherited history. If a new task is submitted to the model child, the next model request includes this history and the terminal reply. A subsequent fork can inherit them as well.
 
 ### Synchronous and background results
 
@@ -168,6 +183,7 @@ For example, suppose parent turn `t1` makes synchronous call `c1` and the child 
 | User submits a task. | |
 | Assistant requests `c1`. | |
 | | `Spawn` records the child and its parent. |
+| | The child records its input and waits for approval if required. |
 | | Assistant records the child's output. |
 | Tool message returns the result for `c1`. | |
 | Assistant gives the final answer. | |
@@ -180,7 +196,9 @@ For example, suppose parent turn `t1` makes synchronous call `c1` and the child 
 
 With `options.fork` enabled, the child inherits the parent's history up to, but excluding, the first user message of the dispatching turn. The inherited entries include any system prompts immediately preceding that message and retain their original node, entry, and turn IDs. External tools can read this history from `CallCtx` extensions.
 
-The parent ID and `by_turn` fix the boundary even if the parent begins another turn before approval. If the identified turn does not start with the parent's own user message, the child inherits nothing. A child denied or cancelled while awaiting approval discards its inherited history.
+The parent ID and `by_turn` fix the boundary even if the parent begins another turn before approval. If the identified turn does not start with the parent's own user message, the child inherits nothing.
+
+Cancelling an active subtree stops its jobs and discards queued tasks and prompts. Cancelling all active work with `cancel_task()` leaves the session open without resuming the parent.
 
 ## Jobs, streaming, and failures
 
@@ -216,14 +234,14 @@ The in-memory tree determines session state. The [session log](../crates/agent/s
 
 | Entries | Persistence and replay |
 | --- | --- |
-| `Spawn` | Stores the parent relationship, creation time, and available routing metadata, call ID, and options. It omits the one-time model input and external tool arguments. |
-| `Message`, `Prompt` | Rebuild the node's message history, including system prompts. |
-| `PromptUpdate`, `Fault` | Remain available through `Log::read`. Replay recovers user prompt content from the combined user message so it appears only once. |
+| `Spawn` | Stores the parent relationship, creation time, and available routing metadata, call ID, and options. The following message records the input separately. |
+| `Message`, `Prompt` | Rebuild the node's message history, including system prompts. User messages omit the `prompts` field when it is empty. |
+| `Fault` | Remains available through `Log::read` and is excluded from the recovered message history. |
 | `Approve`, `Phase`, `Delta`, `ToolDelta` | Available only to live subscribers. |
 
-`Log::iter` skips blank lines and malformed JSON records. [`fold`](../crates/agent/src/log/fold.rs) rebuilds nodes and their histories, then `Tree::restore` installs the recovered nodes. A child needs a prior parent record, and each node needs its own `Spawn`. A pending approval alone cannot restore a child.
+`Log::iter` skips blank lines and malformed JSON records. [`fold`](../crates/agent/src/log/fold.rs) rebuilds nodes and their histories, then `Tree::restore` installs the recovered nodes. A child needs a prior parent record, and each node needs its own `Spawn`. If the session ends while approval is pending, replay restores the recorded input and marks the child as aborted. It does not resume the approval or execute the call.
 
-A user message can begin a new turn or add input after tool calls in the same turn. Replay can retain that input even if a tool result was lost. Assistant and tool messages must match the current turn and its origin. External tool nodes and calls that ended during approval can have a terminal reply without a user message of their own.
+A user message can begin a new turn or add input after tool calls in the same turn. Replay can retain that input even if a tool result was lost. Assistant and tool messages must match the current turn and its origin. An external tool node starts its turn with the recorded tool request. A model node starts its turn with a user message.
 
 The [request history](../crates/agent/src/context.rs) treats an assistant call message and the immediately following tool responses on the same node and turn as a batch. Incomplete batches remain visible in `entries()`. To reach the provider through `messages()`, a batch must have nonblank, unique call IDs with exactly one result per call. The agent preserves record order and skips orphan results. Live cancellation records aborted results for outstanding calls. Replay neither fabricates missing results nor reruns tools.
 

@@ -1,9 +1,8 @@
 use super::layout::{Stack, fit};
 use super::scroll::List;
 use super::theme::{GOLD, IRIS, LINE, MINT, MUTED, PANEL, RED, SKY, SURFACE, TEXT, fg};
-use super::tool_name;
 use crate::backend::{Catalog, View};
-use agent::tree::{Node, NodeId, Phase, SpawnInfo};
+use agent::tree::{Node, NodeId, Phase};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -24,7 +23,7 @@ pub fn status(phase: Phase) -> (&'static str, &'static str, Color) {
 
 pub fn name(node: &Node) -> String {
     node.spawn()
-        .map(|s| tool_name(s.tool()))
+        .map(|s| s.tool.tool_name.clone())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Root".into())
 }
@@ -171,7 +170,7 @@ impl Sidebar {
             let mut last = true;
             for &id in node.children().iter().rev() {
                 let Some(child) = view.node(id) else { continue };
-                if child.spawn().is_some_and(SpawnInfo::is_call) {
+                if !child.is_model() {
                     self.tool_count += 1;
                     if !self.show_tools {
                         if selected == Some(id) {

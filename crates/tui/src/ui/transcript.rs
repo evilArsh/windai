@@ -263,7 +263,7 @@ impl Transcript {
         if node.phase().is_suspended() {
             doc.push(Span::styled("◆ Needs approval", fg(GOLD).bold()));
             if let Some(call) = node.spawn() {
-                doc.raw(&tool_name(call.tool()), fg(SKY));
+                doc.raw(&call.tool.tool_name, fg(SKY));
             }
         } else if let Some(live) = stream {
             let start = *self.live_start.get_or_insert(doc.len());

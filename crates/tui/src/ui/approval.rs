@@ -7,8 +7,6 @@ use super::theme::{GOLD, MINT, MUTED, PANEL, SKY, TEXT, fg};
 use super::transcript::Pane;
 use super::widgets::Buttons;
 use crate::backend::{Approval, ApprovalId, Current, Request};
-use agent::tools::ToolId;
-use agent::tree::SpawnTarget;
 use ai::Content;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::Frame;
@@ -183,68 +181,54 @@ fn details(item: &Approval, width: u16) -> Document {
         field("Caller", &format!("{}/{}", model.source, model.name));
     }
     let spawn = &item.spawn;
-    let mode = if spawn.is_detached() {
+    let mode = if spawn.info.is_detached() {
         "Background"
     } else {
         "Sync"
     };
-    let inherit = if spawn.options.fork {
+    let inherit = if spawn.info.options.fork {
         " · Inherits history"
     } else {
         ""
     };
     field("Node", &format!("#{} · {mode}{inherit}", item.id.node));
     field("Call ID", &item.id.call_id);
-    if let Some(id) = ToolId::from_full_name(spawn.tool()) {
-        if !spawn.is_call() {
-            field("Target model", &format!("{}/{}", id.source, id.tool_name));
-        } else {
-            let name = format!("{}/{}", id.server_name, id.tool_name);
-            if id.source == BUILTIN_SOURCE {
-                field("Tool", &name);
-                match name.as_str() {
-                    "mods/write_rule" => field("Scope", "All topics using this model"),
-                    "mods/update" => field("Scope", "All topics using this Mod"),
-                    "mods/install" => field("Scope", "Shared Mod directory"),
-                    _ if id.server_name == "topic" => field("Scope", "This topic"),
-                    _ => (),
-                }
-            } else {
-                field("Tool", &format!("{}/{name}", id.source));
-            }
-        }
+    let id = &spawn.info.tool;
+    if id.is_model() {
+        field("Target model", &format!("{}/{}", id.source, id.tool_name));
     } else {
-        field(
-            if spawn.is_call() {
-                "Tool"
-            } else {
-                "Target model"
-            },
-            spawn.tool(),
-        );
+        let name = format!("{}/{}", id.server_name, id.tool_name);
+        if id.source == BUILTIN_SOURCE {
+            field("Tool", &name);
+            match name.as_str() {
+                "mods/write_rule" => field("Scope", "All topics using this model"),
+                "mods/update" => field("Scope", "All topics using this Mod"),
+                "mods/install" => field("Scope", "Shared Mod directory"),
+                _ if id.server_name == "topic" => field("Scope", "This topic"),
+                _ => (),
+            }
+        } else {
+            field("Tool", &format!("{}/{name}", id.source));
+        }
     }
     doc.push("");
     doc.raw("Arguments", fg(MINT).bold());
-    match &spawn.target {
-        SpawnTarget::ToolCall { params: value, .. } => {
-            let mut value = value.clone();
-            redact(&mut value);
-            doc.raw(&format!("{value:#}"), fg(TEXT));
-        }
-        SpawnTarget::ModelRun { input, .. } => {
-            for part in input {
-                match part {
-                    Content::Text { content } => doc.raw(&visible_text(content), fg(TEXT)),
-                    Content::Image { .. } => doc.raw("Image", fg(MUTED)),
-                    Content::File { source, .. } => doc.raw(
-                        &visible_text(source.as_deref().unwrap_or("Attachment")),
-                        fg(MUTED),
-                    ),
-                    Content::Audio { .. } => doc.raw("Audio", fg(MUTED)),
-                    _ => doc.raw("Other content", fg(MUTED)),
-                }
+    if id.is_model() {
+        for part in &spawn.input.content {
+            match part {
+                Content::Text { content } => doc.raw(&visible_text(content), fg(TEXT)),
+                Content::Image { .. } => doc.raw("Image", fg(MUTED)),
+                Content::File { source, .. } => doc.raw(
+                    &visible_text(source.as_deref().unwrap_or("Attachment")),
+                    fg(MUTED),
+                ),
+                Content::Audio { .. } => doc.raw("Audio", fg(MUTED)),
+                _ => doc.raw("Other content", fg(MUTED)),
             }
         }
+    } else if let Some(mut value) = spawn.params() {
+        redact(&mut value);
+        doc.raw(&format!("{value:#}"), fg(TEXT));
     }
     doc
 }
