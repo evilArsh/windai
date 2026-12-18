@@ -3,7 +3,7 @@ use crate::context::{Context, ModelId};
 use crate::error::{CoreError, Result};
 use crate::handler::{AgentHandle, Caller, CancelReport, WaitResult};
 use crate::router::{Catalog, CatalogQuery};
-use crate::tree::{Node, NodeId, Spawn, TaskResult, TaskSnapshot};
+use crate::tree::{Node, NodeId, SpawnInfo, TaskResult, TaskSnapshot};
 use ::tools::{ToolRequest, tool, tool_router};
 use ai::Usage;
 use schemars::JsonSchema;
@@ -118,7 +118,7 @@ impl AgentTools {
             .snapshot()
             .await?
             .into_iter()
-            .filter(|node| node.spawn().is_some_and(Spawn::is_detached))
+            .filter(|node| node.spawn().is_some_and(SpawnInfo::is_detached))
             .collect())
     }
 

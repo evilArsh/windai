@@ -247,6 +247,11 @@ async fn queued_inputs_and_config_reach_the_model_even_when_the_log_cannot_open(
     check(&first, 0.25, json!("high"));
     session
         .handle
+        .append_prompt(None, text(Role::User, "user prefix"))
+        .await
+        .unwrap();
+    session
+        .handle
         .enqueue(None, text(Role::User, "two"), config(0.25, "low"))
         .await
         .unwrap();
@@ -274,11 +279,13 @@ async fn queued_inputs_and_config_reach_the_model_even_when_the_log_cannot_open(
     assert_eq!(messages[2]["role"], "tool");
     assert_eq!(tool_reply(&continuation, "id")["node_id"], 1);
     assert_eq!(messages[3]["role"], "user");
-    assert!(messages[3]["content"].to_string().contains("two"));
-    assert!(
-        messages[3]["content"]
-            .to_string()
-            .contains("additional input")
+    assert_eq!(
+        messages[3]["content"],
+        json!([
+            {"type":"text","text":"user prefix"},
+            {"type":"text","text":"two"},
+            {"type":"text","text":"additional input"}
+        ])
     );
     complete(
         socket,
@@ -288,6 +295,7 @@ async fn queued_inputs_and_config_reach_the_model_even_when_the_log_cannot_open(
     .await;
     let (socket, next) = next_request(&listener).await;
     check(&next, 0.75, Value::Null);
+    assert_eq!(next["messages"][3], messages[3]);
     let answer = json!({"role":"assistant","content":"done"});
     session
         .handle
@@ -782,6 +790,91 @@ fn tool_reply(request: &Value, id: &str) -> Value {
         .find(|message| message["tool_call_id"] == id)
         .unwrap_or_else(|| panic!("missing call {id}"));
     serde_json::from_str(message["content"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn cancelled_approval_remains_in_the_next_child_request_after_restart() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let mut session = Session::open(&path, router(&listener, false));
+    session
+        .handle
+        .enqueue(None, text(Role::User, "history"), None)
+        .await
+        .unwrap();
+    let (socket, _) = next_request(&listener).await;
+    complete(
+        socket,
+        json!({"role":"assistant", "content":"previous"}),
+        "stop",
+    )
+    .await;
+    session
+        .until(|e| matches!(e.data, Kind::Phase { to: Phase::Done }))
+        .await;
+    session
+        .handle
+        .enqueue(None, text(Role::User, "delegate"), None)
+        .await
+        .unwrap();
+    let (socket, _) = next_request(&listener).await;
+    let call = child_call("pending", json!({"approval":true, "fork":true}));
+    complete(
+        socket,
+        json!({"role":"assistant", "tool_calls":[call]}),
+        "tool_calls",
+    )
+    .await;
+    let child = session
+        .until(|e| matches!(e.data, Kind::Approve { .. }))
+        .await
+        .node;
+    let waiting = session.handle.node(child).await.unwrap();
+    assert!(waiting.job().is_none());
+    assert_eq!(
+        waiting.current_turn()[0].message_data(),
+        Some(&text(Role::User, "child"))
+    );
+    assert_eq!(
+        session.handle.cancel(child).await.unwrap().cancelled,
+        [child]
+    );
+    let (socket, parent) = next_request(&listener).await;
+    assert_eq!(parent["messages"][4]["tool_call_id"], "pending");
+    complete(
+        socket,
+        json!({"role":"assistant", "content":"stopped"}),
+        "stop",
+    )
+    .await;
+    session
+        .until(|e| e.node == 1 && matches!(e.data, Kind::Phase { to: Phase::Done }))
+        .await;
+    session.close().await;
+
+    let mut reopened = Session::open(&path, router(&listener, false));
+    reopened
+        .handle
+        .enqueue(Some(child), text(Role::User, "new task"), None)
+        .await
+        .unwrap();
+    let (socket, next) = next_request(&listener).await;
+    assert_eq!(
+        next["messages"],
+        json!([
+            {"role":"user", "content":"history"},
+            {"role":"assistant", "content":"previous"},
+            {"role":"user", "content":"child"},
+            {"role":"assistant", "content":"aborted"},
+            {"role":"user", "content":"new task"}
+        ])
+    );
+    complete(socket, json!({"role":"assistant","content":"done"}), "stop").await;
+    reopened
+        .until(|e| e.node == child && matches!(e.data, Kind::Phase { to: Phase::Done }))
+        .await;
+    reopened.close().await;
 }
 
 #[tokio::test]

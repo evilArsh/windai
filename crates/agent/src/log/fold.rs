@@ -43,7 +43,6 @@ fn settle(mut node: Node) -> Node {
     {
         node.set_tool(tool);
     }
-    node.restore_child_order();
     let done = node
         .turn_output()
         .and_then(Context::stop_reason)
@@ -57,7 +56,7 @@ mod tests {
     use super::fold;
     use crate::context::{Context, Kind, ModelId, StopReason, TurnId};
     use crate::tools::{CallOptions, Mode};
-    use crate::tree::{NodeId, Phase, Spawn, SpawnTarget};
+    use crate::tree::{NodeId, Phase, SpawnInfo, SpawnKind};
     use ai::{Content, Message, Role};
     use serde_json::json;
 
@@ -82,15 +81,14 @@ mod tests {
             TurnId::generate(),
             Kind::Spawn {
                 parent: Some(parent),
-                data: Some(Spawn {
+                data: Some(SpawnInfo {
                     tool: "model".into(),
                     options: CallOptions {
                         fork: true,
                         ..Default::default()
                     },
-                    target: SpawnTarget::ModelRun {
+                    kind: SpawnKind::ModelRun {
                         call_id: Some(format!("call-{node}")),
-                        input: vec![],
                     },
                 }),
             },
@@ -154,20 +152,18 @@ mod tests {
             fork: false,
             approval: true,
         };
-        let model = Spawn {
+        let model = SpawnInfo {
             tool: "model".into(),
             options,
-            target: SpawnTarget::ModelRun {
+            kind: SpawnKind::ModelRun {
                 call_id: Some("run".into()),
-                input: vec![Content::new_text("private input")],
             },
         };
-        let tool = Spawn {
+        let tool = SpawnInfo {
             tool: "tool".into(),
             options,
-            target: SpawnTarget::ToolCall {
+            kind: SpawnKind::ToolCall {
                 call_id: "call".into(),
-                params: Some(json!({"private input": 1})),
             },
         };
         let entries = vec![
@@ -189,23 +185,16 @@ mod tests {
             ),
         ];
         let log = serde_json::to_string(&entries).unwrap();
-        assert!(!log.contains("private input"));
-        for records in [entries, serde_json::from_str(&log).unwrap()] {
-            let nodes = fold(records);
-            let model = nodes[0].spawn().unwrap();
-            let tool = nodes[1].spawn().unwrap();
-            assert!(
-                matches!(&model.target, SpawnTarget::ModelRun { input, .. } if input.is_empty())
-            );
-            assert!(matches!(
-                tool.target,
-                SpawnTarget::ToolCall { params: None, .. }
-            ));
-            for (spawn, name, id) in [(model, "model", "run"), (tool, "tool", "call")] {
-                assert_eq!(spawn.tool(), name);
-                assert_eq!(spawn.call_id(), Some(id));
-                assert!(spawn.is_detached());
-            }
+        assert!(!log.contains("params") && !log.contains("input"));
+        let nodes = fold(serde_json::from_str::<Vec<Context>>(&log).unwrap());
+        let model = nodes[0].spawn().unwrap();
+        let tool = nodes[1].spawn().unwrap();
+        assert!(!model.is_call());
+        assert!(tool.is_call());
+        for (spawn, name, id) in [(model, "model", "run"), (tool, "tool", "call")] {
+            assert_eq!(spawn.tool(), name);
+            assert_eq!(spawn.call_id(), Some(id));
+            assert!(spawn.is_detached());
         }
     }
 

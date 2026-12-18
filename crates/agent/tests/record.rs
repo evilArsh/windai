@@ -162,7 +162,7 @@ fn tool(detached: bool, fork: bool) -> Spawn {
         },
         target: SpawnTarget::ToolCall {
             call_id: "call".into(),
-            params: Some(json!({})),
+            params: json!({}),
         },
     }
 }
@@ -179,7 +179,7 @@ fn model_call(id: &str, input: &str, options: CallOptions) -> Spawn {
 }
 
 #[test]
-fn prompts_wait_for_input_and_only_system_prompts_enter_the_projection() {
+fn only_system_prompts_get_separate_log_entries() {
     let mut s = Session::new();
     s.prompt(Role::User, "prefix");
     s.prompt(Role::System, "system one");
@@ -209,17 +209,7 @@ fn prompts_wait_for_input_and_only_system_prompts_enter_the_projection() {
             row["kind"].as_str().unwrap().to_owned()
         })
         .collect();
-    assert_eq!(
-        kinds,
-        [
-            "spawn",
-            "prompt_update",
-            "prompt",
-            "prompt",
-            "message",
-            "message"
-        ]
-    );
+    assert_eq!(kinds, ["spawn", "prompt", "prompt", "message", "message"]);
     s.verify_restore();
 }
 
@@ -232,7 +222,7 @@ fn tool_continuation_and_fork_survive_restart() {
     let turn = s.tree.node(1).unwrap().turn_id().clone();
     s.call(tool(false, true));
     let child = s.tree.node(2).unwrap();
-    assert_eq!(child.contexts().len(), 2);
+    assert_eq!(child.contexts().len(), 3);
     s.enqueue("queued");
     s.prompt(Role::System, "later");
     s.complete(2, tool_result("call", json!({"n": 3})), None);
@@ -578,7 +568,7 @@ fn system_prompts_do_not_start_a_model_turn() {
     let prompt = Context::new(
         1,
         TurnId::generate(),
-        Kind::prompt(text(Role::System, "system prompt")).unwrap(),
+        Kind::message(text(Role::System, "system prompt")),
     );
     let reply = Context::new(
         1,
@@ -605,7 +595,10 @@ fn a_parent_turn_cannot_authorize_messages_on_another_node() {
     let prompt = Context::new(
         1,
         parent.clone(),
-        Kind::prompt(text(Role::User, "prefix")).unwrap(),
+        Kind::Prompt {
+            data: text(Role::User, "invalid"),
+            sources: None,
+        },
     );
     let user = Context::new(1, parent.clone(), Kind::message(text(Role::User, "task")));
     let spawn = Context::new(
@@ -652,7 +645,6 @@ fn a_parent_turn_cannot_authorize_messages_on_another_node() {
     assert_eq!(nodes[1].phase(), Phase::Done);
     let mut projection = Contexts::default();
     assert!(!projection.push(prompt));
-    assert!(Kind::prompt(text(Role::Tool, "invalid")).is_none());
 }
 
 #[test]
@@ -709,7 +701,11 @@ fn delayed_approval_keeps_the_detached_tools_original_turn() {
     });
     let restored = fold(s.records());
     assert_eq!(restored[1].by_turn(), Some(&original));
-    assert!(restored[1].contexts().is_empty());
+    assert_eq!(restored[1].current_turn().len(), 1);
+    assert_eq!(
+        restored[1].current_turn()[0].message_data().unwrap().role,
+        Role::Tool
+    );
     s.complete(2, text(Role::Assistant, "result"), None);
     s.complete(1, text(Role::Assistant, "second done"), None);
     s.complete(1, text(Role::Assistant, "all done"), None);
@@ -798,7 +794,7 @@ fn pending_inputs_wait_for_all_tools_including_approvals_and_denials() {
                 },
                 target: SpawnTarget::ToolCall {
                     call_id: id.into(),
-                    params: Some(json!({"op":id})),
+                    params: json!({"op":id}),
                 },
             })
         })
@@ -841,6 +837,28 @@ fn pending_inputs_wait_for_all_tools_including_approvals_and_denials() {
     let turn = s.tree.node(1).unwrap().turn_id().clone();
     s.enqueue("before denial");
     s.apply(deny(3, "write"));
+    let restored = fold(s.records());
+    for child in [s.tree.node(3).unwrap(), &restored[2]] {
+        assert_eq!(child.outcome(), Some(Outcome::Denied));
+        let turn = child.current_turn();
+        assert_eq!(turn.len(), 2);
+        assert_eq!(
+            turn[0].message_data(),
+            Some(&Message::new(
+                Role::Tool,
+                vec![Content::new_tool_req(
+                    "write",
+                    "tool",
+                    Some(r#"{"op":"write"}"#)
+                )],
+            ))
+        );
+        assert_eq!(
+            turn[1].message_data(),
+            Some(&text(Role::Assistant, "denied"))
+        );
+        assert_eq!(turn[1].stop_reason(), Some(StopReason::Denied));
+    }
     assert_eq!(s.tree.node(1).unwrap().pending().len(), 1);
     s.apply(approve(2, "read"));
     s.enqueue("after approval");
@@ -887,7 +905,7 @@ fn duplicate_call_ids_fail_before_dispatching_any_step() {
                 options: Default::default(),
                 target: SpawnTarget::ToolCall {
                     call_id: id.into(),
-                    params: None,
+                    params: Value::Null,
                 },
             })
         })
@@ -1182,11 +1200,12 @@ fn model_approval_precedes_launch_and_cannot_be_replayed() {
 }
 
 #[test]
-fn denied_or_aborted_model_input_never_reaches_a_later_job() {
+fn denied_and_cancelled_forks_keep_input_and_history_for_later_turns() {
     for abort in [true, false] {
         let mut s = Session::new();
         s.enqueue("unapproved history");
         s.complete(1, text(Role::Assistant, "previous answer"), None);
+        s.prompt(Role::System, "unapproved prompt");
         s.enqueue("delegate");
         s.call(model_call(
             "call",
@@ -1206,7 +1225,19 @@ fn denied_or_aborted_model_input_never_reaches_a_later_job() {
             node: Some(2),
             prompt: text(Role::System, "extra"),
         });
-        assert!(s.tree.node(2).expect("waiting").pending().is_empty());
+        let mut history = vec![
+            text(Role::User, "unapproved history"),
+            text(Role::Assistant, "previous answer"),
+            text(Role::System, "unapproved prompt"),
+            text(Role::User, "unapproved"),
+        ];
+        let waiting = s.tree.node(2).expect("waiting");
+        assert!(waiting.pending().is_empty());
+        assert!(waiting.job().is_none());
+        assert_eq!(waiting.contexts().messages(), history);
+        let interrupted = fold(s.records());
+        assert_eq!(interrupted[1].phase(), Phase::Aborted);
+        assert_eq!(interrupted[1].contexts().messages(), history);
         s.apply(if abort {
             Event::Abort { node: 2 }
         } else {
@@ -1216,9 +1247,10 @@ fn denied_or_aborted_model_input_never_reaches_a_later_job() {
                 reason: "denied".into(),
             }
         });
-        assert!(s.tree.node(2).expect("closed").job().is_none());
-        assert!(!s.records().iter().any(|event| event.node == 2
-            && matches!(&event.data, Kind::Spawn { data: Some(spawn), .. } if spawn.options.fork)));
+        history.push(text(
+            Role::Assistant,
+            if abort { "aborted" } else { "denied" },
+        ));
         let mut restored = Tree::restore(fold(s.records()), broadcast::channel(16).0);
         assert_eq!(
             restored.node(2).unwrap().turn_id(),
@@ -1226,6 +1258,9 @@ fn denied_or_aborted_model_input_never_reaches_a_later_job() {
         );
         for tree in [&mut s.tree, &mut restored] {
             let denied = tree.node(2).unwrap();
+            assert!(denied.spawn().unwrap().options.fork);
+            assert!(denied.job().is_none());
+            assert_eq!(denied.contexts().messages(), history);
             assert_eq!(
                 denied.outcome(),
                 Some(if abort {
@@ -1240,17 +1275,67 @@ fn denied_or_aborted_model_input_never_reaches_a_later_job() {
                 node: Some(2),
                 input: text(Role::User, "new"),
             });
-            assert!(
-                !tree
-                    .node(2)
-                    .expect("child")
-                    .contexts()
-                    .messages()
-                    .into_iter()
-                    .any(|msg| msg.to_text().contains("unapproved"))
-            );
+            let child = tree.node(2).unwrap();
+            let mut expected = history.clone();
+            expected.push(text(Role::User, "new"));
+            assert_eq!(child.contexts().messages(), expected);
+            tree.reduce(Event::Completed {
+                node: 2,
+                job: child.job().unwrap(),
+                result: Kind::message(tool_requests(&["call"])),
+                plan: Some(Plan {
+                    steps: vec![Step::Spawn(tool(false, true))],
+                }),
+            });
+            let nested = tree.node(3).unwrap().contexts();
+            assert_eq!(nested.len(), history.len() + 1);
+            assert_eq!(nested.messages(), history);
         }
     }
+}
+
+#[test]
+fn cancellation_preserves_started_inputs_without_repeating_them_on_resume() {
+    let mut s = Session::new();
+    s.enqueue("parent");
+    s.call(model_call("model", "original", CallOptions::default()));
+    s.complete(
+        2,
+        tool_requests(&["call"]),
+        Some(Plan {
+            steps: vec![Step::Spawn(tool(false, false))],
+        }),
+    );
+    s.apply(Event::Abort { node: 2 });
+    let child = s.tree.node(2).unwrap();
+    assert_eq!(
+        child.current_turn()[0].message_data(),
+        Some(&text(Role::User, "original"))
+    );
+    let tool = s.tree.node(3).unwrap();
+    assert_eq!(tool.current_turn().len(), 2);
+    assert_eq!(
+        tool.current_turn()[0].message_data(),
+        Some(&Message::new(
+            Role::Tool,
+            vec![Content::new_tool_req("call", "tool", Some("{}"))]
+        ))
+    );
+    assert_eq!(child.outcome(), Some(Outcome::Cancelled));
+    assert_eq!(s.tree.node(3).unwrap().outcome(), Some(Outcome::Cancelled));
+    assert_eq!(s.tree.node(1).unwrap().phase(), Phase::Running);
+    s.apply(Event::Enqueue {
+        node: Some(2),
+        input: text(Role::User, "new"),
+        config: None,
+    });
+    let resumed = s.tree.node(2).unwrap();
+    assert_eq!(resumed.current_turn().len(), 1);
+    assert_eq!(
+        resumed.current_turn()[0].message_data(),
+        Some(&text(Role::User, "new"))
+    );
+    assert!(resumed.by_turn().is_none());
 }
 
 #[test]
@@ -1258,6 +1343,7 @@ fn log_iterator_preserves_the_boundary_between_updates_and_user_input() {
     let mut s = Session::new();
     s.prompt(Role::System, &"prefix".repeat(20_000));
     s.prompt(Role::User, "system update");
+    s.prompt(Role::User, "extra context");
     let input = format!("{}\nsecond line", "用户内容".repeat(100));
     s.apply(Event::Enqueue {
         config: None,
@@ -1271,22 +1357,38 @@ fn log_iterator_preserves_the_boundary_between_updates_and_user_input() {
             ],
         ),
     });
-    let (data, prefix) = Log::iter(&s.path)
+    let (data, prompts) = Log::iter(&s.path)
         .find_map(|entry| match entry.data {
-            Kind::Message {
-                data, prompt_parts, ..
-            } if data.role.is_user() => Some((data, prompt_parts)),
+            Kind::Message { data, prompts, .. } if data.role.is_user() => Some((data, prompts)),
             _ => None,
         })
         .unwrap();
-    assert_eq!(prefix, Some(1));
     assert_eq!(
-        data.content[1..],
+        prompts,
+        [
+            Content::new_text("system update"),
+            Content::new_text("extra context")
+        ]
+    );
+    assert_eq!(
+        data.content,
         [
             Content::new_text(input),
             Content::new_image("abc"),
             Content::new_text("more")
         ]
+    );
+    let expected = Message::new(
+        Role::User,
+        prompts.into_iter().chain(data.content).collect(),
+    );
+    let history = s.tree.node(1).unwrap().contexts();
+    let request = history.messages();
+    assert_eq!(request[1], expected);
+    assert_eq!(history.messages(), request);
+    assert_eq!(
+        history.entries()[1].message_data().unwrap().content.len(),
+        3
     );
     s.complete(1, text(Role::Assistant, "ok"), None);
     s.verify_restore();
@@ -1353,7 +1455,11 @@ fn delayed_background_fork_keeps_the_dispatch_turn_and_its_prompt_boundary() {
     let delegated = child.turn_id().clone();
     assert_ne!(dispatch, delegated);
     assert_eq!(child.by_turn(), Some(&dispatch));
-    assert!(child.current_turn().is_empty());
+    assert_eq!(child.current_turn().len(), 1);
+    assert_eq!(
+        child.current_turn()[0].message_data(),
+        Some(&text(Role::User, "child input"))
+    );
     assert!(child.turn_output().is_none());
     assert!(child.spawn().unwrap().options.fork);
     let status = serde_json::to_value(child).unwrap();
@@ -1363,7 +1469,10 @@ fn delayed_background_fork_keeps_the_dispatch_turn_and_its_prompt_boundary() {
     assert!(status.get("contexts").is_none() && status.get("pending").is_none());
     assert!(!status.to_string().contains("child input"));
     assert!(!status.to_string().contains("previous"));
-    assert!(s.records().iter().all(|entry| entry.node == 1));
+    assert_eq!(
+        s.records().iter().filter(|entry| entry.node == 2).count(),
+        2
+    );
     s.complete(1, text(Role::Assistant, "started"), None);
     s.enqueue("while waiting");
     let other = s.tree.node(1).unwrap().turn_id().clone();
@@ -1414,7 +1523,7 @@ fn delayed_background_fork_keeps_the_dispatch_turn_and_its_prompt_boundary() {
                 _ => (),
             }
         }
-        if matches!(event.data, Kind::Prompt { .. } | Kind::PromptUpdate { .. }) {
+        if matches!(event.data, Kind::Prompt { .. }) || !event.prompts().is_empty() {
             assert_eq!(event.turn_id, dispatch);
         }
     }

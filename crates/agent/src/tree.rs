@@ -6,7 +6,9 @@ mod report;
 
 use crate::context::{Context, Kind};
 use crate::handler::TaskSource;
-pub use node::{Node, Outcome, Pending, Plan, Spawn, SpawnTarget, Step, Turn};
+pub use node::{
+    Node, Outcome, Pending, Plan, Spawn, SpawnInfo, SpawnKind, SpawnTarget, Step, Turn,
+};
 pub use phase::Phase;
 pub use report::{TaskResult, TaskSnapshot};
 use std::collections::BTreeMap;
@@ -107,7 +109,7 @@ impl Tree {
     pub(crate) fn insert_node(
         &mut self,
         parent: Option<NodeId>,
-        spawn: Option<Spawn>,
+        spawn: Option<SpawnInfo>,
     ) -> Option<NodeId> {
         let node_id = self
             .nodes

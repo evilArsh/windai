@@ -1,4 +1,4 @@
-use super::{Node, NodeId, Outcome, Phase, Spawn};
+use super::{Node, NodeId, Outcome, Phase, SpawnInfo};
 use crate::context::Context;
 use crate::error::{CoreError, Result};
 use ai::Content;
@@ -13,7 +13,10 @@ impl Serialize for Node {
         state.serialize_field("node_id", &self.id())?;
         state.serialize_field("children", self.children())?;
         state.serialize_field("phase", &self.phase())?;
-        state.serialize_field("background", &self.spawn().is_some_and(Spawn::is_detached))?;
+        state.serialize_field(
+            "background",
+            &self.spawn().is_some_and(SpawnInfo::is_detached),
+        )?;
         state.serialize_field("created_at", &self.created_at())?;
         state.end()
     }

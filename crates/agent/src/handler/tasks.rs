@@ -2,7 +2,7 @@ use super::{Agent, AgentHandle, Caller, Command};
 use crate::context::Kind;
 use crate::error::{CoreError, Result};
 use crate::tree::event::Event;
-use crate::tree::{NodeId, Spawn, TaskResult, TaskSnapshot};
+use crate::tree::{NodeId, SpawnInfo, TaskResult, TaskSnapshot};
 use serde::Serialize;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
@@ -65,7 +65,7 @@ impl AgentHandle {
             .ok_or_else(|| CoreError::Denied("invalid timeout".into()))?;
         loop {
             let node = self.node(node_id).await?;
-            if !node.spawn().is_some_and(Spawn::is_detached) {
+            if !node.spawn().is_some_and(SpawnInfo::is_detached) {
                 return Err(CoreError::Denied(format!(
                     "node {node_id} is not a background task"
                 )));
@@ -108,7 +108,7 @@ impl Agent {
             if !self.tree.node(caller.executor).is_some_and(|node| {
                 node.job() == Some(caller.job)
                     && node.parent() == Some(caller.model)
-                    && node.spawn().is_some_and(Spawn::is_call)
+                    && node.spawn().is_some_and(SpawnInfo::is_call)
             }) {
                 return skipped(CancelStatus::StaleCaller);
             }

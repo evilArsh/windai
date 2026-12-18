@@ -227,7 +227,7 @@ async fn a_real_llm_jsonl_test() {
     );
 
     println!("observed kinds: {:?}", flow.kinds);
-    for kind in ["prompt", "prompt_update", "message", "phase"] {
+    for kind in ["prompt", "message", "phase"] {
         assert!(
             flow.kinds.contains(kind),
             "the flow log has no {kind} event; adjust WIND_TEST_TASK if the model did not comply"
@@ -241,6 +241,10 @@ async fn a_real_llm_jsonl_test() {
     assert_eq!(flow.root_turns.len(), 2);
     assert_ne!(flow.root_turns[0], flow.root_turns[1]);
     assert_eq!(root.turn_id(), &flow.root_turns[1]);
+    assert_eq!(
+        root.current_turn()[0].prompts(),
+        common::user("补充信息: 4 是偶数").content
+    );
     for id in &flow.root_turns {
         let turn = root.contexts().turn(id);
         assert!(turn.first().unwrap().message_data().unwrap().role.is_user());

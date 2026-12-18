@@ -1,6 +1,6 @@
 use crate::block::BlockDelta;
 use crate::tools::CallOptions;
-use crate::tree::{NodeId, Phase, Spawn};
+use crate::tree::{NodeId, Phase, SpawnInfo};
 use ai::{AdapterType, Content, Message, Model, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -59,14 +59,17 @@ pub struct Context {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Kind {
-    /// First run of the node
+    /// Node creation before input and approval
     Spawn {
         parent: Option<NodeId>,
-        data: Option<Spawn>,
+        data: Option<SpawnInfo>,
     },
     /// One message
     Message {
         data: Message,
+        /// User-level context prepended to the task when building a model request.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prompts: Vec<Content>,
         #[serde(default, skip_serializing_if = "StopReason::is_end")]
         stop_reason: StopReason,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -76,8 +79,6 @@ pub enum Kind {
         model: Option<ModelId>,
         #[serde(skip_serializing_if = "Option::is_none")]
         adapter: Option<AdapterType>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        prompt_parts: Option<usize>,
     },
     /// System prompt retained in the request history
     Prompt {
@@ -85,8 +86,6 @@ pub enum Kind {
         #[serde(skip_serializing_if = "Option::is_none")]
         sources: Option<PromptSources>,
     },
-    /// User prompt prepended to the next task
-    PromptUpdate { data: Message },
     /// Call waiting for approval
     Approve {
         call_id: String,
@@ -111,9 +110,7 @@ pub enum Kind {
 impl Kind {
     pub fn message_data(&self) -> Option<&Message> {
         match self {
-            Kind::Message { data, .. }
-            | Kind::Prompt { data, .. }
-            | Kind::PromptUpdate { data } => Some(data),
+            Kind::Message { data, .. } | Kind::Prompt { data, .. } => Some(data),
             _ => None,
         }
     }
@@ -131,11 +128,11 @@ impl Kind {
         } else {
             Self::Message {
                 data,
+                prompts: Vec::new(),
                 stop_reason,
                 updates: None,
                 model: None,
                 adapter: None,
-                prompt_parts: None,
             }
         }
     }
@@ -151,17 +148,6 @@ impl Kind {
             ),
             StopReason::Aborted,
         )
-    }
-
-    pub fn prompt(data: Message) -> Option<Self> {
-        match data.role {
-            Role::System => Some(Self::Prompt {
-                data,
-                sources: None,
-            }),
-            Role::User => Some(Self::PromptUpdate { data }),
-            _ => None,
-        }
     }
 }
 
@@ -212,11 +198,7 @@ impl Context {
     pub fn should_record(&self) -> bool {
         matches!(
             self.data,
-            Kind::Spawn { .. }
-                | Kind::Message { .. }
-                | Kind::Prompt { .. }
-                | Kind::PromptUpdate { .. }
-                | Kind::Fault { .. }
+            Kind::Spawn { .. } | Kind::Message { .. } | Kind::Prompt { .. } | Kind::Fault { .. }
         )
     }
 
@@ -225,8 +207,16 @@ impl Context {
         matches!(self.data, Kind::Message { .. } | Kind::Prompt { .. })
     }
 
+    /// The recorded message without any attached user-level prompts.
     pub fn message_data(&self) -> Option<&Message> {
         self.data.message_data()
+    }
+
+    pub fn prompts(&self) -> &[Content] {
+        match &self.data {
+            Kind::Message { prompts, .. } => prompts,
+            _ => &[],
+        }
     }
 
     pub fn model(&self) -> Option<&ModelId> {
@@ -253,6 +243,14 @@ impl Context {
 #[derive(Clone, Default)]
 pub struct Contexts {
     entries: Vec<Context>,
+}
+
+impl From<&[Context]> for Contexts {
+    fn from(entries: &[Context]) -> Self {
+        Self {
+            entries: entries.to_vec(),
+        }
+    }
 }
 
 impl Contexts {
@@ -325,9 +323,27 @@ impl Contexts {
     }
 
     pub(crate) fn fork(&self, node: NodeId, turn: &TurnId) -> Option<Self> {
-        Some(Self {
-            entries: self.before_turn(node, turn)?.to_vec(),
-        })
+        Some(Self::from(self.before_turn(node, turn)?))
+    }
+
+    /// A tool node holds the inherited prefix followed by its own invocation at launch.
+    pub(crate) fn tool_input(&self, id: &str) -> Option<(Value, &[Context])> {
+        let (entry, history) = self.entries.split_last()?;
+        let input = entry.message_data()?;
+        let [
+            Content::ToolCallReq {
+                call_id,
+                call_arguments: Some(args),
+                ..
+            },
+        ] = input.content.as_slice()
+        else {
+            return None;
+        };
+        if !input.role.is_tool() || call_id != id {
+            return None;
+        }
+        Some((serde_json::from_str(args).ok()?, history))
     }
 
     pub fn last_message(&self) -> Option<&Context> {
@@ -355,9 +371,14 @@ impl Contexts {
     pub(crate) fn insert(&mut self, context: Context, replay: bool) -> bool {
         let accepted = match &context.data {
             Kind::Prompt { data, .. } => data.role.is_system(),
-            Kind::Message { data, updates, .. } => {
+            Kind::Message {
+                data,
+                prompts,
+                updates,
+                ..
+            } => {
                 !data.role.is_system()
-                    && (data.role.is_user() || updates.is_none())
+                    && (data.role.is_user() || (prompts.is_empty() && updates.is_none()))
                     && self.accepts_message(&context, data, replay)
             }
             _ => false,
@@ -401,7 +422,7 @@ impl Contexts {
         })
     }
 
-    /// Incomplete tool exchanges remain visible in entries but never reach a provider.
+    /// Build provider messages with user prompts prepended and incomplete tool exchanges omitted.
     pub fn messages(&self) -> Vec<Message> {
         let mut messages = Vec::with_capacity(self.len());
         for batch in self.batches() {
@@ -411,12 +432,20 @@ impl Contexts {
             if first.role.is_tool() {
                 continue;
             }
+            let prompts = batch[0].prompts();
             if batch[0].stop_reason() == Some(StopReason::ToolCalls)
-                || call_ids(first).next().is_some()
+                || call_ids(&first.content).next().is_some()
+                || call_ids(prompts).next().is_some()
             {
                 if first.role.is_assistant() && complete_batch(first, &batch[1..]) {
                     messages.extend(batch.iter().filter_map(Context::message_data).cloned());
                 }
+            } else if !prompts.is_empty() {
+                messages.push(Message {
+                    role: first.role,
+                    content: prompts.iter().chain(&first.content).cloned().collect(),
+                    meta: first.meta,
+                });
             } else {
                 messages.push(first.clone());
             }
@@ -442,14 +471,14 @@ impl Contexts {
                 batch[0]
                     .message_data()
                     .into_iter()
-                    .flat_map(call_ids)
+                    .flat_map(|message| call_ids(&message.content))
                     .filter(move |id| !results.clone().any(|result| result == *id))
             })
     }
 }
 
-fn call_ids(message: &Message) -> impl Iterator<Item = &str> + Clone {
-    message.content.iter().filter_map(|part| match part {
+fn call_ids(content: &[Content]) -> impl Iterator<Item = &str> + Clone {
+    content.iter().filter_map(|part| match part {
         Content::ToolCallReq { call_id, .. } => Some(call_id.as_str()),
         _ => None,
     })
@@ -458,7 +487,7 @@ fn call_ids(message: &Message) -> impl Iterator<Item = &str> + Clone {
 pub(crate) fn checked_call_ids(
     message: &Message,
 ) -> Result<impl Iterator<Item = &str> + Clone, &'static str> {
-    let calls = call_ids(message);
+    let calls = call_ids(&message.content);
     for (index, id) in calls.clone().enumerate() {
         if id.trim().is_empty() {
             return Err("missing tool call ID");
@@ -542,7 +571,7 @@ mod tests {
         let inputs = [
             prompt.clone(),
             user.clone(),
-            entry(Kind::prompt(user.message_data().unwrap().clone()).unwrap()),
+            entry(Kind::Phase { to: Phase::Running }),
             user.clone(),
             reply.clone(),
         ];
@@ -634,8 +663,11 @@ mod tests {
                 parent: Some(1),
                 data: None,
             },
-            Kind::message(user.clone()),
-            Kind::prompt(user).unwrap(),
+            Kind::message(user),
+            Kind::message(Message::new(
+                Role::System,
+                vec![Content::new_text("system")],
+            )),
             Kind::Fault {
                 error: "failed".into(),
             },

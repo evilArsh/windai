@@ -7,7 +7,7 @@ use crate::log::{Log, fold};
 use crate::router::Router;
 use crate::tools::{AgentCaller, SessionIdentity};
 use crate::tree::event::{Effect, Event};
-use crate::tree::{JobId, Node, NodeId, Spawn, Tree};
+use crate::tree::{JobId, Node, NodeId, SpawnInfo, Tree};
 use ::tools::Extensions;
 use ai::{Content, Message, Role};
 use serde_json::{Map, Value};
@@ -62,16 +62,6 @@ pub enum PreparedPrompt {
         text: String,
         changes: PromptChanges,
     },
-}
-
-impl PreparedPrompt {
-    pub fn message(&self) -> Message {
-        let (role, text) = match self {
-            Self::Full { text, .. } => (Role::System, text),
-            Self::Delta { text, .. } => (Role::User, text),
-        };
-        Message::new(role, vec![Content::new_text(text.clone())])
-    }
 }
 
 pub trait TaskSource: Send + Sync {
@@ -328,7 +318,7 @@ impl Agent {
         let node = self.tree.node(node_id)?;
         let job_id = node.job()?;
         let router = self.router();
-        let is_model = !node.spawn().is_some_and(Spawn::is_call);
+        let is_model = !node.spawn().is_some_and(SpawnInfo::is_call);
         let fallback = is_model
             && !node
                 .spawn()
@@ -355,7 +345,7 @@ impl Agent {
             };
             self.tree.node_mut(node_id)?.set_tool(tool);
         }
-        let node = self.tree.node_mut(node_id)?;
+        let node = self.tree.node(node_id)?;
         let mut extensions = Extensions::default();
         if !is_model && let Some(model) = node.parent() {
             if let Some(session) = &self.session {
@@ -381,7 +371,7 @@ impl Agent {
         };
         log::debug!("[Agent Launch] {node}");
 
-        match router.build(node.spawn_mut()?, contexts) {
+        match router.build(node.spawn()?, contexts) {
             Ok(task) => {
                 self.job.dispatch(ctx, task);
                 None
@@ -461,6 +451,65 @@ mod tests {
         fn router(&self) -> Arc<Router> {
             Arc::new(Router::new())
         }
+    }
+
+    #[test]
+    fn approval_uses_the_original_task_and_launches_the_prepared_message_once() {
+        let mut tree = Tree::new(broadcast::channel(16).0);
+        tree.set_source(Arc::new(SyncSource { role: Role::User }));
+        tree.reduce(task());
+        let job = tree.node(1).unwrap().job().unwrap();
+        let mut spawn = Spawn {
+            tool: "model".into(),
+            options: Default::default(),
+            target: SpawnTarget::ModelRun {
+                call_id: Some("call".into()),
+                input: vec![Content::new_text("original")],
+            },
+        };
+        spawn.options.approval = true;
+        tree.reduce(Event::Completed {
+            node: 1,
+            job,
+            result: Kind::message(Message::new(
+                Role::Assistant,
+                vec![Content::new_tool_req("call", "model", Some("{}"))],
+            )),
+            plan: Some(Plan {
+                steps: vec![Step::Spawn(spawn)],
+            }),
+        });
+        let child = tree.node(2).unwrap();
+        let recorded = &child.current_turn()[0];
+        assert_eq!(recorded.prompts(), [Content::new_text("resources")]);
+        assert_eq!(
+            recorded.message_data().unwrap().content,
+            [Content::new_text("original")]
+        );
+        let SpawnTarget::ModelRun { input, .. } = child.approval().unwrap().target else {
+            panic!("expected a model request")
+        };
+        assert_eq!(input, [Content::new_text("original")]);
+        assert_eq!(
+            child.contexts().messages()[0].content,
+            [
+                Content::new_text("resources"),
+                Content::new_text("original")
+            ]
+        );
+        let prepared = child.share_contexts();
+        let effects = tree.reduce(Event::Approve {
+            node: 2,
+            call_id: "call".into(),
+        });
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Launch { node: 2, .. }]
+        ));
+        assert!(Arc::ptr_eq(
+            &prepared,
+            &tree.node(2).unwrap().share_contexts()
+        ));
     }
 
     #[tokio::test]
@@ -630,7 +679,7 @@ mod tests {
                             options: Default::default(),
                             target: SpawnTarget::ToolCall {
                                 call_id: id.into(),
-                                params: Some(Value::Null),
+                                params: Value::Null,
                             },
                         })
                     })
@@ -639,7 +688,9 @@ mod tests {
         });
         let records = Log::read(&path);
         assert!(matches!(records[3].data, Kind::Spawn { .. }));
-        assert!(matches!(records[4].data, Kind::Spawn { .. }));
+        assert!(records[4].message_data().unwrap().role.is_tool());
+        assert!(matches!(records[5].data, Kind::Spawn { .. }));
+        assert!(records[6].message_data().unwrap().role.is_tool());
         let nodes = fold(records);
         assert_eq!(nodes.len(), 3);
         for node in nodes {

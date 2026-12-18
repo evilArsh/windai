@@ -5,7 +5,7 @@ pub use catalog::{Catalog, CatalogEntry, CatalogQuery};
 use self::names::ToolNames;
 use super::error::{CoreError, Result};
 use super::jobs::{Job, model::ModelJob, toolcall::ToolCallJob};
-use super::tree::{Plan, Spawn, SpawnTarget, Step};
+use super::tree::{Plan, Spawn, SpawnInfo, SpawnKind, SpawnTarget, Step};
 use crate::context::Contexts;
 use crate::rule::{context_of, rules_of};
 use crate::tools::{self, MODEL_SOURCE, ToolArg, ToolId};
@@ -185,7 +185,7 @@ impl Router {
 
     pub(crate) fn build(
         self: &Arc<Self>,
-        spawn: &mut Spawn,
+        spawn: &SpawnInfo,
         contexts: Arc<Contexts>,
     ) -> Result<Box<dyn Job>> {
         if !spawn.is_call() && contexts.last_message().is_none() {
@@ -194,8 +194,8 @@ impl Router {
         let tool_name = spawn.tool();
         let id = ToolId::from_full_name(tool_name)
             .ok_or_else(|| CoreError::Denied(format!("invalid tool address: {tool_name}")))?;
-        match &mut spawn.target {
-            SpawnTarget::ModelRun { .. } => {
+        match &spawn.kind {
+            SpawnKind::ModelRun { .. } => {
                 let model = self
                     .models
                     .get(&id)
@@ -206,11 +206,11 @@ impl Router {
                     Arc::clone(self),
                 )))
             }
-            SpawnTarget::ToolCall { call_id, params } => {
+            SpawnKind::ToolCall { call_id } => {
                 let host = self
                     .host(&id.host_source)
                     .ok_or_else(|| CoreError::Denied(format!("unknown tool: {}", spawn.tool)))?;
-                let params = params.take().ok_or_else(|| {
+                let (params, history) = contexts.tool_input(call_id).ok_or_else(|| {
                     CoreError::Denied(format!("missing params for {}", spawn.tool))
                 })?;
                 Ok(Box::new(ToolCallJob::new(
@@ -218,7 +218,10 @@ impl Router {
                     id,
                     params,
                     host,
-                    spawn.options.fork.then_some(contexts),
+                    spawn
+                        .options
+                        .fork
+                        .then(|| Arc::new(Contexts::from(history))),
                 )))
             }
         }
@@ -273,7 +276,7 @@ impl RequestTools {
         } else {
             SpawnTarget::ToolCall {
                 call_id: call_id.to_owned(),
-                params: Some(arg.params),
+                params: arg.params,
             }
         };
         Ok(Step::Spawn(Spawn {
@@ -313,12 +316,12 @@ fn content_input(params: Value) -> Result<Vec<Content>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CatalogQuery, Contexts, CoreError, Router, SpawnTarget, Step, Tool, ToolCapabilities,
-        ToolHost, ToolId,
+        CatalogQuery, Contexts, CoreError, Router, Spawn, SpawnTarget, Step, Tool,
+        ToolCapabilities, ToolHost, ToolId,
     };
     use crate::context::{Context, Kind, TurnId};
     use crate::handler::Command;
-    use crate::jobs::TaskContext;
+    use crate::jobs::{Job, TaskContext};
     use crate::tree::event::Event;
     use ::tools::{CallCtx, ToolChunk, ToolDelta, ToolRequest, ToolStream};
     use ai::{AdapterType, Content, Message, Model, Role, Tools};
@@ -330,6 +333,12 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio::time::Instant;
     use tokio_util::sync::CancellationToken;
+
+    fn tool_job(router: &Arc<Router>, spawn: Spawn, mut history: Contexts) -> Box<dyn Job> {
+        let (info, input) = spawn.into_parts();
+        assert!(history.push(Context::new(2, TurnId::generate(), Kind::message(input))));
+        router.build(&info, Arc::new(history)).unwrap()
+    }
 
     fn model(name: &str, adapter: AdapterType) -> Model {
         Model::new("demo", "test_host", name, "", adapter, "", "test")
@@ -486,16 +495,14 @@ mod tests {
         for source in ["notes", "files"] {
             let name = format!("{source}_m_demo_m_echoes_m_echo");
             let ctx = task_context();
-            let Step::Spawn(mut spawn) = router
+            let Step::Spawn(spawn) = router
                 .prepare_tools()
                 .decide("c", &name, Some(r#"{"params":"hello"}"#))
                 .unwrap()
             else {
                 panic!("expected tool call");
             };
-            let job = router
-                .build(&mut spawn, Arc::new(Contexts::default()))
-                .unwrap();
+            let job = tool_job(&router, spawn, Contexts::default());
             let (tx, mut rx) = mpsc::channel(4);
             job.run(ctx, tx).await;
             let Command::Event(Event::Completed { result, .. }) = rx.try_recv().unwrap() else {
@@ -549,12 +556,10 @@ mod tests {
                 })
                 .collect()
         };
-        for (mut spawn, source) in calls.into_iter().zip(expected) {
+        for (spawn, source) in calls.into_iter().zip(expected) {
             let name = spawn.tool().to_owned();
             let task = task_context();
-            let job = router
-                .build(&mut spawn, Arc::new(Contexts::default()))
-                .unwrap();
+            let job = tool_job(&router, spawn, Contexts::default());
             task.cancel.cancel();
             let (tx, mut rx) = mpsc::channel(1);
             job.run(task, tx).await;
@@ -722,14 +727,14 @@ mod tests {
             (false, contexts, Value::Null),
         ] {
             let args = json!({"params":"history","options":{"fork":fork}});
-            let Step::Spawn(mut spawn) = router
+            let Step::Spawn(spawn) = router
                 .prepare_tools()
                 .decide("c", "local_m_demo_m_echoes_m_echo", Some(&args.to_string()))
                 .expect("plan")
             else {
                 panic!("expected call")
             };
-            let job = router.build(&mut spawn, Arc::new(snapshot)).expect("build");
+            let job = tool_job(&router, spawn, snapshot);
             let (tx, mut rx) = mpsc::channel(4);
             job.run(task_context(), tx).await;
             let Some(Command::Event(Event::Completed { result, .. })) = rx.recv().await else {
@@ -832,9 +837,7 @@ mod tests {
             );
             assert_eq!(call.tool, tool);
             assert_eq!(call.call_id(), Some("c"));
-            assert!(
-                matches!(call.target,SpawnTarget::ToolCall{params:Some(ref v),..} if v == "hello")
-            );
+            assert!(matches!(call.target,SpawnTarget::ToolCall{params:ref v,..} if v == "hello"));
         }
     }
 
@@ -865,12 +868,9 @@ mod tests {
         let mut contexts = Contexts::default();
         assert!(contexts.push(user));
         assert!(contexts.push(request));
-        let mut spawn = spawn.clone();
-        router
-            .build(&mut spawn, Arc::new(Contexts::default()))
-            .expect("consume params");
+        let (spawn, _) = spawn.clone().into_parts();
         assert!(matches!(
-            router.build(&mut spawn, Arc::new(contexts)),
+            router.build(&spawn, Arc::new(contexts)),
             Err(CoreError::Denied(reason)) if reason.contains("missing params")
         ));
     }
@@ -882,7 +882,7 @@ mod tests {
             .tool_host(Arc::new(Host::new("local")))
             .expect("register");
         let router = Arc::new(router);
-        let Step::Spawn(mut spawn) = router
+        let Step::Spawn(spawn) = router
             .prepare_tools()
             .decide(
                 "c",
@@ -893,9 +893,7 @@ mod tests {
         else {
             panic!("expected call")
         };
-        let job = router
-            .build(&mut spawn, Arc::new(Contexts::default()))
-            .expect("build");
+        let job = tool_job(&router, spawn, Contexts::default());
         let (tx, mut rx) = mpsc::channel(4);
         job.run(task_context(), tx).await;
         let mut text = String::new();
@@ -939,21 +937,15 @@ mod tests {
             let SpawnTarget::ToolCall { params: stored, .. } = &mut input.target else {
                 panic!("tool")
             };
-            *stored = Some(params.clone());
-            router
-                .build(&mut input, Arc::new(Contexts::default()))
-                .unwrap()
+            *stored = params.clone();
+            tool_job(&router, input, Contexts::default())
         };
         let (empty_tx, mut empty_rx) = mpsc::channel(1);
         build(&json!("empty")).run(task_context(), empty_tx).await;
         assert!(
             matches!(empty_rx.recv().await, Some(Command::Event(Event::Failed { error, .. })) if error.contains("without a result"))
         );
-        let SpawnTarget::ToolCall {
-            params: Some(params),
-            ..
-        } = &call.target
-        else {
+        let SpawnTarget::ToolCall { params, .. } = &call.target else {
             panic!("params")
         };
         let rejected = build(params);
