@@ -213,6 +213,7 @@ mod tests {
     fn the_purpose_follows_the_config_and_defaults_to_text() {
         let model = Model::new(
             "provider",
+            "deepseek",
             "ocr",
             "",
             AdapterType::DeepSeekOcr,

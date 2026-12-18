@@ -14,6 +14,7 @@ const MODEL_EXT: &str = "json";
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProviderFile {
+    provider: String,
     adapter: AdapterType,
     base_url: String,
     api_key: String,
@@ -100,11 +101,7 @@ fn parse(path: &Path, mod_name: &str, raw: &str) -> Result<Vec<Model>> {
     if file.base_url.is_empty() {
         return Err(scan::error(path, "base_url must not be empty"));
     }
-    let provider = path
-        .file_stem()
-        .and_then(OsStr::to_str)
-        .unwrap_or("provider")
-        .to_owned();
+    let provider = file.provider;
 
     let mut models = Vec::with_capacity(file.models.len());
     for model in file.models {
@@ -126,9 +123,14 @@ fn parse(path: &Path, mod_name: &str, raw: &str) -> Result<Vec<Model>> {
             .map(|(text, _)| text);
         models.push(Model {
             source: mod_name.to_owned(),
-            description: model
-                .description
-                .unwrap_or_else(|| format!("{provider}/{}", model.name)),
+            provider: provider.clone(),
+            description: model.description.unwrap_or_else(|| {
+                if provider.is_empty() {
+                    model.name.clone()
+                } else {
+                    format!("{provider}/{}", model.name)
+                }
+            }),
             name: model.name,
             adapter: file.adapter,
             base_url: file.base_url.clone(),
@@ -157,6 +159,50 @@ mod tests {
     use super::parse;
     use serde_json::json;
     use std::path::Path;
+
+    #[test]
+    fn provider_is_shared_by_all_models_and_independent_of_path_and_mod() {
+        let file = json!({
+            "provider":"custom_id", "adapter":"openai_responses",
+            "base_url":"https://api.openai.com/v1", "api_key":"key",
+            "models":[{"name":"first"},{"name":"second","description":"custom"}]
+        });
+        let path = Path::new("deepseek.json");
+        let models = parse(path, "quickstart", &file.to_string()).unwrap();
+        for model in &models {
+            assert_eq!(model.source, "quickstart");
+            let context = json!(model);
+            assert_eq!(context["provider"], "custom_id");
+            assert!(context.get("api_key").is_none());
+        }
+        assert_eq!(models[0].description, "custom_id/first");
+        assert_eq!(models[1].description, "custom");
+    }
+
+    #[test]
+    fn provider_ids_accept_custom_names_and_reject_invalid_values() {
+        let mut file = json!({
+            "adapter":"openai_completion", "base_url":"url", "api_key":"key",
+            "models":[{"name":"chat"}]
+        });
+        let path = Path::new("custom.json");
+        for id in ["My_Host-2", "_private", "-local", "A", "_1", "-2"] {
+            file["provider"] = json!(id);
+            let models = parse(path, "quickstart", &file.to_string()).unwrap();
+            assert!(models.iter().all(|model| model.provider == id));
+        }
+        for invalid in ["", "1host", "9", "a b", "a/b", "a.b", "中文", "a１"] {
+            file["provider"] = json!(invalid);
+            assert!(
+                parse(path, "quickstart", &file.to_string()).is_err(),
+                "{invalid:?}"
+            );
+        }
+        for invalid in [json!(null), json!(1)] {
+            file["provider"] = invalid;
+            assert!(parse(path, "quickstart", &file.to_string()).is_err());
+        }
+    }
 
     #[test]
     fn context_window_preserves_llm_metadata_without_changing_request_config() {

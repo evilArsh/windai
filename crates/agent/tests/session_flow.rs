@@ -78,6 +78,7 @@ fn router(listener: &TcpListener, stream: bool) -> Router {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let mut model = Model::new(
         "demo",
+        "test_host",
         "chat",
         "",
         AdapterType::OpenAICompletion,
@@ -198,6 +199,7 @@ async fn queued_inputs_and_config_reach_the_model_even_when_the_log_cannot_open(
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut model = Model::new(
         "demo",
+        "test_host",
         "chat",
         "",
         AdapterType::OpenAICompletion,
@@ -209,7 +211,7 @@ async fn queued_inputs_and_config_reach_the_model_even_when_the_log_cannot_open(
         .cloned();
     model.rule_str = Some(
         json!([
-            {"kind":"when","cond":{"eq":["$ctx.config.temperature",0.25]},
+            {"kind":"when","cond":{"and":[{"eq":["$ctx.provider","test_host"]},{"eq":["$ctx.config.temperature",0.25]}]},
               "then":[{"kind":"set", "path":"seed","value":25}]},
             {"kind":"map_value","path":"reason","mappings":{
                 "high":{"reasoning_effort":"high"},
@@ -228,6 +230,7 @@ async fn queued_inputs_and_config_reach_the_model_even_when_the_log_cannot_open(
     };
     let check = |body: &Value, temperature: f64, reason: Value| {
         assert_eq!(body["stream"], false);
+        assert!(body.get("provider").is_none());
         assert!(body.get("stream_options").is_none());
         assert_eq!(body["top_p"], 0.9);
         assert_eq!(body["temperature"], temperature);
@@ -572,7 +575,15 @@ async fn reopening_keeps_partial_tool_batches_visible_without_sending_or_replayi
     assert_eq!(entries[1].message_data().unwrap().content, calls);
     assert!(entries[2].message_data().unwrap().role.is_tool());
 
-    let model = Model::new("demo", "chat", "", AdapterType::OpenAIResponses, "", "");
+    let model = Model::new(
+        "demo",
+        "test_host",
+        "chat",
+        "",
+        AdapterType::OpenAIResponses,
+        "",
+        "",
+    );
     let Body::Json(body) = adapter_of(model.adapter)
         .body(&model, &root.contexts().messages(), None)
         .await

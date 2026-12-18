@@ -2,6 +2,7 @@ mod adapter;
 mod error;
 mod message;
 mod model;
+mod provider;
 mod tool;
 
 mod eventsource;
@@ -11,4 +12,5 @@ pub use adapter::*;
 pub use error::*;
 pub use message::*;
 pub use model::*;
+pub use provider::*;
 pub use tool::*;

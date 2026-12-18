@@ -332,7 +332,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     fn model(name: &str, adapter: AdapterType) -> Model {
-        Model::new("demo", name, "", adapter, "", "test")
+        Model::new("demo", "test_host", name, "", adapter, "", "test")
     }
 
     struct Host {

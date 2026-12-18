@@ -7,6 +7,8 @@ use std::fmt;
 pub struct Model {
     /// the source where this model from (.eg mod_a)
     pub source: String,
+    /// Provider identifier shared by models across Mods. Empty when unspecified.
+    pub provider: String,
     /// model's unique name
     pub name: String,
     pub description: String,
@@ -25,6 +27,7 @@ pub struct Model {
 impl Model {
     pub fn new(
         source: impl Into<String>,
+        provider: impl Into<String>,
         name: impl Into<String>,
         description: impl Into<String>,
         adapter: AdapterType,
@@ -33,6 +36,7 @@ impl Model {
     ) -> Self {
         Self {
             source: source.into(),
+            provider: provider.into(),
             name: name.into(),
             description: description.into(),
             adapter,
@@ -50,6 +54,7 @@ impl fmt::Debug for Model {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Model")
             .field("source", &self.source)
+            .field("provider", &self.provider)
             .field("name", &self.name)
             .field("description", &self.description)
             .field("adapter", &self.adapter)

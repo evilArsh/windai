@@ -19,6 +19,7 @@ pub fn ds_llm_flow_router() -> Router {
     router
         .model(Model {
             source: "test".into(),
+            provider: "deepseek".into(),
             name: env("TEST_MODEL"),
             description: "DeepSeek LLM capability, support 1m contexts".into(),
             context_window: Some("1m".into()),
@@ -40,6 +41,7 @@ pub fn ds_llm_flow_router() -> Router {
         .expect("register the chat model")
         .model(Model {
             source: "test".into(),
+            provider: "deepseek".into(),
             name: "deepseek-ocr".into(),
             description: "DeepSeek OCR capability, support image, pdf, microsoft word, excel"
                 .into(),

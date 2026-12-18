@@ -71,6 +71,7 @@ async fn streamed_usage_stays_with_each_model_message_across_delegation_and_repl
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let mut model = Model::new(
         "demo",
+        "test_host",
         "chat",
         "",
         AdapterType::OpenAICompletion,

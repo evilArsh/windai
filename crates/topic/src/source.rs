@@ -35,6 +35,7 @@ pub struct TopicSnapshot {
 pub struct ModelInfo {
     #[serde(flatten)]
     pub id: ModelId,
+    pub provider: String,
     pub description: String,
     pub adapter: AdapterType,
     pub context_window: Option<String>,
@@ -183,6 +184,7 @@ impl Source {
                     enabled: !file.disabled_models.contains(&id),
                     available: unavailable_reason.is_none(),
                     unavailable_reason,
+                    provider: model.provider.clone(),
                     description: model.description.clone(),
                     adapter: model.adapter,
                     context_window: model.context_window.clone(),

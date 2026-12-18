@@ -110,7 +110,7 @@ fn draft() -> ModFiles {
 fn documents() -> ModFiles {
     let mut files = draft();
     files.files.insert("models/example.json".into(),json!({
-        "adapter":"openai_completion","api_key":"private-provider-key",
+        "provider":"test_host","adapter":"openai_completion","api_key":"private-provider-key",
         "base_url":"https://example.invalid/v1?access_token=private-url",
         "models":[
             {"name":"chat","config":{"temperature":0.3,"headers":{"X-API-Key":"private-header"}}},
@@ -337,7 +337,7 @@ fn model_rules_compile_preview_and_persist_only_on_the_target_provider() {
     assert!(change.rule.is_none());
     assert!(store.read_rule("demo", "missing").is_err());
     change.rule = Some(
-        json!({"kind":"when","cond":{"eq":["$ctx.name","chat"]},"then":[
+        json!({"kind":"when","cond":{"and":[{"eq":["$ctx.name","chat"]},{"eq":["$ctx.provider","test_host"]}]},"then":[
             {"kind":"set","path":"temperature","value":0.1},
             {"kind":"remove","path":"top_p"}
         ]}),

@@ -18,7 +18,7 @@ pub fn syntax() -> Value {
         "conditions":{
             "format":"Use one condition operator per object. eq and neq compare exactly two operands. exists tests a path on the current root, including a null leaf. and and or take arrays of conditions. not takes one condition.",
             "operands":"Literal JSON or a string variable. $value is the current root, $value.key is a field and $ctx.key is a model field. Nested paths are supported. Unresolved variables evaluate to null.",
-            "context":["source","name","description","adapter","base_url","endpoint","context_window","config","rule_str"],
+            "context":["source","provider","name","description","adapter","base_url","endpoint","context_window","config","rule_str"],
             "eq":["$value.model","example"],
             "neq":["$ctx.adapter","deepseek_ocr"],
             "exists":"messages",
