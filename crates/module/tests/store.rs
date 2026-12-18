@@ -131,7 +131,7 @@ fn duplicate_resources_and_malformed_files_reject_the_whole_package() {
     let provider = models.join("provider.json");
     for content in [
         "{",
-        r#"{"adapter":"openai_completion","api_key":"key","base_url":"url","models":[{"name":"chat"},{"name":"chat"}]}"#,
+        r#"{"provider":"test_host","adapter":"openai_completion","api_key":"key","base_url":"url","models":[{"name":"chat"},{"name":"chat"}]}"#,
     ] {
         fs::write(&provider, content).expect("write model");
         assert!(
@@ -191,7 +191,7 @@ fn rescan_reuses_unchanged_mods_and_detects_nested_edits_and_new_files() {
     );
     let models = root.join("models");
     fs::create_dir(&models).expect("models");
-    fs::write(models.join("local.json"),r#"{"adapter":"openai_completion","api_key":"key","base_url":"http://localhost","models":[{"name":"chat"}]}"#).expect("provider");
+    fs::write(models.join("local.json"),r#"{"provider":"test_host","adapter":"openai_completion","api_key":"key","base_url":"http://localhost","models":[{"name":"chat"}]}"#).expect("provider");
     store.rescan().expect("new directory");
     assert_eq!(
         store.snapshot().get("alpha").expect("alpha").models.len(),
@@ -207,7 +207,7 @@ fn rescan_detects_content_changes_even_if_size_and_modification_time_match() {
     let models = dir.join("models");
     fs::create_dir(&models).unwrap();
     let provider = models.join("local.json");
-    fs::write(&provider, r#"{"adapter":"openai_completion","api_key":"key","base_url":"url","models":[{"name":"chat"}]}"#).unwrap();
+    fs::write(&provider, r#"{"provider":"test_host","adapter":"openai_completion","api_key":"key","base_url":"url","models":[{"name":"chat"}]}"#).unwrap();
     let store = store(&tmp);
 
     for (path, before, after) in [

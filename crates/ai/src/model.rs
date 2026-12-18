@@ -7,7 +7,7 @@ use std::fmt;
 pub struct Model {
     /// the source where this model from (.eg mod_a)
     pub source: String,
-    /// Provider identifier shared by models across Mods. Empty when unspecified.
+    /// Provider identifier shared by models across Mods.
     pub provider: String,
     /// model's unique name
     pub name: String,

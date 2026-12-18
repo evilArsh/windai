@@ -97,8 +97,8 @@ async fn topics_share_resources_but_sessions_keep_independent_histories() {
         }
     ));
     let update = entries[3].message_data().expect("user");
-    assert_eq!(update.content[1], Content::new_text("second"));
-    let text = update.content[0].to_string();
+    assert_eq!(update.content, [Content::new_text("second")]);
+    let text = entries[3].prompts()[0].to_string();
     assert_document(&text, "system-reminder");
     assert!(text.contains("<module action=\"added\" source=\"empty\"/>"));
     assert!(text.contains("id=\"style.md\"> \t&lt;foo&gt;&amp;&#13;\ntext \n</instructions>"));
@@ -136,11 +136,7 @@ async fn topics_share_resources_but_sessions_keep_independent_histories() {
     app.unload("empty").await.expect("remove");
     input(&handle, "fourth").await;
     let changed = handle.snapshot().await.expect("changed");
-    let change = changed[0].contexts().entries()[7]
-        .message_data()
-        .expect("user")
-        .content[0]
-        .to_string();
+    let change = changed[0].contexts().entries()[7].prompts()[0].to_string();
     assert_document(&change, "system-reminder");
     assert!(
         change.contains("action=\"removed\" source=\"empty\"")
@@ -242,10 +238,7 @@ async fn module_updates_preserve_topic_selection_across_restarts() {
     input(&handle, "second").await;
     let next = handle.snapshot().await.expect("updated");
     assert!(
-        next[0].contexts().entries()[3]
-            .message_data()
-            .expect("user")
-            .content[0]
+        next[0].contexts().entries()[3].prompts()[0]
             .to_string()
             .contains("action=\"added\" source=\"alpha\"")
     );
@@ -394,7 +387,7 @@ async fn mod_snapshot_only_includes_visible_metadata_and_refreshes_after_rescan(
     fs::write(
         root.join("models").join("provider.json"),
         json!({
-            "adapter":"openai_completion","base_url":"http://127.0.0.1:1","api_key":"PRIVATE-KEY",
+            "provider":"test_host","adapter":"openai_completion","base_url":"http://127.0.0.1:1","api_key":"PRIVATE-KEY",
             "models":[{"name":"chat","config":{"secret":"PRIVATE-CONFIG"}}]
         })
         .to_string(),

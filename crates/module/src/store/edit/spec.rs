@@ -37,7 +37,7 @@ impl ModuleStore {
             },
             "provider":{
                 "path":"models/<file>.json",
-                "provider":"Optional origin ID shared by every model in this file. Custom IDs are allowed and must match ^[A-Za-z_-][A-Za-z0-9_-]*$. The preset_ids list is for reference. Rules read the ID as $ctx.provider.",
+                "provider":"Required provider ID shared by every model in this file. Custom IDs are allowed and must match ^[A-Za-z_-][A-Za-z0-9_-]*$. The preset_ids list is for reference. Rules read the ID as $ctx.provider.",
                 "preset_ids":PROVIDERS.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
                 "adapter":["openai_completion","openai_responses","deepseek_ocr"],
                 "base_url":"Required nonempty provider base URL.",
@@ -47,7 +47,7 @@ impl ModuleStore {
             },
             "model":{
                 "name":"Required unique name in the mod, 1 to 32 ASCII letters, digits, dots, hyphens or underscores.",
-                "description":"Optional tool description. Defaults to provider ID followed by / and the model name, or just the model name when the provider is unspecified.",
+                "description":"Optional tool description. Defaults to <provider>/<model name>.",
                 "context_window":"Optional LLM metadata, positive integer or capacity string such as 1m or 128Kb. Not part of config.",
                 "config":"Optional JSON object merged into the outgoing request. LLMs stream by default. Set stream to false to disable streaming.",
                 "rule":"Optional operation or ordered array of operations applied to the JSON request body. Use rule_spec to inspect syntax."

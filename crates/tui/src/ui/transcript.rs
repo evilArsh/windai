@@ -223,14 +223,8 @@ impl Transcript {
                 .zip(self.context_rows.drain(..))
                 .enumerate()
             {
-                let expandable = matches!(
-                    entry.data,
-                    Kind::Prompt { .. }
-                        | Kind::Message {
-                            updates: Some(_),
-                            ..
-                        }
-                );
+                let expandable =
+                    matches!(entry.data, Kind::Prompt { .. }) || !entry.prompts().is_empty();
                 if (self.details == details || !expandable)
                     && !(changed && entry.message_data().is_some_and(|m| m.role.is_tool()))
                     && self.headings.reusable(index, reasoning, changed)
@@ -396,7 +390,6 @@ fn render_message(
     let Some(message) = context.message_data() else {
         return;
     };
-    let start = doc.len();
     match message.role {
         Role::User | Role::Assistant | Role::Tool => (),
         Role::System if !details => {
@@ -416,17 +409,24 @@ fn render_message(
         doc.push("");
         return;
     }
-    let updates = matches!(
-        context.data,
-        Kind::Message {
-            updates: Some(_),
-            ..
+    if !context.prompts().is_empty() {
+        let label = if context.has_prompt_sync() {
+            "Resources updated"
+        } else {
+            "Additional context"
+        };
+        if details {
+            doc.push(Span::styled(format!("▾ {label}"), fg(GOLD)));
+            for part in context.prompts() {
+                render_part(doc, part, false);
+            }
+        } else {
+            doc.push(Span::styled(format!("▸ {label}"), fg(MUTED)));
         }
-    );
+    }
+    let start = doc.len();
     for (index, part) in message.content.iter().enumerate() {
-        if index == 0 && updates && !details {
-            doc.push(Span::styled("▸ Resources updated", fg(MUTED)));
-        } else if let Content::Reasoning { content, .. } = part {
+        if let Content::Reasoning { content, .. } = part {
             reasoning::render(doc, content, expanded(index, doc.len()));
         } else if message.role.is_assistant()
             && let Some(cached) = live.get(&(index as i64))

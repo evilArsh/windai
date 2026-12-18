@@ -54,9 +54,6 @@ pub(super) fn visible_text(raw: &str) -> Cow<'_, str> {
 }
 
 pub(super) fn display_arguments(raw: &str) -> Option<String> {
-    if !raw.trim_end().ends_with('}') {
-        return None;
-    }
     let mut value = serde_json::from_str(raw).ok()?;
     redact(&mut value);
     Some(value.to_string())
@@ -125,6 +122,11 @@ mod tests {
             assert_eq!(display_arguments(&args[..end]), None);
         }
         assert_eq!(display_arguments(args).as_deref(), Some(args));
+        assert_eq!(display_arguments("7").as_deref(), Some("7"));
+        assert_eq!(
+            display_arguments(r#"["a","b"]"#).as_deref(),
+            Some(r#"["a","b"]"#)
+        );
     }
 
     #[test]

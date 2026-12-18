@@ -38,7 +38,7 @@ fn write_model(dirs: &AppDirs, listener: &TcpListener, source: &str, key: &str, 
     )
     .expect("manifest");
     let file = json!({
-        "adapter":"openai_completion","api_key":key,"base_url":format!("http://{}",listener.local_addr().expect("address")),
+        "provider":"test_host","adapter":"openai_completion","api_key":key,"base_url":format!("http://{}",listener.local_addr().expect("address")),
         "models":[model]
     });
     fs::write(dir.join("models").join("local.json"), file.to_string()).expect("provider");

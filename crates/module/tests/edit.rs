@@ -98,7 +98,7 @@ fn draft() -> ModFiles {
         files: [
             ("mod.json".into(), json!({"name":"demo","version":1}).to_string()),
             ("models/example.json".into(), json!({
-                "adapter":"openai_completion","base_url":"https://example.invalid","api_key":"",
+                "provider":"test_host","adapter":"openai_completion","base_url":"https://example.invalid","api_key":"",
                 "models":[{"name":"chat"}]
             }).to_string()),
             ("prompts/guide.md".into(),"Answer concisely.".into()),
@@ -246,7 +246,7 @@ fn validation_and_collisions_leave_disk_and_catalog_untouched() {
         ("models/bad.json", "{"),
         (
             "models/new.json",
-            r#"{"adapter":"openai_completion","base_url":"url","api_key":"","models":[{"name":"bad","rule":{"kind":"invalid"}}]}"#,
+            r#"{"provider":"test_host","adapter":"openai_completion","base_url":"url","api_key":"","models":[{"name":"bad","rule":{"kind":"invalid"}}]}"#,
         ),
         ("../outside", "escape"),
         ("prompts/../../outside", "escape"),

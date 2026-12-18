@@ -34,12 +34,12 @@ fn request(session: &str) -> Arc<Approval> {
             },
             target: SpawnTarget::ToolCall {
                 call_id: "shared".into(),
-                params: Some(json!({
+                params: json!({
                     "path": "/tmp/demo",
                     "nested": [{"api_key": "do-not-display"}],
                     "headers": {"Authorization": "do-not-display"},
                     "env": {"X": "do-not-display"}
-                })),
+                }),
             },
         },
     })

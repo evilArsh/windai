@@ -149,10 +149,7 @@ impl Scope {
             .entries()
             .iter()
             .filter_map(|entry| {
-                let Kind::Message {
-                    data, prompt_parts, ..
-                } = &entry.data
-                else {
+                let Kind::Message { data, .. } = &entry.data else {
                     return None;
                 };
                 if entry.node != root.id() || !matches!(data.role, Role::User | Role::Assistant) {
@@ -161,7 +158,6 @@ impl Scope {
                 let text = data
                     .content
                     .iter()
-                    .skip(prompt_parts.unwrap_or_default())
                     .filter_map(|part| {
                         if let Content::Text { content } = part {
                             Some(content.as_str())

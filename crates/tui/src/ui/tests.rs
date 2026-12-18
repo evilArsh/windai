@@ -26,6 +26,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::Modifier;
+use serde_json::Value;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -731,7 +732,7 @@ fn tool_step(id: impl ToString) -> Step {
         options: Default::default(),
         target: SpawnTarget::ToolCall {
             call_id: id.to_string(),
-            params: None,
+            params: Value::Null,
         },
     })
 }
@@ -1924,6 +1925,16 @@ fn finishing_a_stream_and_toggling_context_details_reuse_assistant_markdown() {
         node: None,
         prompt: Message::new(Role::System, vec![Content::new_text("System prompt")]),
     });
+    tree.reduce(event::Event::AppendPrompt {
+        node: None,
+        prompt: Message::new(
+            Role::User,
+            vec![
+                Content::new_text("Extra prompt"),
+                Content::new_text("More context"),
+            ],
+        ),
+    });
     tree.reduce(event::Event::Enqueue {
         config: None,
         node: None,
@@ -1945,6 +1956,10 @@ fn finishing_a_stream_and_toggling_context_details_reuse_assistant_markdown() {
     draw(&mut app, 100, 24);
     assert!(!app.main.pane.doc.text().contains("Generating"));
     assert!(!app.main.pane.doc.text().contains("System prompt"));
+    let transcript = app.main.pane.doc.text();
+    assert!(transcript.contains("Additional context"));
+    assert!(!transcript.contains("Extra prompt") && !transcript.contains("More context"));
+    assert_eq!(transcript.matches("task").count(), 1);
     assert!(!app.main.pane.doc.text().contains(Command::Context.as_ref()));
     assert_eq!(MARKDOWN_PARSES.get(), 0);
     let start = app.main.pane.doc.text().find("Body").unwrap();
@@ -1952,6 +1967,9 @@ fn finishing_a_stream_and_toggling_context_details_reuse_assistant_markdown() {
     key(&mut app, KeyCode::F(3));
     draw(&mut app, 100, 24);
     assert!(app.main.pane.doc.text().contains("System prompt"));
+    let transcript = app.main.pane.doc.text();
+    assert!(transcript.contains("Extra prompt") && transcript.contains("More context"));
+    assert_eq!(transcript.matches("task").count(), 1);
     assert_eq!(app.main.pane.selected(), Some("Body"));
     assert_eq!(MARKDOWN_PARSES.get(), 0);
     draw(&mut app, 60, 24);
@@ -2334,7 +2352,7 @@ fn live_selection_stays_on_the_same_text_through_completion_and_reflow() {
 }
 
 #[test]
-fn denying_a_fork_can_remove_the_entire_inherited_prefix_while_the_popup_is_open() {
+fn denying_a_fork_keeps_the_inherited_history_in_the_open_popup() {
     use agent::tools::CallOptions;
     let mut app = App::default();
     let mut tree = running("Inherited task", 0);
@@ -2412,7 +2430,8 @@ fn denying_a_fork_can_remove_the_entire_inherited_prefix_while_the_popup_is_open
     present(&mut app, &tree, None);
     draw(&mut app, 110, 24);
     let text = app.popup.as_ref().unwrap().transcript.pane.doc.text();
-    assert!(!text.contains("Inherited result"));
+    assert!(text.contains("Inherited result"));
+    assert!(text.contains("Approval task"));
     assert!(text.contains("rejected"));
 }
 

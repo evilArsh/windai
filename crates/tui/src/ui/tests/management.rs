@@ -89,7 +89,7 @@ async fn edit_mod_and_rule_preview_then_confirm_or_keep_the_original() {
     key(&mut app, KeyCode::Enter);
     app.event(Event::Paste(
         json!({
-            "adapter":"openai_completion","base_url":"https://example.invalid","api_key":"",
+            "provider":"test_host","adapter":"openai_completion","base_url":"https://example.invalid","api_key":"",
             "models":[{"name":"chat"}]
         })
         .to_string(),
@@ -351,7 +351,7 @@ async fn login_protects_existing_models_and_rechecks_the_revision_on_confirm() {
     fs::create_dir_all(&models).unwrap();
     let manifest = r#"{"name":"quickstart","version":3,"default_enabled":false}"#;
     fs::write(dir.join("mod.json"), manifest).unwrap();
-    let existing = r#"{"adapter":"openai_completion","base_url":"https://example.invalid","api_key":"old-key","models":[{"name":"existing"}]}"#;
+    let existing = r#"{"provider":"test_host","adapter":"openai_completion","base_url":"https://example.invalid","api_key":"old-key","models":[{"name":"existing"}]}"#;
     fs::write(models.join("provider.json"), existing).unwrap();
     let mut allocator = Allocator::open(dirs, Default::default()).unwrap();
     let topic = allocator.create_topic("work", tmp.path()).await.unwrap();

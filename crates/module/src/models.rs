@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::Path;
-use utils::name::is_name_char;
+use utils::name::{is_name, is_name_char};
 
 const NAME_MAX: usize = 32;
 const MODEL_EXT: &str = "json";
@@ -102,6 +102,9 @@ fn parse(path: &Path, mod_name: &str, raw: &str) -> Result<Vec<Model>> {
         return Err(scan::error(path, "base_url must not be empty"));
     }
     let provider = file.provider;
+    if !is_name(&provider) || provider.starts_with(|c: char| c.is_ascii_digit()) {
+        return Err(scan::error(path, "invalid provider ID"));
+    }
 
     let mut models = Vec::with_capacity(file.models.len());
     for model in file.models {
@@ -124,13 +127,9 @@ fn parse(path: &Path, mod_name: &str, raw: &str) -> Result<Vec<Model>> {
         models.push(Model {
             source: mod_name.to_owned(),
             provider: provider.clone(),
-            description: model.description.unwrap_or_else(|| {
-                if provider.is_empty() {
-                    model.name.clone()
-                } else {
-                    format!("{provider}/{}", model.name)
-                }
-            }),
+            description: model
+                .description
+                .unwrap_or_else(|| format!("{provider}/{}", model.name)),
             name: model.name,
             adapter: file.adapter,
             base_url: file.base_url.clone(),
@@ -186,6 +185,8 @@ mod tests {
             "models":[{"name":"chat"}]
         });
         let path = Path::new("custom.json");
+        let missing = parse(path, "quickstart", &file.to_string()).unwrap_err();
+        assert!(missing.to_string().contains("missing field `provider`"));
         for id in ["My_Host-2", "_private", "-local", "A", "_1", "-2"] {
             file["provider"] = json!(id);
             let models = parse(path, "quickstart", &file.to_string()).unwrap();
@@ -207,7 +208,7 @@ mod tests {
     #[test]
     fn context_window_preserves_llm_metadata_without_changing_request_config() {
         let mut provider = json!({
-            "adapter":"openai_responses", "base_url":"url", "api_key":"key",
+            "provider":"test_host", "adapter":"openai_responses", "base_url":"url", "api_key":"key",
             "models":[
                 {"name":"short", "context_window":"128Kb", "config":{"stream":true}},
                 {"name":"long", "context_window":1000000},
@@ -243,7 +244,7 @@ mod tests {
             json!([]),
         ] {
             let provider = json!({
-                "adapter":"openai_completion", "base_url":"url", "api_key":"key",
+                "provider":"test_host", "adapter":"openai_completion", "base_url":"url", "api_key":"key",
                 "models":[{"name":"chat", "context_window":invalid}]
             });
             let error =

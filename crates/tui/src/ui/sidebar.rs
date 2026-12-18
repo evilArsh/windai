@@ -3,7 +3,7 @@ use super::scroll::List;
 use super::theme::{GOLD, IRIS, LINE, MINT, MUTED, PANEL, RED, SKY, SURFACE, TEXT, fg};
 use super::tool_name;
 use crate::backend::{Catalog, View};
-use agent::tree::{Node, NodeId, Phase, Spawn};
+use agent::tree::{Node, NodeId, Phase, SpawnInfo};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -171,7 +171,7 @@ impl Sidebar {
             let mut last = true;
             for &id in node.children().iter().rev() {
                 let Some(child) = view.node(id) else { continue };
-                if child.spawn().is_some_and(Spawn::is_call) {
+                if child.spawn().is_some_and(SpawnInfo::is_call) {
                     self.tool_count += 1;
                     if !self.show_tools {
                         if selected == Some(id) {

@@ -226,15 +226,11 @@ fn details(item: &Approval, width: u16) -> Document {
     doc.push("");
     doc.raw("Arguments", fg(MINT).bold());
     match &spawn.target {
-        SpawnTarget::ToolCall {
-            params: Some(value),
-            ..
-        } => {
+        SpawnTarget::ToolCall { params: value, .. } => {
             let mut value = value.clone();
             redact(&mut value);
             doc.raw(&format!("{value:#}"), fg(TEXT));
         }
-        SpawnTarget::ToolCall { params: None, .. } => doc.raw("None", fg(MUTED)),
         SpawnTarget::ModelRun { input, .. } => {
             for part in input {
                 match part {

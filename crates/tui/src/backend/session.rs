@@ -79,10 +79,7 @@ pub struct View {
 
 impl View {
     pub fn approval(&self, topic: &str, session: &str, node: &Node) -> Option<Approval> {
-        if !node.phase().is_suspended() {
-            return None;
-        }
-        let spawn = node.spawn()?;
+        let spawn = node.approval()?;
         let call_id = spawn.call_id()?;
         let caller = node.parent().and_then(|id| self.node(id));
         let request =
@@ -100,7 +97,7 @@ impl View {
             },
             path,
             model: request.and_then(Context::model).cloned(),
-            spawn: spawn.clone(),
+            spawn,
             at: node.created_at(),
         })
     }

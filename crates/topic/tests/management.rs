@@ -65,7 +65,7 @@ fn draft() -> ModFiles {
             (
                 "models/example.json".into(),
                 json!({
-                    "adapter":"openai_completion","base_url":"https://example.invalid","api_key":"",
+                    "provider":"test_host","adapter":"openai_completion","base_url":"https://example.invalid","api_key":"",
                     "models":[{"name":"chat"}]
                 })
                 .to_string(),

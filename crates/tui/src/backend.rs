@@ -56,13 +56,10 @@ impl From<SessionInfo> for SessionRow {
         for entry in Log::iter(&info.path) {
             match entry.data {
                 Kind::Spawn { parent: None, .. } => root = Some(entry.node),
-                Kind::Message {
-                    data, prompt_parts, ..
-                } if Some(entry.node) == root && data.role.is_user() => {
+                Kind::Message { data, .. } if Some(entry.node) == root && data.role.is_user() => {
                     title = data
                         .content
                         .iter()
-                        .skip(prompt_parts.unwrap_or_default())
                         .find_map(|part| match part {
                             Content::Text { content } => content.trim().lines().next(),
                             _ => None,
@@ -449,15 +446,14 @@ mod tests {
             Kind::message(Message::new(
                 Role::User,
                 vec![
-                    Content::new_text("updated prompt"),
                     Content::new_image("image"),
                     Content::new_text("  "),
                     Content::new_text(format!("  \n  {}\nsecond line", "Ｗ".repeat(100))),
                 ],
             )),
         );
-        if let Kind::Message { prompt_parts, .. } = &mut input.data {
-            *prompt_parts = Some(1);
+        if let Kind::Message { prompts, .. } = &mut input.data {
+            prompts.push(Content::new_text("updated prompt"));
         }
         log.append(&input).unwrap();
         log.append(&Context::new(
@@ -594,7 +590,7 @@ mod tests {
         )
         .unwrap();
         fs::write(mod_dir.join("models").join("test.json"), json!({
-            "adapter":"openai_completion","base_url":format!("http://{}",listener.local_addr().unwrap()),"api_key":"test",
+            "provider":"test_host","adapter":"openai_completion","base_url":format!("http://{}",listener.local_addr().unwrap()),"api_key":"test",
             "models":[{"name":"chat"}]
         }).to_string()).unwrap();
         listener
