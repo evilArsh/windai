@@ -1,0 +1,318 @@
+name: Windai TUI
+run-name: Build Windai TUI - ${{ inputs.version || github.ref_name }}
+
+on:
+  push:
+    tags: ['**']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Enter an existing tag such as v1.x.x, or leave blank to build the selected branch or tag.'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' || github.event.created
+    runs-on: ubuntu-26.04
+    outputs:
+      sha: ${{ steps.version.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve version and check the default branch
+        id: version
+        env:
+          TAG: ${{ inputs.version || (github.ref_type == 'tag' && github.ref_name) || '' }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          event_sha=$(git rev-parse --verify "${GITHUB_SHA}^{commit}")
+          if [[ -n "$TAG" ]]; then
+            git check-ref-format "refs/tags/$TAG"
+            sha=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          else
+            sha=$event_sha
+          fi
+
+          # A tag push has no source branch. Check the commit against the full history.
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            if [[ "$sha" != "$event_sha" ]]; then
+              echo "::error::The pushed tag has moved"
+              exit 1
+            fi
+            tip=$(git rev-parse --verify "refs/remotes/origin/$DEFAULT_BRANCH^{commit}")
+            if ! git merge-base --is-ancestor "$sha" "$tip"; then
+              echo "Skipping build and release. The tagged commit is outside $DEFAULT_BRANCH." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+
+          # Tags may contain slashes and other characters unsuitable for archive names.
+          version=$(printf '%s' "${TAG:-${sha:0:12}}" | LC_ALL=C tr -c 'a-zA-Z0-9._-' '-')
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Generate changelog
+        if: steps.version.outputs.sha != ''
+        env:
+          SHA: ${{ steps.version.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # Start at the parent commit to exclude the current tag.
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --match '[0-9]*' "$SHA^" 2>/dev/null || true)
+          range=${previous:+refs/tags/$previous..}$SHA
+          git log --format='- %s (%h)' "$range" -- | sed '/^- chore:/d' > CHANGELOG.md
+          if [[ ! -s CHANGELOG.md ]]; then
+            echo 'No changes to list.' > CHANGELOG.md
+          fi
+          cat CHANGELOG.md >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            cp .github/release/template.md DOWNLOADS.md
+          fi
+
+      - uses: actions/upload-artifact@v7
+        if: steps.version.outputs.sha != ''
+        with:
+          name: release-notes
+          path: |
+            CHANGELOG.md
+            DOWNLOADS.md
+          if-no-files-found: error
+          overwrite: true
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.sha != ''
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-26.04
+            target: x86_64-unknown-linux-musl
+          - platform: linux-arm64
+            runner: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-musl
+          - platform: windows-x86_64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - platform: macos-x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - platform: macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - platform: android-arm64
+            runner: ubuntu-26.04
+            target: aarch64-linux-android
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      PACKAGE: windai-${{ needs.prepare.outputs.version }}-${{ matrix.platform }}
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - name: Set up Rust
+        id: rust
+        env:
+          RUNNER_IMAGE: ${{ matrix.runner }}
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET" --no-self-update
+          version=$(rustc +stable --version | cut -d ' ' -f2)
+          if [[ "$TARGET" == aarch64-linux-android ]]; then
+            version="$version-ndk-${ANDROID_NDK_HOME##*/}"
+          fi
+          echo "cache-prefix=release-$RUNNER_IMAGE-$TARGET-$version-" >> "$GITHUB_OUTPUT"
+
+      # A manual build on the default branch can seed caches for all tags.
+      - name: Cache Cargo downloads
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ matrix.target }}-
+
+      - name: Cache compiled dependencies
+        id: dependencies
+        uses: actions/cache@v6
+        with:
+          # Cargo builds host tools and target libraries in separate directories.
+          path: |
+            target/release
+            target/${{ matrix.target }}/release
+          key: ${{ steps.rust.outputs.cache-prefix }}${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
+          restore-keys: ${{ steps.rust.outputs.cache-prefix }}
+
+      - name: Install musl tools
+        if: endsWith(matrix.target, '-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Build TUI
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            *-linux-musl)
+              # Compile C dependencies with musl-gcc and link statically with rust-lld.
+              export "CC_${TARGET//-/_}=musl-gcc"
+              export RUSTFLAGS="-C target-feature=+crt-static -C linker=rust-lld"
+              ;;
+            aarch64-linux-android)
+              ndk="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+              export CC_aarch64_linux_android="$ndk/aarch64-linux-android24-clang"
+              export CXX_aarch64_linux_android="$ndk/aarch64-linux-android24-clang++"
+              export AR_aarch64_linux_android="$ndk/llvm-ar"
+              export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+              ;;
+            *-windows-msvc)
+              export AWS_LC_SYS_PREBUILT_NASM=1
+              ;;
+          esac
+          cargo +stable build --release --locked -p tui --bin windai --target "$TARGET"
+
+      - name: Verify executable
+        run: |
+          set -euo pipefail
+          cd "target/$TARGET/release"
+          if [[ "$TARGET" == aarch64-linux-android ]]; then
+            readelf -h windai | grep 'Machine:.*AArch64'
+            readelf -l windai | grep '/system/bin/linker64'
+          elif [[ "$RUNNER_OS" == Windows ]]; then
+            ./windai.exe --help
+          else
+            if [[ "$TARGET" == *-musl ]]; then
+              file windai | grep -E 'statically linked|static-pie linked'
+            fi
+            ./windai --help
+          fi
+
+      - name: Package TUI
+        run: |
+          set -euo pipefail
+          mkdir package dist
+          if [[ -f LICENSE ]]; then cp LICENSE package/; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp "target/$TARGET/release/windai.exe" package/
+            cd package
+            7z a -tzip "../dist/$PACKAGE.zip" ./*
+          else
+            cp "target/$TARGET/release/windai" package/
+            tar -czf "dist/$PACKAGE.tar.gz" -C package .
+          fi
+
+      - name: Exclude workspace crates from the dependency cache
+        if: steps.dependencies.outputs.cache-hit != 'true'
+        run: cargo +stable clean --workspace --release --locked --target "$TARGET"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PACKAGE }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    if: github.event_name == 'push' && needs.prepare.outputs.sha != ''
+    needs: [prepare, build]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+          path: dist
+
+      - name: Publish GitHub Release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Recheck the remote tag after the build to avoid publishing stale packages.
+          ref=$(jq -rn --arg ref "tags/$TAG" '$ref | @uri')
+          current=$(gh api "repos/$GH_REPO/commits/$ref" --jq .sha)
+          if [[ "$current" != "$SHA" ]]; then
+            echo "::error::The tag changed during the build"
+            exit 1
+          fi
+
+          packages=(windai-*.tar.gz windai-*.zip)
+          sha256sum "${packages[@]}" > SHA256SUMS
+          sed -i "s|{{repository}}|$GH_REPO|g" DOWNLOADS.md
+
+          # Match each template link to an actual file, including the checksum list.
+          encoded_tag=$(jq -rn --arg tag "$TAG" '$tag | @uri')
+          base="$GITHUB_SERVER_URL/$GH_REPO/releases/download/$encoded_tag"
+          for file in "${packages[@]}" SHA256SUMS; do
+            key=${file#"windai-$VERSION-"}
+            key=${key%.tar.gz}
+            key=${key%.zip}
+            if ! grep -Fq "{{$key}}" DOWNLOADS.md; then
+              echo "::error::No download link for $file"
+              exit 1
+            fi
+            sed -i "s|{{$key}}|$base/$file|g" DOWNLOADS.md
+          done
+          if grep -F '{{' DOWNLOADS.md; then
+            echo "::error::A download link has no matching release asset"
+            exit 1
+          fi
+
+          # Keep handwritten notes between the downloads and the changelog on reruns.
+          if gh release view --json body --jq '.body // ""' -- "$TAG" > existing.md; then
+            sed -e '/^<!-- windai:downloads -->/,/^<!-- windai:\/downloads -->/d' \
+                -e '/^<!-- windai:begin -->/,/^<!-- windai:end -->/d' existing.md > manual.md
+          fi
+          count=$(wc -l < CHANGELOG.md)
+          {
+            cat DOWNLOADS.md
+            if [[ -f manual.md ]]; then cat manual.md; fi
+            echo '<!-- windai:begin -->'
+            echo '## Changelog'
+            echo
+            if (( count > 12 )); then
+              echo "<details><summary>View all $count changes</summary>"
+              echo
+            fi
+            cat CHANGELOG.md
+            if (( count > 12 )); then
+              echo
+              echo '</details>'
+            fi
+            echo
+            echo '<!-- windai:end -->'
+          } > notes.md
+          if [[ -f manual.md ]]; then
+            gh release upload --clobber -- "$TAG" "${packages[@]}" SHA256SUMS
+            # A failed asset upload can leave a draft behind on a previous run.
+            gh release edit --draft=false --notes-file notes.md -- "$TAG"
+          else
+            gh release create --verify-tag --title "$TAG" --notes-file notes.md -- "$TAG" "${packages[@]}" SHA256SUMS
+          fi

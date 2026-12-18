@@ -13,6 +13,8 @@ windai-bak*
 !AGENTS.md
 !CLAUDE.md
 !README.md
+!README.zh-CN.md
 !agents
 *.png
+!docs/image/*.png
 .DS_Store
