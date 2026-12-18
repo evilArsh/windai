@@ -237,13 +237,13 @@ impl App {
                     popup.transcript.dirty = true;
                 }
                 if lost {
-                    self.notice("无可用语言模型");
+                    self.notice("No chat models");
                 } else if scan_errors {
-                    self.notice("Mod 加载失败");
+                    self.notice("Failed to load Mods");
                 } else {
                     match change {
                         Refresh::Sync => (),
-                        Refresh::Reload => self.feedback("已重载", MINT),
+                        Refresh::Reload => self.feedback("Reloaded", MINT),
                         Refresh::Selection(Resource::Model(id))
                             if self
                                 .catalog
@@ -252,9 +252,9 @@ impl App {
                                 .iter()
                                 .any(|m| m.id == id && m.enabled && !m.available) =>
                         {
-                            self.notice("配置不可用");
+                            self.notice("Invalid config");
                         }
-                        Refresh::Selection(_) => self.feedback("已更新", MINT),
+                        Refresh::Selection(_) => self.feedback("Updated", MINT),
                     }
                 }
             }
@@ -313,9 +313,9 @@ impl App {
             && !self.editor.value.starts_with("//")
         {
             self.notice(match self.editor.argument() {
-                Some((Command::Efforts, _)) => "无效思考级别",
-                Some((Command::LogLevel, _)) => "无效日志等级",
-                _ => "未知指令",
+                Some((Command::Efforts, _)) => "Invalid effort",
+                Some((Command::LogLevel, _)) => "Invalid log level",
+                _ => "Unknown command",
             });
             return Action::None;
         }

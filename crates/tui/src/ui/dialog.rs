@@ -96,7 +96,7 @@ impl Popup {
 
     fn tab_labels(&self) -> &'static [&'static str] {
         match self.kind {
-            Dialog::Manage => &["Mod", "模型"],
+            Dialog::Manage => &["Mods", "Models"],
             Dialog::Module(_) => &TABS,
             _ => &[],
         }
@@ -167,9 +167,12 @@ impl Popup {
 
     fn draw_tabs(&mut self, frame: &mut Frame) {
         self.tabs.clear();
+        let labels = self.tab_labels();
+        let padded = labels.iter().map(|s| s.width() + 3).sum::<usize>() - 1;
+        let compact = usize::from(self.body.width) < padded;
         let mut x = self.body.x;
-        let compact = self.body.width < 34;
-        for (i, label) in self.tab_labels().iter().enumerate() {
+        let mut y = self.body.y;
+        for (i, label) in labels.iter().enumerate() {
             let style = if i == self.tab {
                 fg(BG).bg(MINT).bold()
             } else {
@@ -180,13 +183,19 @@ impl Popup {
             } else {
                 format!(" {label} ")
             };
-            let rect = Rect::new(x, self.body.y, text.width() as u16, 1).intersection(self.body);
+            let width = text.width() as u16;
+            if x + width > self.body.right() {
+                x = self.body.x;
+                y += 1;
+            }
+            let rect = Rect::new(x, y, width, 1).intersection(self.body);
             self.tabs.push(rect);
             frame.render_widget(Span::styled(text, style), rect);
             x = rect.right().saturating_add(1);
         }
-        self.body.y += 2;
-        self.body.height = self.body.height.saturating_sub(2);
+        let rows = (y + 2 - self.body.y).min(self.body.height.saturating_sub(1));
+        self.body.y += rows;
+        self.body.height -= rows;
     }
 
     pub(super) fn feedback(&self, frame: &mut Frame, notice: &Notice) {
@@ -249,16 +258,16 @@ impl Popup {
         let screen = frame.area();
         let title = match &self.kind {
             Dialog::Module(name) => format!("◇ {name}"),
-            Dialog::Sessions(_) => "切换会话".into(),
-            Dialog::Manage => "Mod 管理".into(),
+            Dialog::Sessions(_) => "Switch sessions".into(),
+            Dialog::Manage => "Manage Mods".into(),
             Dialog::Models => {
                 let selected = catalog.snapshot.models.iter().filter(|m| m.enabled).count();
-                format!("模型列表 {selected}/{}", catalog.snapshot.models.len())
+                format!("Models {selected}/{}", catalog.snapshot.models.len())
             }
             Dialog::Logs(view) => view.title(logs, &self.transcript.pane),
-            Dialog::Diagnostics => "Mod 扫描诊断".into(),
-            Dialog::Help => "使用帮助".into(),
-            Dialog::Usage => "Token 用量".into(),
+            Dialog::Diagnostics => "Mod diagnostics".into(),
+            Dialog::Help => "Help".into(),
+            Dialog::Usage => "Token usage".into(),
             Dialog::Node(id) => {
                 let Some(node) = current.view.node(*id) else {
                     return;
@@ -305,8 +314,10 @@ impl Popup {
                     height: 1,
                     ..self.body
                 };
-                frame.render_widget(Span::styled("搜索 ", fg(SKY)), row);
-                let input = Rect::new(row.x + 5, row.y, row.width.saturating_sub(5), 1);
+                let label = Span::styled("Find ", fg(SKY));
+                let offset = label.width() as u16;
+                frame.render_widget(label, row);
+                let input = Rect::new(row.x + offset, row.y, row.width.saturating_sub(offset), 1);
                 self.filter.layout(input.width.saturating_sub(1));
                 self.filter.draw(frame, input, true);
                 self.body.y += 1;
@@ -401,7 +412,7 @@ fn draw_list(
 ) {
     list.update(count, area.height);
     if count == 0 {
-        frame.render_widget(Span::styled("暂无匹配项", fg(GOLD)), area);
+        frame.render_widget(Span::styled("No matches", fg(GOLD)), area);
     }
     for (rect, i) in area.rows().zip(list.scroll.top..count) {
         let mut line = row(i);

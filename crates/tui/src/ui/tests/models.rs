@@ -29,16 +29,16 @@ fn catalog(second: bool) -> Catalog {
 fn model_drawer_groups_choices_above_the_prompt_without_changing_the_draft() {
     let mut app = App::default();
     app.update(Update::Resources(catalog(false), Refresh::Sync));
-    app.event(Event::Paste("草稿".into()));
+    app.event(Event::Paste("draft".into()));
     let frame = draw(&mut app, 86, 22);
     let link = app.screen.models;
-    assert_eq!(line(&frame, link.y).trim(), "[▴ 模型列表] medium");
+    assert_eq!(line(&frame, link.y).trim(), "[▴ Models] medium");
     assert!(app.screen.usage.is_empty());
     mouse(&mut app, DOWN, link.x + 2, link.y);
     let frame = draw(&mut app, 86, 22);
     let popup = app.popup.as_ref().unwrap();
     assert_eq!(popup.area.bottom(), link.y);
-    assert!(line(&frame, link.y).contains("[▾ 模型列表]"));
+    assert!(line(&frame, link.y).contains("[▾ Models]"));
     let body = popup.body;
     for (row, expected) in body
         .rows()
@@ -78,7 +78,7 @@ fn model_drawer_groups_choices_above_the_prompt_without_changing_the_draft() {
     assert!(app.management.is_none());
     mouse(&mut app, DOWN, link.x, link.y);
     assert!(app.popup.is_none());
-    assert_eq!(app.editor.value, "草稿");
+    assert_eq!(app.editor.value, "draft");
 }
 
 #[test]
@@ -86,7 +86,7 @@ fn model_drawer_scrolls_across_groups_and_works_in_short_terminals() {
     let mut app = App::default();
     command(&mut app, "/models");
     let frame = draw(&mut app, 42, 16);
-    assert!((0..frame.area.height).any(|y| line(&frame, y).contains("暂无模型")));
+    assert!((0..frame.area.height).any(|y| line(&frame, y).contains("No models")));
     key(&mut app, KeyCode::Esc);
     app.catalog.snapshot.models = (0..25)
         .map(|i| model(&format!("mod{i:02}"), "chat", true))

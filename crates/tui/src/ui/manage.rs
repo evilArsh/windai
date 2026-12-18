@@ -57,7 +57,7 @@ impl Preview {
         Self {
             body,
             scroll: 0,
-            buttons: Some(Buttons::new(["确认", "返回"])),
+            buttons: Some(Buttons::new(["Confirm", "Back"])),
         }
     }
 }
@@ -92,7 +92,7 @@ impl Management {
     fn new(target: Target) -> Self {
         Self {
             fields: if matches!(target, Target::Name) {
-                vec![Field::new("Mod 名称", "")]
+                vec![Field::new("Mod name", "")]
             } else {
                 Vec::new()
             },
@@ -114,7 +114,7 @@ impl Management {
             Resource::Mod(name) => name.clone(),
             Resource::Model(id) => format!("{}/{}", id.source, id.name),
         };
-        let body = format!("停用 {name} 后，本话题将没有可用语言模型。");
+        let body = format!("Disabling {name} leaves this topic without a chat model.");
         Self {
             preview: Some(Preview::new(body)),
             ..Self::new(Target::Disable(item))
@@ -152,11 +152,11 @@ impl Management {
             Ok(EditReply::Rule(rule)) => {
                 self.fields = vec![
                     Field::new(
-                        "规则 JSON",
+                        "Rule JSON",
                         &pretty(rule.rule.as_ref().unwrap_or(&Value::Null)),
                     ),
                     Field::new(
-                        "预演请求体 JSON",
+                        "Sample request JSON",
                         &pretty(
                             &json!({"model":rule.model, "messages":[], "reason":catalog.reason().label(), "stream":true}),
                         ),
@@ -170,7 +170,7 @@ impl Management {
                     return;
                 }
                 let mut body = format!(
-                    "{}  v{}\n\n变更文件\n{}\n\n模型    {}\n可用语言模型    {}\n\n变更影响所有使用该 Mod 的话题。",
+                    "{}  v{}\n\nChanged files\n{}\n\nModels       {}\nChat models  {}\n\nAffects all topics using this Mod.",
                     report.info.name,
                     report.info.version,
                     report.files.join("\n"),
@@ -187,13 +187,13 @@ impl Management {
                             .is_none_or(|m| m.enabled)
                     })
                 {
-                    body.insert_str(0, "更新后，本话题将没有可用语言模型。\n\n");
+                    body.insert_str(0, "This topic will have no chat model.\n\n");
                 }
                 self.preview = Some(Preview::new(body));
             }
             Ok(EditReply::PreviewRule(report)) => {
                 self.preview = Some(Preview::new(format!(
-                    "变更影响所有使用该模型的话题。\n\n改写前\n{}\n\n改写后\n{}",
+                    "Affects all topics using this model.\n\nBefore\n{}\n\nAfter\n{}",
                     pretty(&report.before),
                     pretty(&report.after)
                 )));
@@ -210,7 +210,7 @@ impl Management {
 
     fn operation(&mut self, save: bool) -> Result<EditRequest, String> {
         match &self.target {
-            Target::Name => Err("缺少 Mod 名称".into()),
+            Target::Name => Err("Mod name required".into()),
             Target::Init(form) => {
                 let files = form.files()?;
                 Ok(if save {
@@ -231,7 +231,7 @@ impl Management {
                     .map(|field| (field.path.clone(), field.input.value.clone()))
                     .collect();
                 if files.files.is_empty() {
-                    return Err("无变更".into());
+                    return Err("No changes".into());
                 }
                 Ok(if save {
                     EditRequest::Save(files)
@@ -254,8 +254,8 @@ impl Management {
                     serde_json::from_str(&self.fields[1].input.value).map_err(|e| invalid(1, e))?;
                 Ok(EditRequest::PreviewRule(RuleExample { change, body }))
             }
-            Target::Loading => Err("正在读取".into()),
-            Target::Disable(_) => Err("此操作需要确认".into()),
+            Target::Loading => Err("Loading…".into()),
+            Target::Disable(_) => Err("Confirmation required".into()),
         }
     }
 
@@ -332,7 +332,7 @@ impl Management {
             KeyCode::Enter if self.filename.is_some() => {
                 let name = self.input().value.trim().to_owned();
                 if name.is_empty() || self.fields.iter().any(|f| f.path == name) {
-                    self.error = Some("路径为空或文件已存在".into());
+                    self.error = Some("Empty path or file exists".into());
                 } else {
                     self.fields.push(Field::new(&name, ""));
                     self.active = self.fields.len() - 1;
@@ -344,7 +344,7 @@ impl Management {
             {
                 let name = self.fields[0].input.value.trim();
                 if !valid_name(name) || !is_file_component(name) {
-                    self.error = Some("无效的 Mod 名称".into());
+                    self.error = Some("Invalid Mod name".into());
                 } else {
                     self.edit_files(new_mod(name, false));
                 }
@@ -425,21 +425,21 @@ impl Management {
         );
         let title = if self.preview.as_ref().is_some_and(|p| p.buttons.is_none()) {
             if matches!(self.target, Target::Rule(_)) {
-                "规则语法".to_owned()
+                "Rule syntax".to_owned()
             } else {
-                "Mod 格式".to_owned()
+                "Mod format".to_owned()
             }
         } else if self.preview.is_some() {
-            "确认变更".to_owned()
+            "Confirm changes".to_owned()
         } else if self.filename.is_some() {
-            "新增文件".into()
+            "Add file".into()
         } else {
             match &self.target {
-                Target::Loading => "读取配置".into(),
-                Target::Name => "新建 Mod".into(),
-                Target::Init(_) => "配置语言模型".into(),
+                Target::Loading => "Loading config".into(),
+                Target::Name => "New Mod".into(),
+                Target::Init(_) => "Set up a model".into(),
                 Target::Files(files) => format!("Mod · {}", files.name),
-                Target::Rule(rule) => format!("模型规则 · {}/{}", rule.source, rule.model),
+                Target::Rule(rule) => format!("Model rule · {}/{}", rule.source, rule.model),
                 Target::Disable(_) => return,
             }
         };
@@ -452,7 +452,7 @@ impl Management {
                 .title(Span::styled(format!(" {title} "), fg(MINT).bold())),
             area,
         );
-        let inner = inset(area, 2, 1);
+        let inner = inset(area, if area.width < 32 { 1 } else { 2 }, 1);
         if inner.height < 3 || inner.width < 2 {
             return;
         }
@@ -477,13 +477,13 @@ impl Management {
             form.draw(
                 frame,
                 Rect {
-                    height: inner.height - 1,
+                    height: inner.height - u16::from(self.waiting || self.error.is_some()),
                     ..inner
                 },
             );
         } else if !self.fields.is_empty() {
             let label = if self.filename.is_some() {
-                "相对路径".to_owned()
+                "Relative path".to_owned()
             } else if self.fields.len() == 1 {
                 self.fields[0].path.clone()
             } else {
@@ -508,7 +508,7 @@ impl Management {
             input.draw(frame, body, true);
         }
         if self.waiting {
-            frame.render_widget(Span::styled("处理中…", fg(GOLD)), footer);
+            frame.render_widget(Span::styled("Working…", fg(GOLD)), footer);
         } else if let Some(error) = &self.error {
             frame.render_widget(
                 Span::styled(fit(error, footer.width.into()), fg(RED)),
@@ -566,8 +566,10 @@ impl App {
         };
         match result {
             Err(error) if matches!(editor.target, Target::Loading) => self.error(error),
-            Ok(EditReply::Saved) => self.feedback("已保存", MINT),
-            Ok(EditReply::EnableFailed(error)) => self.error(format!("已安装，启用失败 · {error}")),
+            Ok(EditReply::Saved) => self.feedback("Saved", MINT),
+            Ok(EditReply::EnableFailed(error)) => {
+                self.error(format!("Installed. Activation failed · {error}"))
+            }
             result => return editor.receive(result, &self.catalog),
         }
         self.management = None;

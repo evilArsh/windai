@@ -452,7 +452,7 @@ mod tests {
                     Content::new_text("updated prompt"),
                     Content::new_image("image"),
                     Content::new_text("  "),
-                    Content::new_text(format!("  \n  {}\nsecond line", "文".repeat(100))),
+                    Content::new_text(format!("  \n  {}\nsecond line", "Ｗ".repeat(100))),
                 ],
             )),
         );
@@ -466,7 +466,7 @@ mod tests {
             Kind::message(Message::new(Role::User, vec![Content::new_text("later")])),
         ))
         .unwrap();
-        assert_eq!(row().title, Some("文".repeat(80)));
+        assert_eq!(row().title, Some("Ｗ".repeat(80)));
     }
 
     #[tokio::test]
@@ -889,10 +889,10 @@ mod tests {
             assert_eq!(approved.id, new.id);
             tx.send(Request::Resume(id.clone())).await.unwrap();
             let mut child = next_request(&listener).await;
-            chunk(&mut child, json!({"content":"第"})).await;
-            chunk(&mut child, json!({"content":"一段"})).await;
+            chunk(&mut child, json!({"content":"First"})).await;
+            chunk(&mut child, json!({"content":" part"})).await;
             let live = until(&mut rx, |s| s.view.live.get(&2).and_then(|stream| stream.blocks.get(&0))
-                .is_some_and(|b| b.content == Content::new_text("第一段"))).await;
+                .is_some_and(|b| b.content == Content::new_text("First part"))).await;
             assert!(!live.view.live.contains_key(&1));
             assert_eq!(live.view.root().unwrap().contexts().last_message().and_then(Context::message_data).unwrap().clone().to_text(),"parent done");
             tx.send(Request::New).await.unwrap();
@@ -903,7 +903,7 @@ mod tests {
             separate.shutdown().await.unwrap();
             until(&mut rx, |s| s.id == other.id && s.view.root().is_some_and(|root| root.phase().is_done())).await;
             assert!(!first.is_stopped());
-            chunk(&mut child, json!({"content":"结束"})).await;
+            chunk(&mut child, json!({"content":" done"})).await;
             child.shutdown().await.unwrap();
             let mut final_round = next_request(&listener).await;
             chunk(&mut final_round, json!({"content":"done"})).await;
@@ -914,7 +914,7 @@ mod tests {
             tx.send(Request::Resume(id.clone())).await.unwrap();
             let restored = until(&mut rx, |s| s.id == id).await;
             assert!(restored.view.live.is_empty());
-            assert_eq!(restored.view.node(2).unwrap().contexts().last_message().and_then(Context::message_data).unwrap().clone().to_text(), "第一段结束");
+            assert_eq!(restored.view.node(2).unwrap().contexts().last_message().and_then(Context::message_data).unwrap().clone().to_text(), "First part done");
             assert_eq!(restored.view.root().unwrap().contexts().last_message().and_then(Context::message_data).unwrap().clone().to_text(), "done");
             drop(tx);
             worker.await.unwrap();

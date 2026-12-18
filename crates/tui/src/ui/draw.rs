@@ -18,7 +18,7 @@ impl App {
         frame.render_widget(Block::new().style(fg(TEXT).bg(BG)), area);
         if area.width < 20 || area.height < 6 {
             self.screen = Screen::default();
-            frame.render_widget(Span::styled("终端过小", fg(GOLD)), area);
+            frame.render_widget(Span::styled("Terminal too small", fg(GOLD)), area);
             return;
         }
         let (left, sidebar) = Screen::split(area, self.sidebar.visible);
@@ -101,11 +101,12 @@ impl App {
         } else {
             let ready = self.catalog.usable_llms();
             let (status, color) = if ready > 0 {
-                (format!("{ready} 个可用模型"), SKY)
+                let noun = if ready == 1 { "model" } else { "models" };
+                (format!("{ready} {noun} ready"), SKY)
             } else if self.catalog.installed.is_empty() {
-                ("没有 Mod".into(), GOLD)
+                ("No Mods installed".into(), GOLD)
             } else {
-                ("无可用语言模型".into(), GOLD)
+                ("No chat models".into(), GOLD)
             };
             frame.render_widget(
                 Line::styled(status, fg(color)).centered(),
@@ -140,7 +141,7 @@ impl App {
             let feedback = if let Some(notice) = self.notice.as_ref() {
                 Some((notice.text.as_str(), notice.color))
             } else if !self.current.approvals.is_empty() {
-                Some(("待审批", GOLD))
+                Some(("Needs approval", GOLD))
             } else {
                 None
             };
@@ -166,10 +167,9 @@ impl App {
         let commands = self.editor.commands();
         let argument = self.editor.argument();
         let title = match argument {
-            Some((Command::Efforts, _)) if menu.width < 26 => format!(" 当前 {} ", level.label()),
-            Some((Command::Efforts, _)) => format!(" 思考级别 · 当前 {} ", level.label()),
-            Some((Command::LogLevel, _)) => format!(" 日志等级 · 当前 {} ", self.logs.level),
-            _ => format!(" 指令 {}/{} ", self.editor.choice + 1, commands.len()),
+            Some((Command::Efforts, _)) => format!(" Effort · {} ", level.label()),
+            Some((Command::LogLevel, _)) => format!(" Logs · {} ", self.logs.level),
+            _ => format!(" Commands {}/{} ", self.editor.choice + 1, commands.len()),
         };
         frame.render_widget(Clear, menu);
         frame.render_widget(

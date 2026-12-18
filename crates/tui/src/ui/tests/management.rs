@@ -59,7 +59,7 @@ async fn edit_mod_and_rule_preview_then_confirm_or_keep_the_original() {
     assert_eq!(key(&mut app, KeyCode::Enter), Action::None);
     let action = key(&mut app, KeyCode::F(1));
     apply(&mut app, &modules, &topic, action).await;
-    contains_text(&mut app, "Mod 格式");
+    contains_text(&mut app, "Mod format");
     assert_eq!(confirm(&mut app), Action::None);
     key(&mut app, KeyCode::Esc);
     contains_text(&mut app, "mod.json");
@@ -79,13 +79,13 @@ async fn edit_mod_and_rule_preview_then_confirm_or_keep_the_original() {
     app.event(Event::Paste("First revision".into()));
     let action = ctrl(&mut app, 's');
     apply(&mut app, &modules, &topic, action).await;
-    contains_text(&mut app, "变更文件");
+    contains_text(&mut app, "Changed files");
     let dir = dirs.mod_root("demo");
     assert!(!dir.exists());
     let action = confirm(&mut app);
     apply(&mut app, &modules, &topic, action).await;
     assert!(app.management.is_none());
-    assert_eq!(app.notice.as_ref().unwrap().text, "已保存");
+    assert_eq!(app.notice.as_ref().unwrap().text, "Saved");
     let file = dir.join("prompts/demo.md");
     assert_eq!(fs::read_to_string(&file).unwrap(), "First revision");
     refresh(&mut app, &topic).await;
@@ -116,14 +116,14 @@ async fn edit_mod_and_rule_preview_then_confirm_or_keep_the_original() {
     apply(&mut app, &modules, &topic, action).await;
     let action = key(&mut app, KeyCode::F(1));
     apply(&mut app, &modules, &topic, action).await;
-    contains_text(&mut app, "规则语法");
+    contains_text(&mut app, "Rule syntax");
     key(&mut app, KeyCode::Esc);
-    contains_text(&mut app, "规则 JSON");
+    contains_text(&mut app, "Rule JSON");
     ctrl(&mut app, 'u');
     app.event(Event::Paste("[".into()));
     key(&mut app, KeyCode::Tab);
     assert_eq!(ctrl(&mut app, 's'), Action::None);
-    contains_text(&mut app, "规则 JSON");
+    contains_text(&mut app, "Rule JSON");
     let error = serde_json::from_str::<Value>("[").unwrap_err().to_string();
     contains_text(&mut app, &error);
     ctrl(&mut app, 'u');
@@ -135,13 +135,13 @@ async fn edit_mod_and_rule_preview_then_confirm_or_keep_the_original() {
     app.event(Event::Paste("[".into()));
     key(&mut app, KeyCode::Tab);
     assert_eq!(ctrl(&mut app, 's'), Action::None);
-    contains_text(&mut app, "预演请求体 JSON");
+    contains_text(&mut app, "Sample request JSON");
     contains_text(&mut app, &error);
     ctrl(&mut app, 'u');
     app.event(Event::Paste(r#"{"model":"chat","messages":[]}"#.into()));
     let action = ctrl(&mut app, 's');
     apply(&mut app, &modules, &topic, action).await;
-    contains_text(&mut app, "改写后");
+    contains_text(&mut app, "After");
     contains_text(&mut app, "temperature");
     let provider = dir.join("models/example.json");
     assert!(
@@ -156,7 +156,7 @@ async fn edit_mod_and_rule_preview_then_confirm_or_keep_the_original() {
             .unwrap()
             .contains("temperature")
     );
-    assert_eq!(app.notice.as_ref().unwrap().text, "已保存");
+    assert_eq!(app.notice.as_ref().unwrap().text, "Saved");
     let action = key(&mut app, KeyCode::Char('e'));
     apply(&mut app, &modules, &topic, action).await;
     ctrl(&mut app, 'u');
@@ -170,7 +170,7 @@ async fn edit_mod_and_rule_preview_then_confirm_or_keep_the_original() {
             .unwrap()
             .contains("temperature")
     );
-    assert_eq!(app.notice.as_ref().unwrap().text, "已保存");
+    assert_eq!(app.notice.as_ref().unwrap().text, "Saved");
     allocator.shutdown().await;
 }
 
@@ -181,7 +181,7 @@ fn management_preserves_an_invalid_name_and_blocks_edits_while_waiting() {
     key(&mut app, KeyCode::Char('n'));
     app.event(Event::Paste("../invalid".into()));
     assert_eq!(key(&mut app, KeyCode::Enter), Action::None);
-    contains_text(&mut app, "无效的 Mod 名称");
+    contains_text(&mut app, "Invalid Mod name");
     contains_text(&mut app, "../invalid");
     ctrl(&mut app, 'u');
     app.event(Event::Paste("demo".into()));
@@ -218,14 +218,14 @@ async fn init_installs_one_enabled_model_without_leaking_or_overwriting_credenti
     contains_text(&mut app, "https://api.openai.com/v1");
     ctrl(&mut app, 'u');
     assert_eq!(ctrl(&mut app, 's'), Action::None);
-    contains_text(&mut app, "无效的 API URL");
+    contains_text(&mut app, "Invalid API URL");
     let base_url = "https://proxy.example.invalid/v1";
     app.event(Event::Paste(format!(" {base_url}\r\n")));
     key(&mut app, KeyCode::Tab);
     app.event(Event::Paste("custom-model".into()));
     key(&mut app, KeyCode::Tab);
     assert_eq!(key(&mut app, KeyCode::Enter), Action::None);
-    contains_text(&mut app, "无效的 API Key");
+    contains_text(&mut app, "Invalid API key");
     let secret = "private-api-key";
     app.event(Event::Paste(format!(" {secret}\r\n")));
     let masked = |app: &mut App| {
@@ -240,7 +240,7 @@ async fn init_installs_one_enabled_model_without_leaking_or_overwriting_credenti
     masked(&mut app);
     contains_text(&mut app, "custom-model");
     contains_text(&mut app, base_url);
-    contains_text(&mut app, "明文");
+    contains_text(&mut app, "plain text");
     let dir = dirs.mod_root("quickstart");
     assert!(!dir.exists());
     let action = confirm(&mut app);
@@ -263,7 +263,10 @@ async fn init_installs_one_enabled_model_without_leaking_or_overwriting_credenti
     assert!(!dir.join("prompts").exists() && !dir.join("skills").exists());
     command(&mut app, "/init");
     assert!(app.management.is_none());
-    assert_eq!(app.notice.as_ref().unwrap().text, "已安装");
+    assert_eq!(
+        app.notice.as_ref().unwrap().text,
+        "Quickstart already installed"
+    );
     assert_eq!(fs::read(&provider).unwrap(), bytes);
     let next = allocator.create_topic("next", tmp.path()).await.unwrap();
     assert_eq!(next.snapshot().await.unwrap().models.len(), 1);
@@ -279,11 +282,47 @@ fn narrow_init_stacks_all_adapters_and_supports_direct_selection() {
     assert!(row("openai_completion") < row("openai_responses"));
     let ocr = row("deepseek_ocr");
     assert!(row("openai_responses") < ocr && ocr < row("API URL"));
-    assert!(row("API URL") < row("API Key"));
+    assert!(row("API URL") < row("API key"));
     let x = (0..48).find(|&x| frame[(x, ocr)].symbol() == "d").unwrap();
     assert_ne!(frame[(x, ocr)].bg, MINT);
     mouse(&mut app, DOWN, x, ocr);
     assert_eq!(draw(&mut app, 48, 14)[(x, ocr)].bg, MINT);
+}
+
+#[test]
+fn setup_keeps_adapter_names_distinct_at_minimum_width() {
+    let mut app = App::default();
+    command(&mut app, "/init");
+    let frame = draw(&mut app, 20, 14);
+    let text = (0..14).map(|y| line(&frame, y)).collect::<String>();
+    for label in [
+        "Provider",
+        "OpenAI",
+        "Adapter",
+        "openai_completion",
+        "openai_responses",
+        "deepseek_ocr",
+        "API URL",
+        "https://api.open",
+        "Model",
+        "gpt-5.4-mini",
+        "API key",
+    ] {
+        assert!(text.contains(label), "missing {label} in {text}");
+    }
+    key(&mut app, KeyCode::Tab);
+    let frame = draw(&mut app, 20, 6);
+    assert!(line(&frame, 1).contains("Adapter"));
+    assert!(line(&frame, 2).contains("openai_completion"));
+    assert!(line(&frame, 3).contains("openai_responses"));
+    assert!(line(&frame, 4).contains("deepseek_ocr"));
+    key(&mut app, KeyCode::Up);
+    key(&mut app, KeyCode::Up);
+    app.event(Event::Paste("private-key".into()));
+    let frame = draw(&mut app, 20, 6);
+    let text = (0..6).map(|y| line(&frame, y)).collect::<String>();
+    assert!(text.contains("API key") && text.contains("••••"));
+    assert!(!text.contains("private-key"));
 }
 
 #[test]
@@ -306,7 +345,7 @@ fn changing_provider_resets_the_secret_and_url_and_shows_every_adapter() {
     contains_text(&mut app, "openai_responses");
     contains_text(&mut app, "deepseek_ocr");
     assert_eq!(ctrl(&mut app, 's'), Action::None);
-    contains_text(&mut app, "无效的 API Key");
+    contains_text(&mut app, "Invalid API key");
     key(&mut app, KeyCode::Esc);
     assert!(app.management.is_none());
     assert!(app.editor.value.is_empty());
@@ -322,5 +361,5 @@ fn init_reports_partial_failure_without_offering_to_install_again() {
     assert!(app.management.is_none());
     let notice = app.notice.as_ref().unwrap();
     assert_eq!(notice.color, RED);
-    assert_eq!(notice.text, "已安装，启用失败 · offline");
+    assert_eq!(notice.text, "Installed. Activation failed · offline");
 }

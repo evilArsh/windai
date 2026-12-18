@@ -26,11 +26,11 @@ pub struct LogView {
 impl LogView {
     pub fn title(&self, history: &History, pane: &Pane) -> String {
         let state = if pane.scroll.follow && pane.selection.is_none() {
-            format!("{} 条", history.entries.len())
+            history.entries.len().to_string()
         } else {
-            format!("暂停  +{}", history.total.saturating_sub(self.shown.total))
+            format!("Paused +{}", history.total.saturating_sub(self.shown.total))
         };
-        format!("运行日志  ·  {}  ·  {state}", history.level)
+        format!("Logs · {} · {state}", history.level)
     }
 
     pub fn sync(&mut self, pane: &mut Pane, width: u16, history: &History) {
@@ -53,7 +53,7 @@ impl LogView {
             pane.doc.remove_first_rows(self.rows.drain(..expired).sum());
         }
         if self.shown.entries.is_empty() {
-            pane.doc.raw("暂无运行日志", fg(MUTED));
+            pane.doc.raw("No logs yet", fg(MUTED));
         }
         for entry in self.shown.entries.iter().skip(self.rows.len()) {
             let start = pane.doc.len();

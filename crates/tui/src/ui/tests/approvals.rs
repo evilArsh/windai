@@ -114,7 +114,7 @@ fn background_approval_shows_the_model_that_dispatched_the_call() {
 fn queue_uses_the_originating_session_and_preserves_the_interrupted_popup_and_draft() {
     let mut app = App::default();
     update(&mut app, &[]);
-    app.event(Event::Paste("保存草稿".into()));
+    app.event(Event::Paste("saved draft".into()));
     app.open(Dialog::Help);
     key(&mut app, KeyCode::Char('/'));
     key(&mut app, KeyCode::Char('c'));
@@ -128,13 +128,13 @@ fn queue_uses_the_originating_session_and_preserves_the_interrupted_popup_and_dr
         .collect::<Vec<_>>()
         .join("\n");
     for part in [
-        "待审批",
-        "1 / 2",
+        "Approval",
+        "1/2",
         "first",
-        "#1 主模型 → #2 子模型",
+        "#1 Root → #2 Child",
         "demo/chat",
         "#3",
-        "后台",
+        "Background",
         "edit",
         "/tmp/demo",
         "[redacted]",
@@ -147,7 +147,7 @@ fn queue_uses_the_originating_session_and_preserves_the_interrupted_popup_and_dr
     let (x, y) = (0..27)
         .find_map(|y| {
             let row = line(&screen, y);
-            let (prefix, _) = row.split_once("允许一次")?;
+            let (prefix, _) = row.split_once("Allow once")?;
             Some((prefix.width() as u16, y))
         })
         .unwrap();
@@ -172,7 +172,7 @@ fn queue_uses_the_originating_session_and_preserves_the_interrupted_popup_and_dr
     ));
     assert_eq!(app.editor.value, "/c");
     key(&mut app, KeyCode::Esc);
-    assert_eq!(app.editor.value, "保存草稿");
+    assert_eq!(app.editor.value, "saved draft");
 }
 
 #[test]
@@ -182,9 +182,12 @@ fn deferring_one_approval_allows_the_next_and_does_not_reopen_on_each_refresh() 
     update(&mut app, &pending);
     let frame = draw(&mut app, 84, 24);
     let text = (0..24).map(|row| line(&frame, row)).collect::<String>();
-    assert!(text.contains("允许一次") && text.contains("拒绝"));
+    assert!(text.contains("Allow once") && text.contains("Deny"));
     assert!(!text.contains("Enter") && !text.contains("Esc"));
-    draw(&mut app, 20, 6);
+    let narrow = draw(&mut app, 20, 6);
+    assert!(line(&narrow, 0).contains("Approval 1/2"));
+    assert!(line(&narrow, 3).contains("Allow once"));
+    assert!(line(&narrow, 4).contains("Deny"));
     key(&mut app, KeyCode::Esc);
     assert!(app.approvals.visible());
     key(&mut app, KeyCode::Right);

@@ -267,7 +267,7 @@ impl Transcript {
         let doc = &mut self.pane.doc;
         self.headings.clear_from(self.context_rows.len());
         if node.phase().is_suspended() {
-            doc.push(Span::styled("◆ 等待审批", fg(GOLD).bold()));
+            doc.push(Span::styled("◆ Needs approval", fg(GOLD).bold()));
             if let Some(call) = node.spawn() {
                 doc.raw(&tool_name(call.tool()), fg(SKY));
             }
@@ -298,13 +298,13 @@ impl Transcript {
             }
             doc.background(offset, TOOL_RESULT_BG);
         } else if self.popup && node.phase().is_running() {
-            doc.push(Span::styled("◌ 正在请求…", fg(MINT)));
+            doc.push(Span::styled("◌ Requesting…", fg(MINT)));
         } else if self.popup && node.phase().is_awaiting() {
-            doc.push(Span::styled("◷ 等待子实例…", fg(GOLD)));
+            doc.push(Span::styled("◷ Waiting for children…", fg(GOLD)));
         }
         if !node.pending().is_empty() {
             doc.push(Span::styled(
-                format!("＋ 已排队 {} 条输入", node.pending().len()),
+                format!("+ {} queued", node.pending().len()),
                 fg(MUTED),
             ));
         }
@@ -400,19 +400,19 @@ fn render_message(
     match message.role {
         Role::User | Role::Assistant | Role::Tool => (),
         Role::System if !details => {
-            doc.push(Span::styled("▸ 系统上下文", fg(MUTED)));
+            doc.push(Span::styled("▸ System context", fg(MUTED)));
             doc.push("");
             return;
         }
-        Role::System => doc.push(Span::styled("▾ 系统上下文", fg(GOLD))),
-        Role::Developer => doc.push(Span::styled("▾ 开发者", fg(GOLD))),
+        Role::System => doc.push(Span::styled("▾ System context", fg(GOLD))),
+        Role::Developer => doc.push(Span::styled("▾ Developer", fg(GOLD))),
     };
     let aborted = context.stop_reason() == Some(StopReason::Aborted);
     if aborted
         && message.role.is_assistant()
         && matches!(message.content.as_slice(), [Content::Text { content }] if content == "aborted")
     {
-        doc.push(Span::styled("已中止", fg(RED)));
+        doc.push(Span::styled("Stopped", fg(RED)));
         doc.push("");
         return;
     }
@@ -425,7 +425,7 @@ fn render_message(
     );
     for (index, part) in message.content.iter().enumerate() {
         if index == 0 && updates && !details {
-            doc.push(Span::styled("▸ 资源已更新", fg(MUTED)));
+            doc.push(Span::styled("▸ Resources updated", fg(MUTED)));
         } else if let Content::Reasoning { content, .. } = part {
             reasoning::render(doc, content, expanded(index, doc.len()));
         } else if message.role.is_assistant()
@@ -444,7 +444,7 @@ fn render_message(
         doc.background(start, USER_BG);
     }
     if aborted {
-        doc.push(Span::styled("已中止", fg(RED)));
+        doc.push(Span::styled("Stopped", fg(RED)));
     }
     doc.push("");
 }
@@ -483,13 +483,13 @@ fn render_part(doc: &mut Document, part: &Content, markdown: bool) {
             doc.raw(&pretty(content), fg(TEXT));
             doc.background(start, TOOL_RESULT_BG);
         }
-        Content::Image { .. } => doc.raw("▧ 图片", fg(MUTED)),
+        Content::Image { .. } => doc.raw("▧ Image", fg(MUTED)),
         Content::File { source, .. } => doc.raw(
-            &format!("▤ 文件  {}", source.as_deref().unwrap_or("附件")),
+            &format!("▤ File  {}", source.as_deref().unwrap_or("Attachment")),
             fg(MUTED),
         ),
         Content::Audio { transcript, .. } => doc.raw(
-            &format!("♫ 音频  {}", transcript.as_deref().unwrap_or("")),
+            &format!("♫ Audio  {}", transcript.as_deref().unwrap_or("")),
             fg(MUTED),
         ),
     }

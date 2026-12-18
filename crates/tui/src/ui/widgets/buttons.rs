@@ -55,9 +55,12 @@ impl<const N: usize> Buttons<N> {
         true
     }
 
+    pub fn label_width(&self) -> usize {
+        self.labels.iter().map(|s| s.width()).max().unwrap_or(0)
+    }
+
     pub fn rows(&self, width: u16) -> u16 {
-        let label = self.labels.iter().map(|s| s.width()).max().unwrap_or(0);
-        if usize::from(width) < label * N + 3 * N.saturating_sub(1) {
+        if usize::from(width) < self.label_width() * N + 3 * N.saturating_sub(1) {
             N as u16
         } else {
             1
@@ -76,7 +79,7 @@ impl<const N: usize> Buttons<N> {
             1
         };
         let space = gap * (columns - 1);
-        let natural = self.labels.iter().map(|s| s.width()).max().unwrap_or(0) + 4;
+        let natural = self.label_width() + 4;
         let width = natural.min(usize::from(area.width).saturating_sub(space) / columns);
         if width == 0 {
             return;

@@ -13,12 +13,12 @@ use unicode_width::UnicodeWidthStr;
 
 pub fn status(phase: Phase) -> (&'static str, &'static str, Color) {
     match phase {
-        Phase::Idle => ("○", "空闲", MUTED),
-        Phase::Running => ("▶", "运行", MINT),
-        Phase::Awaiting => ("◷", "等待", SKY),
-        Phase::Suspended => ("◆", "审批", GOLD),
-        Phase::Done => ("✔", "完成", IRIS),
-        Phase::Aborted => ("✘", "中止", RED),
+        Phase::Idle => ("○", "Idle", MUTED),
+        Phase::Running => ("▶", "Running", MINT),
+        Phase::Awaiting => ("◷", "Waiting", SKY),
+        Phase::Suspended => ("◆", "Approval", GOLD),
+        Phase::Done => ("✔", "Done", IRIS),
+        Phase::Aborted => ("✘", "Stopped", RED),
     }
 }
 
@@ -26,7 +26,7 @@ pub fn name(node: &Node) -> String {
     node.spawn()
         .map(|s| tool_name(s.tool()))
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "根实例".into())
+        .unwrap_or_else(|| "Root".into())
 }
 
 #[derive(Clone)]
@@ -222,7 +222,7 @@ impl Sidebar {
         let arrow = if self.show_tools { "▾" } else { "▸" };
         frame.render_widget(
             Line::from(vec![
-                Span::styled(format!(" {arrow} 工具实例"), fg(MINT).bold()),
+                Span::styled(format!(" {arrow} Tools"), fg(MINT).bold()),
                 Span::styled(format!(" ({})  F9", self.tool_count), fg(MUTED)),
             ]),
             switch,

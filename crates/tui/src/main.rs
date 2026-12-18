@@ -13,40 +13,56 @@ use std::process;
 use terminal::Exit;
 use utils::dirs::AppDirs;
 
-const HELP: &str = "Windai · 终端会话
-用法  windai [--cache-size N]
+const HELP: &str = "Windai · Terminal chat
+Usage: windai [OPTIONS]
 
-  --cache-size N    空闲会话缓存上限，默认为 10，也可设置 WIND_TUI_CACHE_SIZE
-  -h, --help        显示帮助
+  --cache-size N    Cache up to N idle sessions (default 10)
+  -h, --help        Show help
+  -V, --version     Show version
 
-当前目录为工作空间。WIND_ROOT_DIR 指定数据目录，默认使用 ~/.windai。";
+The current directory is your workspace.
+WIND_ROOT_DIR sets the data directory (default ~/.windai).
+WIND_TUI_CACHE_SIZE sets the default cache size.";
+const VERSION: &str = concat!(env!("CARGO_BIN_NAME"), " ", env!("CARGO_PKG_VERSION"));
 
-fn cache_limit(
+#[derive(Debug, PartialEq)]
+enum Cli {
+    Run(NonZeroUsize),
+    Print(&'static str),
+}
+
+fn parse_args(
     mut args: impl Iterator<Item = String>,
     default: Option<String>,
-) -> Result<Option<NonZeroUsize>, String> {
+) -> Result<Cli, String> {
     let mut size = default.unwrap_or_else(|| "10".into());
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "-h" | "--help" => return Ok(None),
-            "--cache-size" => size = args.next().ok_or("--cache-size 缺少数值")?,
-            _ => return Err(format!("未知选项 {arg}")),
+            "-h" | "--help" => return Ok(Cli::Print(HELP)),
+            "-V" | "--version" => return Ok(Cli::Print(VERSION)),
+            "--cache-size" => size = args.next().ok_or("--cache-size requires a value")?,
+            _ => return Err(format!("Unknown option {arg}")),
         }
     }
     size.parse()
-        .map(Some)
-        .map_err(|_| "缓存上限必须是正整数".to_string())
+        .map(Cli::Run)
+        .map_err(|_| "Cache size must be a positive integer".to_string())
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    match parse_args(env::args().skip(1), env::var("WIND_TUI_CACHE_SIZE").ok())? {
+        Cli::Print(text) => {
+            println!("{text}");
+            Ok(())
+        }
+        Cli::Run(limit) => run(limit),
+    }
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let Some(limit) = cache_limit(env::args().skip(1), env::var("WIND_TUI_CACHE_SIZE").ok())?
-    else {
-        println!("{HELP}");
-        return Ok(());
-    };
+async fn run(limit: NonZeroUsize) -> Result<(), Box<dyn Error>> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err("需要交互式终端".into());
+        return Err("An interactive terminal is required".into());
     }
     let logger = Logger::init()?;
     let backend = Backend::open(AppDirs::resolve(), &env::current_dir()?, limit).await?;
@@ -62,19 +78,15 @@ mod tests {
 
     #[test]
     fn cache_limit_precedence_and_validation() {
-        let limit = |args: &[&str], env: Option<&str>| {
-            cache_limit(args.iter().map(ToString::to_string), env.map(String::from))
+        let parse = |args: &[&str], env: Option<&str>| {
+            parse_args(args.iter().map(ToString::to_string), env.map(String::from))
         };
-        assert_eq!(limit(&[], None).unwrap().unwrap().get(), 10);
-        assert_eq!(limit(&[], Some("3")).unwrap().unwrap().get(), 3);
-        assert_eq!(
-            limit(&["--cache-size", "12"], Some("3"))
-                .unwrap()
-                .unwrap()
-                .get(),
-            12
-        );
-        assert!(limit(&["--cache-size", "0"], None).is_err());
-        assert!(limit(&["--help"], None).unwrap().is_none());
+        let run = |n| Ok(Cli::Run(NonZeroUsize::new(n).unwrap()));
+        assert_eq!(parse(&[], None), run(10));
+        assert_eq!(parse(&[], Some("3")), run(3));
+        assert_eq!(parse(&["--cache-size", "12"], Some("3")), run(12));
+        assert!(parse(&["--cache-size", "0"], None).is_err());
+        assert!(parse(&["--cache-size"], None).is_err());
+        assert!(parse(&["--unknown"], None).is_err());
     }
 }

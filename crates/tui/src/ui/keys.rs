@@ -105,7 +105,7 @@ impl App {
                 _ => return Action::None,
             };
             if !transcript.toggle_reasoning(&mut self.reasoning, None) {
-                self.notice("没有可见的推理块");
+                self.notice("No reasoning in view");
             }
             return Action::None;
         }

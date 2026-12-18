@@ -26,7 +26,7 @@ impl ToolItem {
     fn header(&self, width: usize) -> Line<'static> {
         let marker = if self.expanded { "▾ " } else { "▸ " };
         let (icon, color) = match (self.aborted, width >= 32) {
-            (true, true) => ("已中止", RED),
+            (true, true) => ("Stopped", RED),
             (true, false) => ("×", RED),
             (false, _) => (TOOL_RESULT_ICON, MINT),
         };
@@ -91,7 +91,7 @@ impl Tools {
                             _ => None,
                         })
                         .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "工具".into());
+                        .unwrap_or_else(|| "Tool".into());
                     self.items.insert(
                         index,
                         ToolItem {

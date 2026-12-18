@@ -19,6 +19,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tools::BUILTIN_SOURCE;
 
+const DECISIONS: [&str; 2] = ["Allow once", "Deny"];
+
 #[derive(Default)]
 pub(super) struct Approvals {
     active: Option<Review>,
@@ -49,7 +51,7 @@ impl Approvals {
             .find(|p| !self.deferred.contains(&p.id))
             .map(|request| Review {
                 request: Arc::clone(request),
-                buttons: Buttons::new(["允许一次", "拒绝"]),
+                buttons: Buttons::new(DECISIONS),
                 pane: Pane::default(),
                 submitted: false,
             });
@@ -66,7 +68,7 @@ impl Approvals {
             && review.submitted
         {
             review.submitted = false;
-            review.buttons = Buttons::new(["允许一次", "拒绝"]);
+            review.buttons = Buttons::new(DECISIONS);
         }
     }
 
@@ -132,14 +134,16 @@ impl Approvals {
                 .style(fg(TEXT).bg(PANEL))
                 .border_style(fg(GOLD))
                 .title(Span::styled(
-                    format!(" 待审批  {index} / {count} "),
+                    format!(" Approval {index}/{count} "),
                     fg(GOLD).bold(),
                 )),
             area,
         );
         let inner = inset(area, if area.width >= 40 { 3 } else { 1 }, 1);
+        let rows = review.buttons.rows(inner.width);
+        let buttons = Rect::new(inner.x, inner.bottom() - rows, inner.width, rows);
         let body = Rect {
-            height: inner.height.saturating_sub(2),
+            height: inner.height.saturating_sub(rows + 1),
             ..inner
         };
         let width = body.width.saturating_sub(1);
@@ -147,9 +151,8 @@ impl Approvals {
             review.pane.doc = details(item, width);
         }
         review.pane.draw(frame, body);
-        let buttons = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
         if review.submitted {
-            frame.render_widget(Line::styled("提交中…", fg(MUTED)).centered(), buttons);
+            frame.render_widget(Line::styled("Submitting…", fg(MUTED)).centered(), buttons);
         } else {
             review.buttons.draw(frame, buttons);
         }
@@ -164,64 +167,64 @@ fn details(item: &Approval, width: u16) -> Document {
             Span::styled(value, fg(TEXT)),
         ]));
     };
-    field("会话", &item.id.session);
+    field("Session", &item.id.session);
     let path = item
         .path
         .iter()
         .enumerate()
         .map(|(index, id)| {
-            let kind = if index == 0 { "主模型" } else { "子模型" };
+            let kind = if index == 0 { "Root" } else { "Child" };
             format!("#{id} {kind}")
         })
         .collect::<Vec<_>>()
         .join(" → ");
-    field("发起路径", &path);
+    field("Call path", &path);
     if let Some(model) = &item.model {
-        field("发起模型", &format!("{}/{}", model.source, model.name));
+        field("Caller", &format!("{}/{}", model.source, model.name));
     }
     let spawn = &item.spawn;
     let mode = if spawn.is_detached() {
-        "后台"
+        "Background"
     } else {
-        "同步"
+        "Sync"
     };
     let inherit = if spawn.options.fork {
-        " · 继承历史"
+        " · Inherits history"
     } else {
         ""
     };
-    field("执行节点", &format!("#{} · {mode}{inherit}", item.id.node));
-    field("调用 ID", &item.id.call_id);
+    field("Node", &format!("#{} · {mode}{inherit}", item.id.node));
+    field("Call ID", &item.id.call_id);
     if let Some(id) = ToolId::from_full_name(spawn.tool()) {
         if !spawn.is_call() {
-            field("目标模型", &format!("{}/{}", id.source, id.tool_name));
+            field("Target model", &format!("{}/{}", id.source, id.tool_name));
         } else {
             let name = format!("{}/{}", id.server_name, id.tool_name);
             if id.source == BUILTIN_SOURCE {
-                field("工具", &name);
+                field("Tool", &name);
                 match name.as_str() {
-                    "mods/write_rule" => field("影响范围", "使用该模型的所有话题"),
-                    "mods/update" => field("影响范围", "使用该 Mod 的所有话题"),
-                    "mods/install" => field("影响范围", "共享 Mod 目录"),
-                    _ if id.server_name == "topic" => field("影响范围", "当前话题"),
+                    "mods/write_rule" => field("Scope", "All topics using this model"),
+                    "mods/update" => field("Scope", "All topics using this Mod"),
+                    "mods/install" => field("Scope", "Shared Mod directory"),
+                    _ if id.server_name == "topic" => field("Scope", "This topic"),
                     _ => (),
                 }
             } else {
-                field("工具", &format!("{}/{name}", id.source));
+                field("Tool", &format!("{}/{name}", id.source));
             }
         }
     } else {
         field(
             if spawn.is_call() {
-                "工具"
+                "Tool"
             } else {
-                "目标模型"
+                "Target model"
             },
             spawn.tool(),
         );
     }
     doc.push("");
-    doc.raw("调用参数", fg(MINT).bold());
+    doc.raw("Arguments", fg(MINT).bold());
     match &spawn.target {
         SpawnTarget::ToolCall {
             params: Some(value),
@@ -231,18 +234,18 @@ fn details(item: &Approval, width: u16) -> Document {
             redact(&mut value);
             doc.raw(&format!("{value:#}"), fg(TEXT));
         }
-        SpawnTarget::ToolCall { params: None, .. } => doc.raw("无", fg(MUTED)),
+        SpawnTarget::ToolCall { params: None, .. } => doc.raw("None", fg(MUTED)),
         SpawnTarget::ModelRun { input, .. } => {
             for part in input {
                 match part {
                     Content::Text { content } => doc.raw(&visible_text(content), fg(TEXT)),
-                    Content::Image { .. } => doc.raw("图片", fg(MUTED)),
+                    Content::Image { .. } => doc.raw("Image", fg(MUTED)),
                     Content::File { source, .. } => doc.raw(
-                        &visible_text(source.as_deref().unwrap_or("附件")),
+                        &visible_text(source.as_deref().unwrap_or("Attachment")),
                         fg(MUTED),
                     ),
-                    Content::Audio { .. } => doc.raw("音频", fg(MUTED)),
-                    _ => doc.raw("其他内容", fg(MUTED)),
+                    Content::Audio { .. } => doc.raw("Audio", fg(MUTED)),
+                    _ => doc.raw("Other content", fg(MUTED)),
                 }
             }
         }

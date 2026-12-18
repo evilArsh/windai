@@ -333,15 +333,15 @@ mod tests {
     #[test]
     fn edits_whole_graphemes_and_multiline_paste() {
         let mut editor = Editor::default();
-        editor.insert("one\r\n中👩‍💻e\u{301}");
+        editor.insert("one\r\nＡ👩‍💻e\u{301}");
         editor.key(KeyCode::Left.into());
         editor.key(KeyCode::Backspace.into());
-        assert_eq!(editor.value, "one\n中e\u{301}");
+        assert_eq!(editor.value, "one\nＡe\u{301}");
         editor.key(KeyCode::Delete.into());
-        assert_eq!(editor.value, "one\n中");
+        assert_eq!(editor.value, "one\nＡ");
         editor.select(4, 7);
-        editor.insert("文");
-        assert_eq!(editor.value, "one\n文");
+        editor.insert("Ｂ");
+        assert_eq!(editor.value, "one\nＢ");
         assert_eq!(editor.layout(3), 2);
     }
 
@@ -350,7 +350,7 @@ mod tests {
         let mut editor = Editor::default();
         let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
         let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
-        editor.insert("alpha β\n一二 👩‍💻三");
+        editor.insert("alpha β\nＡＢ 👩‍💻Ｃ");
         editor.layout(32);
         editor.key(ctrl('a'));
         editor.key(ctrl('p'));
@@ -358,17 +358,17 @@ mod tests {
         editor.key(ctrl('n'));
         assert_eq!(editor.cursor, "alpha β\n".len());
         editor.key(alt('f'));
-        assert_eq!(editor.cursor, "alpha β\n一二".len());
+        assert_eq!(editor.cursor, "alpha β\nＡＢ".len());
         editor.key(alt('b'));
         editor.key(ctrl('w'));
-        assert_eq!(editor.value, "alpha 一二 👩‍💻三");
+        assert_eq!(editor.value, "alpha ＡＢ 👩‍💻Ｃ");
         editor.key(alt('f'));
         editor.key(ctrl('f'));
         editor.key(ctrl('f'));
         editor.key(ctrl('h'));
-        assert_eq!(editor.value, "alpha 一二 三");
+        assert_eq!(editor.value, "alpha ＡＢ Ｃ");
         editor.key(ctrl('k'));
-        assert_eq!(editor.value, "alpha 一二 ");
+        assert_eq!(editor.value, "alpha ＡＢ ");
         editor.key(ctrl('u'));
         assert!(editor.value.is_empty());
     }

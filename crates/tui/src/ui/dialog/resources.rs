@@ -9,6 +9,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
+const UNAVAILABLE: &str = "Unavailable";
+
 fn checkbox(width: u16, name: &str, checked: bool, available: bool) -> Line<'static> {
     let (mark, color) = if checked {
         ("✓", MINT)
@@ -20,7 +22,7 @@ fn checkbox(width: u16, name: &str, checked: bool, available: bool) -> Line<'sta
     } else if width < 22 {
         "!"
     } else {
-        "配置不可用"
+        UNAVAILABLE
     };
     let room = usize::from(width).saturating_sub(status.width() + 6);
     let name = fit(name, room);
@@ -41,7 +43,7 @@ impl Popup {
         let area = self.body;
         if catalog.installed.is_empty() {
             self.list.update(0, area.height);
-            frame.render_widget(Span::styled("没有 Mod", fg(GOLD)), area);
+            frame.render_widget(Span::styled("No Mods", fg(GOLD)), area);
             return;
         }
         draw_list(frame, area, &mut self.list, catalog.installed.len(), |i| {
@@ -70,7 +72,12 @@ impl Popup {
                 previous = Some(source);
             }
             self.visible.push(Row::item(index));
-            width = width.max(model.id.name.width() + if model.available { 10 } else { 20 });
+            let status = if model.available {
+                0
+            } else {
+                UNAVAILABLE.width()
+            };
+            width = width.max(model.id.name.width() + 10 + status);
         }
         let bottom = input.y.saturating_sub(1);
         let height = (self.visible.len() + 2).clamp(4, 18) as u16;
@@ -83,7 +90,7 @@ impl Popup {
         let area = self.body;
         self.list.update(self.visible.len(), area.height);
         if self.visible.is_empty() {
-            frame.render_widget(Span::styled("暂无模型", fg(GOLD)), area);
+            frame.render_widget(Span::styled("No models", fg(GOLD)), area);
             return;
         }
         if self.heading(self.list.selected) {
@@ -115,7 +122,7 @@ impl Popup {
             .collect();
         if self.visible.is_empty() {
             self.list.update(0, self.body.height);
-            frame.render_widget(Span::styled("没有模型", fg(GOLD)), self.body);
+            frame.render_widget(Span::styled("No models", fg(GOLD)), self.body);
             return;
         }
         let height = if self.body.height >= 6 {
@@ -144,7 +151,7 @@ impl Popup {
         let preview = Rect::new(area.x, area.bottom() + 1, area.width, height - 1);
         let mut text = Vec::new();
         if let Some(window) = &model.context_window {
-            text.push(Line::styled(format!("上下文 {}", clean(window)), fg(SKY)));
+            text.push(Line::styled(format!("Context {}", clean(window)), fg(SKY)));
         }
         if let Some(reason) = &model.unavailable_reason {
             text.push(Line::styled(clean(reason), fg(RED)));

@@ -73,7 +73,7 @@ mod tests {
     #[test]
     fn terminal_clipboard_encodes_the_complete_selection_as_one_command() {
         let mut bytes = Vec::new();
-        osc52(&mut bytes, "中文\n\x1b").unwrap();
-        assert_eq!(bytes, b"\x1b]52;c;5Lit5paHChs=\x07");
+        osc52(&mut bytes, "ＯＫ\n\x1b").unwrap();
+        assert_eq!(bytes, b"\x1b]52;c;77yv77yrChs=\x07");
     }
 }

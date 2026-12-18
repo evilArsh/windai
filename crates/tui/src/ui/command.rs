@@ -62,35 +62,35 @@ impl Command {
 
     pub fn description(self, popup: bool) -> (&'static str, &'static str) {
         match self {
-            Self::Help => ("使用帮助", "F1"),
-            Self::Init => ("配置语言模型", ""),
-            Self::Mods => ("管理 Mod 和模型", "F2"),
-            Self::Models => ("快速选择模型", "F8"),
-            Self::Efforts => ("选择思考级别", "Shift+Tab"),
+            Self::Help => ("Show help", "F1"),
+            Self::Init => ("Set up a model", ""),
+            Self::Mods => ("Manage Mods", "F2"),
+            Self::Models => ("Select models", "F8"),
+            Self::Efforts => ("Set effort", "Shift+Tab"),
             Self::SetReason(_) => ("", ""),
-            Self::Context => ("展开或折叠系统上下文和资源更新", "F3"),
-            Self::Logs => ("运行日志", "F4"),
-            Self::Usage => ("查看会话用量和缓存命中率", ""),
-            Self::Sidebar => ("切换侧栏", "F7"),
-            Self::New => ("新建会话", "Ctrl+L"),
-            Self::Resume => ("切换会话", ""),
-            Self::Reload => ("重新扫描 Mod", ""),
-            Self::LogLevel => ("设置日志等级", ""),
+            Self::Context => ("Toggle context", "F3"),
+            Self::Logs => ("View logs", "F4"),
+            Self::Usage => ("Tokens and cache", ""),
+            Self::Sidebar => ("Toggle sidebar", "F7"),
+            Self::New => ("New session", "Ctrl+L"),
+            Self::Resume => ("Switch sessions", ""),
+            Self::Reload => ("Rescan Mods", ""),
+            Self::LogLevel => ("Set log level", ""),
             Self::SetLevel(level) => (
                 match level {
-                    LevelFilter::OFF => "停止接收新日志",
-                    LevelFilter::ERROR => "仅错误",
-                    LevelFilter::WARN => "警告和错误",
-                    LevelFilter::INFO => "常规运行信息（默认）",
-                    LevelFilter::DEBUG => "包含调试信息",
-                    LevelFilter::TRACE => "包含追踪事件",
+                    LevelFilter::OFF => "Stop logging",
+                    LevelFilter::ERROR => "Errors only",
+                    LevelFilter::WARN => "Warnings + errors",
+                    LevelFilter::INFO => "Info (default)",
+                    LevelFilter::DEBUG => "Include debug",
+                    LevelFilter::TRACE => "Include traces",
                 },
                 "",
             ),
-            Self::Cancel if popup => ("中止当前实例", "Ctrl+X"),
-            Self::Cancel => ("中止当前任务", "Esc / Ctrl+X"),
-            Self::Close => ("关闭弹窗", "Esc"),
-            Self::Quit => ("停止并退出", "Ctrl+D"),
+            Self::Cancel if popup => ("Stop instance", "Ctrl+X"),
+            Self::Cancel => ("Stop task", "Esc / Ctrl+X"),
+            Self::Close => ("Close panel", "Esc"),
+            Self::Quit => ("Stop and quit", "Ctrl+D"),
         }
     }
 
@@ -172,7 +172,7 @@ impl App {
                 if let Some(node) = node.filter(|node| !node.phase().is_terminal()) {
                     return Action::Request(Request::Cancel(node.id()));
                 }
-                self.notice("没有运行中的任务");
+                self.notice("No active task");
             }
             Command::Close => self.popup = None,
             Command::Quit => return Action::Quit,

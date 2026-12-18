@@ -34,10 +34,10 @@ fn streaming(app: &mut App, tree: &Tree, node: i64, text: &str) {
 #[test]
 fn reasoning_is_independent_per_block_and_remains_open_when_the_stream_finishes() {
     let mut app = App::default();
-    let mut tree = running("请回答", 0);
-    streaming(&mut app, &tree, 1, "思路");
+    let mut tree = running("Please reply", 0);
+    streaming(&mut app, &tree, 1, "Idea");
     let screen = draw(&mut app, 100, 24);
-    assert!(!app.main.pane.doc.text().contains("思路"));
+    assert!(!app.main.pane.doc.text().contains("Idea"));
     let row = (0..24)
         .find(|&y| line(&screen, y).contains("▸ thinking"))
         .unwrap();
@@ -50,19 +50,19 @@ fn reasoning_is_independent_per_block_and_remains_open_when_the_stream_finishes(
     assert!(line(&screen, row).contains("▾ thinking"));
     assert_eq!(screen[(x, row + 1)].fg, TEXT);
     assert_eq!(screen[(x, row + 1)].bg, REASONING_BG);
-    assert!(app.main.pane.doc.text().contains("思路"));
-    streaming(&mut app, &tree, 1, "思路延续");
+    assert!(app.main.pane.doc.text().contains("Idea"));
+    streaming(&mut app, &tree, 1, "Idea in progress");
     draw(&mut app, 100, 24);
-    assert!(app.main.pane.doc.text().contains("思路延续"));
+    assert!(app.main.pane.doc.text().contains("Idea in progress"));
     tree.reduce(event::Event::Completed {
         job: 1,
         node: 1,
         result: Kind::message(Message::new(
             Role::Assistant,
             vec![
-                reasoning("思路延续至终值"),
-                Content::new_text("正式回答"),
-                reasoning("另一段思考"),
+                reasoning("Idea in progress, now complete"),
+                Content::new_text("Final answer"),
+                reasoning("Another thought"),
             ],
         )),
         plan: None,
@@ -71,20 +71,20 @@ fn reasoning_is_independent_per_block_and_remains_open_when_the_stream_finishes(
     for width in [100, 33, 102] {
         draw(&mut app, width, 24);
         let text = app.main.pane.doc.text();
-        assert!(text.contains("思路延续至终值") && text.contains("正式回答"));
-        assert!(!text.contains("另一段思考"));
+        assert!(text.contains("Idea in progress, now complete") && text.contains("Final answer"));
+        assert!(!text.contains("Another thought"));
     }
     key(&mut app, KeyCode::F(5));
     draw(&mut app, 102, 24);
     let text = app.main.pane.doc.text();
-    assert!(text.contains("思路延续至终值") && text.contains("另一段思考"));
+    assert!(text.contains("Idea in progress, now complete") && text.contains("Another thought"));
 }
 
 #[test]
 fn child_popup_can_expand_streamed_reasoning_and_keep_it_across_reopening() {
     let mut app = App::default();
-    let mut tree = running("开始", 1);
-    streaming(&mut app, &tree, 2, "子节点推理");
+    let mut tree = running("Start", 1);
+    streaming(&mut app, &tree, 2, "Child reasoning");
     app.open(Dialog::Node(2));
     let screen = draw(&mut app, 100, 26);
     let row = (0..26)
@@ -103,14 +103,14 @@ fn child_popup_can_expand_streamed_reasoning_and_keep_it_across_reopening() {
             .pane
             .doc
             .text()
-            .contains("子节点推理")
+            .contains("Child reasoning")
     );
     tree.reduce(event::Event::Completed {
         job: 2,
         node: 2,
         result: Kind::message(Message::new(
             Role::Assistant,
-            vec![reasoning("子节点推理"), Content::new_text("结果")],
+            vec![reasoning("Child reasoning"), Content::new_text("Result")],
         )),
         plan: None,
     });
@@ -126,7 +126,7 @@ fn child_popup_can_expand_streamed_reasoning_and_keep_it_across_reopening() {
             .pane
             .doc
             .text()
-            .contains("子节点推理")
+            .contains("Child reasoning")
     );
     key(&mut app, KeyCode::F(5));
     draw(&mut app, 90, 26);
@@ -138,7 +138,7 @@ fn child_popup_can_expand_streamed_reasoning_and_keep_it_across_reopening() {
             .pane
             .doc
             .text()
-            .contains("子节点推理")
+            .contains("Child reasoning")
     );
 }
 
@@ -148,10 +148,14 @@ fn restored_reasoning_starts_collapsed_and_toggling_never_changes_the_message() 
     let user = Context::new(
         1,
         turn.clone(),
-        Kind::message(Message::new(Role::User, vec![Content::new_text("问题")])),
+        Kind::message(Message::new(
+            Role::User,
+            vec![Content::new_text("Question")],
+        )),
     );
-    let thought = "已恢复的推理包含自动换行的长段落和空行\n\n最后一行";
-    let content = vec![reasoning(thought), Content::new_text("结论")];
+    let thought =
+        "Restored reasoning includes a long paragraph that wraps and a blank line\n\nLast line";
+    let content = vec![reasoning(thought), Content::new_text("Answer")];
     let assistant = Context::new(
         1,
         turn.clone(),
@@ -189,7 +193,7 @@ fn restored_reasoning_starts_collapsed_and_toggling_never_changes_the_message() 
             .unwrap()
     };
     let heading = row("▾ thinking");
-    let answer = row("结论");
+    let answer = row("Answer");
     assert!(answer - heading >= 5);
     assert_eq!(frame[(area.x, heading - 1)].bg, BG);
     for y in heading..answer {
@@ -207,7 +211,7 @@ fn restored_reasoning_starts_collapsed_and_toggling_never_changes_the_message() 
     assert_eq!(frame[(area.x, heading + 1)].bg, SELECTED.bg.unwrap());
     key(&mut app, KeyCode::F(5));
     let frame = draw(&mut app, 30, 24);
-    assert!(line(&frame, heading + 1).contains("结论"));
+    assert!(line(&frame, heading + 1).contains("Answer"));
     assert_eq!(frame[(area.x, heading + 1)].bg, BG);
     assert_eq!(
         nodes[0]
@@ -223,13 +227,13 @@ fn restored_reasoning_starts_collapsed_and_toggling_never_changes_the_message() 
 #[test]
 fn toggling_one_reply_reuses_the_other_reasoning_headers_and_markdown() {
     use super::MARKDOWN_PARSES;
-    let mut tree = running("一", 0);
+    let mut tree = running("One", 0);
     for job in 1..=2 {
         if job == 2 {
             tree.reduce(event::Event::Enqueue {
                 config: None,
                 node: None,
-                input: Message::new(Role::User, vec![Content::new_text("二")]),
+                input: Message::new(Role::User, vec![Content::new_text("Two")]),
             });
         }
         tree.reduce(event::Event::Completed {
@@ -238,8 +242,8 @@ fn toggling_one_reply_reuses_the_other_reasoning_headers_and_markdown() {
             result: Kind::message(Message::new(
                 Role::Assistant,
                 vec![
-                    reasoning(&format!("推理 {job}")),
-                    Content::new_text("**正文**"),
+                    reasoning(&format!("Reasoning {job}")),
+                    Content::new_text("**Body**"),
                 ],
             )),
             plan: None,
@@ -260,5 +264,5 @@ fn toggling_one_reply_reuses_the_other_reasoning_headers_and_markdown() {
     draw(&mut app, 100, 28);
     assert_eq!(MARKDOWN_PARSES.get(), 2);
     let text = app.main.pane.doc.text();
-    assert!(text.contains("推理 1") && text.contains("推理 2"));
+    assert!(text.contains("Reasoning 1") && text.contains("Reasoning 2"));
 }

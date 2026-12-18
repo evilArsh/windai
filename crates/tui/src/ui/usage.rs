@@ -99,9 +99,9 @@ pub(super) fn draw(
         .unwrap_or_default();
     let suffix = total.len() + usize::from(!total.is_empty());
     let full = if expanded {
-        "[▾ 模型列表]"
+        "[▾ Models]"
     } else {
-        "[▴ 模型列表]"
+        "[▴ Models]"
     };
     let button = if usize::from(row.width) >= full.width() + 1 + level.label().len() + suffix {
         full
@@ -128,7 +128,7 @@ pub(super) fn draw(
             } else {
                 totals
                     .reads
-                    .map(|reads| format!(" 实际消耗 {}", totals.input + totals.output - reads))
+                    .map(|reads| format!(" Net tokens {}", totals.input + totals.output - reads))
             };
             if let Some(detail) = detail
                 && detail.width() + 2 <= remaining
@@ -146,14 +146,14 @@ pub(super) fn draw(
 }
 
 pub(super) fn details(doc: &mut Document, view: &View, catalog: &Catalog) {
-    doc.raw("主节点", fg(MINT).bold());
+    doc.raw("Root", fg(MINT).bold());
     let Some(Totals {
         input,
         output,
         reads,
     }) = view.root().and_then(Totals::of)
     else {
-        doc.raw("暂无有效计量", fg(MUTED));
+        doc.raw("No usage data", fg(MUTED));
         return;
     };
     let total = input + output;
@@ -163,13 +163,13 @@ pub(super) fn details(doc: &mut Document, view: &View, catalog: &Catalog) {
         |n| format!("{:.1}%", n as f64 * 100.0 / input as f64),
     );
     for (label, value) in [
-        ("总量", total.to_string()),
-        ("输入", input.to_string()),
-        ("缓存命中率", rate),
-        ("未缓存输入", count(reads.map(|n| input - n))),
-        ("缓存读取", count(reads)),
-        ("输出", output.to_string()),
-        ("实际消耗", count(reads.map(|n| total - n))),
+        ("Total", total.to_string()),
+        ("Input", input.to_string()),
+        ("Cache hit rate", rate),
+        ("Uncached input", count(reads.map(|n| input - n))),
+        ("Cached input", count(reads)),
+        ("Output", output.to_string()),
+        ("Net tokens", count(reads.map(|n| total - n))),
     ] {
         doc.push(Line::from(vec![
             Span::styled(format!("{label}  "), fg(MUTED)),
@@ -178,7 +178,7 @@ pub(super) fn details(doc: &mut Document, view: &View, catalog: &Catalog) {
     }
     if let Some((used, window)) = context_window(view, catalog) {
         doc.raw(
-            &format!("上下文剩余约 {} / {window}", window.saturating_sub(used)),
+            &format!("Context left ~{} / {window}", window.saturating_sub(used)),
             fg(SKY),
         );
     }
@@ -190,7 +190,7 @@ pub(super) fn details(doc: &mut Document, view: &View, catalog: &Catalog) {
         .reduce(Totals::combine)
     {
         doc.raw(
-            &format!("子模型合计  ↑{} ↓{}", children.input, children.output),
+            &format!("Child models  ↑{} ↓{}", children.input, children.output),
             fg(MUTED),
         );
     }

@@ -3,6 +3,7 @@ mod rules;
 use super::{Management, Target, new_mod, pretty};
 use crate::ui::App;
 use crate::ui::input::Editor;
+use crate::ui::layout::fit;
 use crate::ui::theme::{MINT, MUTED, TEXT, fg};
 use crate::ui::widgets::Buttons;
 use agent::tools::ToolId;
@@ -66,7 +67,7 @@ const PROVIDERS: &[Preset] = &[
     },
 ];
 
-const LABELS: [&str; 5] = ["提供商", "适配器", "API URL", "模型", "API Key"];
+const LABELS: [&str; 5] = ["Provider", "Adapter", "API URL", "Model", "API key"];
 
 pub(super) struct Setup {
     provider: usize,
@@ -81,7 +82,7 @@ pub(super) struct Setup {
 impl App {
     pub(in crate::ui) fn start_init(&mut self) {
         if self.catalog.installed.iter().any(|name| name == NAME) {
-            self.notice("已安装");
+            self.notice("Quickstart already installed");
             return;
         }
         self.notice = None;
@@ -130,14 +131,14 @@ impl Setup {
     pub(super) fn files(&self) -> Result<ModFiles, String> {
         let base_url = self.base_url.value.trim();
         if base_url.contains(char::is_whitespace) || client::endpoint_url(base_url, "").is_err() {
-            return Err("无效的 API URL".into());
+            return Err("Invalid API URL".into());
         }
         let key = self.api_key.value.trim();
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err("无效的 API Key".into());
+            return Err("Invalid API key".into());
         }
         if !ToolId::model(NAME, self.model_name()).valid() {
-            return Err("无效的模型名称".into());
+            return Err("Invalid model name".into());
         }
         let mut model = json!({"name":self.model_name()});
         if self.adapter().is_llm() {
@@ -162,12 +163,12 @@ impl Setup {
 
     pub(super) fn summary(&self) -> String {
         let note = if self.adapter().is_ocr() {
-            "此适配器仅提供 OCR 功能，无法用于对话。\n"
+            "OCR only. Chat is unavailable.\n"
         } else {
             ""
         };
         format!(
-            "安装 {NAME}，在当前话题和新话题中启用\n\n提供商    {}\n服务地址  {}\n适配器    {}\n模型      {}\n\n{note}API Key 将以明文保存在本地。",
+            "Install {NAME} for this and new topics.\n\nProvider  {}\nAPI URL   {}\nAdapter   {}\nModel     {}\n\n{note}The API key will be stored locally in plain text.",
             self.preset().name,
             self.base_url.value.trim(),
             self.adapter(),
@@ -242,25 +243,26 @@ impl Setup {
     pub(super) fn draw(&mut self, frame: &mut Frame, area: Rect) {
         self.rows.fill(Rect::ZERO);
         let preset = self.preset();
-        let width = area.width.saturating_sub(10);
+        let offset = 3 + LABELS.iter().map(|label| label.len()).max().unwrap_or(0) as u16;
+        let stacked = usize::from(area.width.saturating_sub(offset)) < self.adapters.label_width();
+        let offset = if stacked { 0 } else { offset };
+        let width = area.width - offset;
+        let field_height = 1 + u16::from(stacked);
         let extra = self.adapters.rows(width).saturating_sub(1);
-        let extra = if area.height >= LABELS.len() as u16 + extra {
-            extra
-        } else {
-            0
-        };
-        let step = if area.height >= 9 + extra { 2 } else { 1 };
-        let start = if area.height < LABELS.len() as u16 {
-            self.active
-        } else {
-            0
-        };
+        let height = |i| field_height + if i == 1 { extra } else { 0 };
+        let gap = u16::from(!stacked && area.height >= LABELS.len() as u16 * 2 - 1 + extra);
+        let mut start = self.active;
+        let mut used = height(start);
+        while start > 0 && used + height(start - 1) + gap <= area.height {
+            start -= 1;
+            used += height(start) + gap;
+        }
         let mut y = area.y;
         for (i, label) in LABELS.iter().enumerate().skip(start) {
-            if y >= area.bottom() {
+            if y + height(i) > area.bottom() && i != self.active {
                 break;
             }
-            let row = Rect::new(area.x, y, area.width, if i == 1 { 1 + extra } else { 1 });
+            let row = Rect::new(area.x, y, area.width, height(i)).intersection(area);
             self.rows[i] = row;
             let focused = i == self.active;
             let (prefix, style) = if focused {
@@ -269,7 +271,12 @@ impl Setup {
                 ("  ", fg(MUTED))
             };
             frame.render_widget(Span::styled(format!("{prefix}{label}"), style), row);
-            let input = Rect::new(row.x + 10, y, width, row.height);
+            let input = Rect::new(
+                row.x + offset,
+                y + field_height - 1,
+                width,
+                row.height + 1 - field_height,
+            );
             match i {
                 0 => frame.render_widget(
                     Span::styled(format!("‹ {} ›", preset.name), fg(TEXT)),
@@ -279,7 +286,7 @@ impl Setup {
                 3 if self.model.value.is_empty() => {
                     frame.render_widget(Span::styled(preset.model, fg(MUTED)), input);
                     if focused && !input.is_empty() {
-                        frame.set_cursor_position((input.x, y));
+                        frame.set_cursor_position((input.x, input.y));
                     }
                 }
                 4 => self.api_key.draw_masked(frame, input, focused),
@@ -289,11 +296,18 @@ impl Setup {
                     } else {
                         &mut self.model
                     };
-                    editor.layout(input.width.saturating_sub(1));
-                    editor.draw(frame, input, focused);
+                    if focused {
+                        editor.layout(input.width.saturating_sub(1));
+                        editor.draw(frame, input, true);
+                    } else {
+                        frame.render_widget(
+                            Span::styled(fit(&editor.value, width.into()), fg(TEXT)),
+                            input,
+                        );
+                    }
                 }
             }
-            y += step + row.height - 1;
+            y += row.height + gap;
         }
     }
 }

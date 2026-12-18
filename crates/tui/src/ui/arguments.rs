@@ -141,8 +141,11 @@ mod tests {
         assert!(!shown.contains("sensitive-value"));
         assert!(shown.contains("/tmp/demo") && shown.contains("models"));
         assert!(display_arguments(r#"{"api_key":"sensitive-value"#).is_none());
-        assert_eq!(visible_text("任务未完成"), "任务未完成");
-        assert_eq!(visible_text("[任务] 读取目录"), "[任务] 读取目录");
+        assert_eq!(visible_text("Task incomplete"), "Task incomplete");
+        assert_eq!(
+            visible_text("[Task] Read directory"),
+            "[Task] Read directory"
+        );
         assert!(!visible_text("run --token sensitive-value").contains("sensitive-value"));
     }
 }

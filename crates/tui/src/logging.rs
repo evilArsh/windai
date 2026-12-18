@@ -193,7 +193,7 @@ mod tests {
     fn emit() {
         tracing::debug!(target: "native", count = 2, "debug value");
         log::debug!(target: "legacy", "debug {}", 3);
-        log::warn!(target: "module::store", "cannot load {}", "示例");
+        log::warn!(target: "module::store", "cannot load {}", "demo");
         tracing::error!(target: "native", "error value");
     }
 
@@ -207,7 +207,7 @@ mod tests {
         assert!(logger.refresh(&mut history));
         assert_eq!(history.total, 2);
         assert_eq!(history.entries[0].target, "module::store");
-        assert_eq!(history.entries[0].message, "cannot load 示例");
+        assert_eq!(history.entries[0].message, "cannot load demo");
         assert_eq!(history.entries[0].level, Level::WARN);
         assert_eq!(history.entries[1].target, "native");
         logger.set_level(LevelFilter::ERROR).unwrap();
@@ -250,7 +250,7 @@ mod tests {
         for i in 0..CAPACITY {
             tracing::info!(index = i, "entry");
         }
-        tracing::warn!("\x1b[31m\t{}\x07", "中文".repeat(MESSAGE_BYTES));
+        tracing::warn!("\x1b[31m\t{}\x07", "ＯＫ".repeat(MESSAGE_BYTES));
         tracing::error!("{}", "line\n".repeat(MESSAGE_LINES + 1));
         let mut history = History::default();
         logger.refresh(&mut history);
@@ -259,7 +259,7 @@ mod tests {
         assert_eq!(history.total, CAPACITY as u64 + 2);
         let long = &history.entries[CAPACITY - 2].message;
         assert!(long.len() <= MESSAGE_BYTES && long.ends_with('…'));
-        assert!(long.contains("中文") && !long.contains(char::is_control));
+        assert!(long.contains("ＯＫ") && !long.contains(char::is_control));
         let multiline = &history.entries[CAPACITY - 1].message;
         assert_eq!(multiline.lines().count(), MESSAGE_LINES);
         assert!(multiline.ends_with('…'));

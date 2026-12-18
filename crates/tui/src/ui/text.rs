@@ -325,7 +325,7 @@ mod tests {
 
     #[test]
     fn clean_borrows_plain_markdown_and_normalizes_control_characters() {
-        let text = "**正文**\n\n中文 👩‍💻";
+        let text = "**Body**\n\nHello 👩‍💻";
         assert!(matches!(clean(text), Cow::Borrowed(_)));
         assert_eq!(clean("a\r\nb\rc\t\x1b\u{85}"), "a\nb\nc    ");
     }
@@ -333,18 +333,18 @@ mod tests {
     #[test]
     fn wide_and_combining_characters_use_one_hit_and_copy_without_soft_breaks() {
         let mut doc = Document::new(5);
-        doc.raw("中e\u{301}👩‍💻ab\n下一行", Style::new());
+        doc.raw("Ａe\u{301}👩‍💻ab\nＮＥＷ", Style::new());
         assert_eq!(doc.len(), 4);
         assert_eq!(doc.hit(0, 0), doc.hit(0, 1));
         assert_eq!(&doc.text()[doc.hit(0, 2)], "e\u{301}");
         assert_eq!(&doc.text()[doc.hit(0, 4)], "👩‍💻");
         assert_eq!(
             &doc.text()[doc.hit(0, 1).start..doc.hit(2, 1).end],
-            "中e\u{301}👩‍💻ab\n下"
+            "Ａe\u{301}👩‍💻ab\nＮ"
         );
         assert_eq!(doc.position(doc.hit(2, 2).start), (2, 2));
         assert_eq!(&doc.text()[doc.word(doc.hit(1, 1).start)], "ab");
         doc.truncate(2);
-        assert_eq!(doc.text(), "中e\u{301}👩‍💻ab");
+        assert_eq!(doc.text(), "Ａe\u{301}👩‍💻ab");
     }
 }

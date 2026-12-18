@@ -23,7 +23,7 @@ fn parameters(provider: &str, adapter: AdapterType, level: &str) -> Value {
     let effort = match (provider, level) {
         ("OpenAI" | "Qwen", "max") => "xhigh",
         ("DeepSeek", "medium" | "xhigh") => "high",
-        // Kimi K3.1 Pro 和 GLM-5.4 始终启用思考。
+        // Kimi K3.1 Pro and GLM-5.4 always use reasoning.
         ("Kimi" | "Zhipu", "none") => "low",
         ("Kimi" | "Zhipu", "medium") => "high",
         ("Kimi" | "Zhipu", "xhigh") => "max",
@@ -35,7 +35,7 @@ fn parameters(provider: &str, adapter: AdapterType, level: &str) -> Value {
     match provider {
         "DeepSeek" if level == "none" => json!({"thinking": {"type": "disabled"}}),
         "DeepSeek" => json!({"thinking": {"type": "enabled"}, "reasoning_effort": effort}),
-        // Qwen3.7 Plus 在 Chat Completions 中通过思考预算调节强度。
+        // Qwen3.7 Plus uses a thinking budget for Chat Completions.
         "Qwen" => {
             let budget = match level {
                 "none" => return json!({"enable_thinking": false}),

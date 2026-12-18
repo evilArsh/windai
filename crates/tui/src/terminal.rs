@@ -130,7 +130,7 @@ pub async fn run(backend: Backend, logger: Logger) -> io::Result<Exit> {
                 let mut row = frame.area();
                 row.y += row.height / 2;
                 row.height = 1;
-                frame.render_widget(Line::from("正在退出…").centered(), row);
+                frame.render_widget(Line::from("Exiting…").centered(), row);
             });
             wait.await?
         }
@@ -222,7 +222,7 @@ async fn run_app(
                     }
                 }
                 permit = requests.reserve(), if !pending.is_empty() => {
-                    let permit = permit.map_err(|_| io::Error::other("会话服务已关闭"))?;
+                    let permit = permit.map_err(|_| io::Error::other("Session service stopped"))?;
                     if let Some(request) = pending.pop_front() {
                         permit.send(request);
                     }
@@ -233,7 +233,7 @@ async fn run_app(
                     Err(error) => app.error(error.to_string()),
                 },
                 update = updates.recv() => {
-                    let Some(update) = update else {return Err(io::Error::other("会话服务已关闭"))};
+                    let Some(update) = update else {return Err(io::Error::other("Session service stopped"))};
                     app.update(update);
                     while let Ok(update) = updates.try_recv() { app.update(update); }
                 }
