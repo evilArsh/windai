@@ -34,21 +34,11 @@ cargo build -p tui --release
 ./target/release/windai
 ```
 
-输入 `/login` 添加模型。从预设列表中选择提供商，再选择适配器，核对 API 地址，填写模型 ID 和 API 密钥。按 Enter 预览配置，选择 **Confirm** 确认保存。密钥以明文保存在本地。
-
-每次添加模型都可以使用 `/login`。Windai 将这些模型统一放在名为 `quickstart` 的扩展包中，每个模型使用独立的配置文件。扩展包内的模型名称必须唯一。对于 `vendor/model` 形式的模型 ID，Windai 使用 `model` 作为名称。输入 `/models` 或按 F8，可选择当前话题启用的模型。
-
-以 `/tmp/example.txt` 等路径开头的消息可以直接发送。若要将命令本身作为文本发送，请在开头多输入一个斜杠。例如，输入 `//help` 会发送 `/help`。
-
-想做什么或遇到什么问题，都可以**直接问 Windai**，它会告诉你下一步怎么做。
+输入 `/login` 添加模型。想做什么或遇到什么问题，都可以**直接问 Windai**，它会告诉你下一步怎么做。
 
 ## Mod
 
 **Mod** 是 Windai 的扩展包。你可以用它配置模型、通过系统提示词指导 Agent、将常用流程封装为技能，或通过模型上下文协议（MCP）接入外部工具。在 `/mods` 中可以为当前话题启用或停用 Mod。
-
-模型配置文件的顶层 `provider` 字段用于标识该文件中模型的来源。`/login` 自动写入所选预设的标识，例如 Huawei MaaS 的标识为 `huawei_maas`。**Models** 面板按该标识对不同 Mod 中的模型进行分组。缺少该字段时，面板显示 **Unspecified**。
-
-手写 Mod 时可以自定义标识，例如 `"provider": "My_Host-2"`。标识仅允许使用英文字母、数字、下划线和连字符，首位不能是数字。修改配置后执行 `/reload` 即可刷新分组。请求规则可以通过 `$ctx.provider` 读取该标识。
 
 ## 审批
 

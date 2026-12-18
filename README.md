@@ -34,21 +34,11 @@ cargo build -p tui --release
 ./target/release/windai
 ```
 
-Enter `/login` to add a model. Choose a provider from the presets and select an adapter. Check the API URL, then enter the model ID and API key. Press Enter to review the settings and select **Confirm** to save. Windai stores the key locally in plain text.
-
-Run `/login` again for each additional model. Windai groups these models in one extension package called `quickstart`, with a separate configuration file for each model. Model names must be unique within `quickstart`. For an ID such as `vendor/model`, Windai uses `model` as the name. Use `/models` or F8 to choose which models are active in the current topic.
-
-You can send a path such as `/tmp/example.txt` directly in a message. To send a literal command, type an extra slash. For example, `//help` sends `/help`.
-
-If you want to know how to do something or run into a problem, **ask Windai directly**. It can walk you through the next steps.
+Enter `/login` to add a model. If you want to know how to do something or run into a problem, **ask Windai directly**. It can walk you through the next steps.
 
 ## Mods
 
 A **Mod** is a Windai extension. It can configure models, guide the agent with system prompts, package reusable workflows as skills, and connect external tools through the Model Context Protocol (MCP). Use `/mods` to enable or disable Mods for the current topic.
-
-The top-level `provider` field in a model configuration file identifies the origin of its models. `/login` uses the ID of the selected preset, such as `huawei_maas` for Huawei MaaS. The **Models** panel groups models by this ID across Mods and displays **Unspecified** if the field is absent.
-
-When writing a Mod, you can use a custom ID such as `"provider": "My_Host-2"`. IDs may contain ASCII letters, digits, underscores and hyphens. The first character cannot be a digit. Run `/reload` after editing the file. Request rules can read the ID through `$ctx.provider`.
 
 ## Approvals
 
