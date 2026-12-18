@@ -21,15 +21,6 @@ impl<const N: usize> Buttons<N> {
         }
     }
 
-    pub fn selected(&self) -> Option<usize> {
-        self.selected
-    }
-
-    pub fn with_selected(mut self, index: usize) -> Self {
-        self.selected = (index < N).then_some(index);
-        self
-    }
-
     pub fn key(&mut self, code: KeyCode) -> Option<usize> {
         if N == 0 {
             return None;
@@ -41,7 +32,7 @@ impl<const N: usize> Buttons<N> {
             KeyCode::Right | KeyCode::Tab => {
                 self.selected = Some(self.selected.map_or(1 % N, |i| (i + 1) % N));
             }
-            KeyCode::Enter => return self.selected(),
+            KeyCode::Enter => return self.selected,
             _ => (),
         }
         None
@@ -55,7 +46,7 @@ impl<const N: usize> Buttons<N> {
         true
     }
 
-    pub fn label_width(&self) -> usize {
+    fn label_width(&self) -> usize {
         self.labels.iter().map(|s| s.width()).max().unwrap_or(0)
     }
 

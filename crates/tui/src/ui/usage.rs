@@ -10,6 +10,9 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+pub(super) const NET_ICON: &str = "⚡";
+pub(super) const TOTAL_ICON: &str = "⛁";
+
 #[derive(Clone, Copy)]
 pub(super) struct Totals {
     input: u64,
@@ -60,6 +63,15 @@ impl Totals {
             output: self.output + other.output,
             reads: self.reads.zip(other.reads).map(|(a, b)| a + b),
         }
+    }
+
+    fn net_tokens(self) -> Option<String> {
+        let net = self.input + self.output - self.reads?;
+        Some(match net {
+            0..1_000 => net.to_string(),
+            1_000..1_000_000 => scaled(net, 1_000, 'K'),
+            _ => scaled(net, 1_000_000, 'M'),
+        })
     }
 }
 
@@ -126,9 +138,7 @@ pub(super) fn draw(
                 let fill = used as f64 * 100.0 / limit as f64;
                 Some(format!(" {fill:.0}%/{}", short(limit)))
             } else {
-                totals
-                    .reads
-                    .map(|reads| format!(" Net tokens {}", totals.input + totals.output - reads))
+                totals.net_tokens().map(|net| format!(" {NET_ICON} {net}"))
             };
             if let Some(detail) = detail
                 && detail.width() + 2 <= remaining
@@ -138,24 +148,34 @@ pub(super) fn draw(
             }
         }
         line.push_span(" ");
-        let x = row.x + line.width() as u16;
-        screen.usage = Rect::new(x, row.y, total.len() as u16, 1).intersection(row);
+        let start = line.width();
+        if start + TOTAL_ICON.width() + 1 + total.len() <= usize::from(row.width) {
+            line.push_span(Span::styled(TOTAL_ICON, fg(MINT).bold()));
+            line.push_span(" ");
+        }
         line.push_span(Span::styled(total, fg(MINT).bold().underlined()));
+        screen.usage = Rect::new(
+            row.x + start as u16,
+            row.y,
+            (line.width() - start) as u16,
+            1,
+        )
+        .intersection(row);
     }
     frame.render_widget(line, row);
 }
 
 pub(super) fn details(doc: &mut Document, view: &View, catalog: &Catalog) {
     doc.raw("Root", fg(MINT).bold());
-    let Some(Totals {
-        input,
-        output,
-        reads,
-    }) = view.root().and_then(Totals::of)
-    else {
+    let Some(totals) = view.root().and_then(Totals::of) else {
         doc.raw("No usage data", fg(MUTED));
         return;
     };
+    let Totals {
+        input,
+        output,
+        reads,
+    } = totals;
     let total = input + output;
     let count = |n: Option<u64>| n.map_or_else(|| "—".into(), |v| v.to_string());
     let rate = reads.filter(|_| input > 0).map_or_else(
@@ -169,7 +189,7 @@ pub(super) fn details(doc: &mut Document, view: &View, catalog: &Catalog) {
         ("Uncached input", count(reads.map(|n| input - n))),
         ("Cached input", count(reads)),
         ("Output", output.to_string()),
-        ("Net tokens", count(reads.map(|n| total - n))),
+        (NET_ICON, totals.net_tokens().unwrap_or_else(|| "—".into())),
     ] {
         doc.push(Line::from(vec![
             Span::styled(format!("{label}  "), fg(MUTED)),
@@ -216,19 +236,42 @@ fn parse_window(raw: &str) -> Option<u64> {
 }
 
 fn short(n: u64) -> String {
-    let (scale, suffix) = match n {
-        0..1_000 => return n.to_string(),
-        1_000..1_000_000 => (1_000, 'k'),
-        1_000_000..1_000_000_000 => (1_000_000, 'm'),
-        _ => (1_000_000_000, 'b'),
-    };
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => scaled(n, 1_000, 'k'),
+        1_000_000..1_000_000_000 => scaled(n, 1_000_000, 'm'),
+        _ => scaled(n, 1_000_000_000, 'b'),
+    }
+}
+
+fn scaled(n: u64, scale: u64, suffix: char) -> String {
     let scaled = format!("{:.1}", n as f64 / scale as f64);
     format!("{}{suffix}", scaled.trim_end_matches(".0"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_window;
+    use super::{Totals, parse_window};
+
+    #[test]
+    fn net_tokens_use_decimal_k_and_m_after_subtracting_cache_reads() {
+        for (net, expected) in [
+            (0, "0"),
+            (999, "999"),
+            (1_000, "1K"),
+            (10_500, "10.5K"),
+            (1_000_000, "1M"),
+            (2_370_000, "2.4M"),
+            (1_000_000_000, "1000M"),
+        ] {
+            let totals = Totals {
+                input: 500,
+                output: net,
+                reads: Some(500),
+            };
+            assert_eq!(totals.net_tokens().as_deref(), Some(expected));
+        }
+    }
 
     #[test]
     fn windows_use_decimal_units_and_reject_invalid_or_overflowing_sizes() {

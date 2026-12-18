@@ -157,6 +157,7 @@ fn usage_bar_and_cache_details_match_reported_tokens() {
         name: "chat".into(),
     };
     app.catalog.snapshot.models.push(ModelInfo {
+        provider: "test_host".into(),
         id: id.clone(),
         enabled: true,
         available: true,
@@ -188,7 +189,7 @@ fn usage_bar_and_cache_details_match_reported_tokens() {
     let bar = line(&frame, app.screen.usage.y);
     assert_eq!(
         bar.trim_end(),
-        "  [▴ Models] medium ↑91.9k ↓2k │ 9%/1m │ 93.9k"
+        "  [▴ Models] medium ↑91.9k ↓2k │ 9%/1m │ ⛁ 93.9k"
     );
     assert_eq!(app.main.pane.doc.text().matches('↑').count(), 0);
     command(&mut app, "/usage");
@@ -198,7 +199,7 @@ fn usage_bar_and_cache_details_match_reported_tokens() {
         "Total  93873",
         "Cache hit rate  96.9%",
         "Uncached input  2827",
-        "Net tokens  4785",
+        "⚡  4.8K",
         "Context left ~906127",
     ] {
         assert!(text.contains(value), "{value} missing from {text}");
@@ -213,6 +214,7 @@ fn usage_sums_root_replies_but_context_uses_one_request() {
     };
     let mut catalog = Catalog::default();
     catalog.snapshot.models.push(ModelInfo {
+        provider: "test_host".into(),
         unavailable_reason: None,
         id: id.clone(),
         enabled: true,
@@ -283,11 +285,18 @@ fn usage_sums_root_replies_but_context_uses_one_request() {
     let hit = app.screen.usage;
     assert_eq!(hit.y + 1, app.screen.input_box.y);
     let bar = line(&frame, hit.y);
-    assert!(
-        bar.contains("↑18k ↓1.5k │ Net tokens 10500 │ 19.5k"),
-        "{bar}"
+    assert_eq!(
+        bar.trim_end(),
+        "  [▴ Models] medium ↑18k ↓1.5k │ ⚡ 10.5K │ ⛁ 19.5k"
     );
-    assert!(!bar.contains('%'));
+    let icon = &frame[(hit.x, hit.y)];
+    assert_eq!(icon.symbol(), "⛁");
+    assert_eq!(icon.fg, MINT);
+    assert!(!icon.modifier.contains(Modifier::UNDERLINED));
+    let unit = &frame[(hit.right() - 1, hit.y)];
+    assert_eq!(unit.symbol(), "k");
+    assert_eq!(unit.fg, icon.fg);
+    assert!(unit.modifier.contains(Modifier::UNDERLINED));
     mouse(&mut app, DOWN, hit.x, hit.y);
     draw(&mut app, 100, 28);
     let text = app.popup.as_ref().unwrap().transcript.pane.doc.text();
@@ -297,7 +306,7 @@ fn usage_sums_root_replies_but_context_uses_one_request() {
         "Uncached input  9000",
         "Cached input  9000",
         "Output  1500",
-        "Net tokens  10500",
+        "⚡  10.5K",
     ] {
         assert!(text.contains(value), "{value} missing from {text}");
     }
@@ -308,9 +317,15 @@ fn usage_sums_root_replies_but_context_uses_one_request() {
     app.update(Update::Resources(catalog, Refresh::Sync));
     let frame = draw(&mut app, 100, 28);
     let bar = line(&frame, app.screen.usage.y);
-    assert!(bar.contains("↑18k ↓1.5k │ 11%/100k │ 19.5k"), "{bar}");
+    assert!(bar.contains("↑18k ↓1.5k │ 11%/100k │ ⛁ 19.5k"), "{bar}");
+    let width = bar.trim_end().width() as u16;
+    let compact = draw(&mut app, width, 10);
+    let bar = line(&compact, app.screen.usage.y);
+    assert!(bar.contains("11%/100k │ 19.5k"), "{bar}");
     let narrow = draw(&mut app, 20, 10);
-    assert!(line(&narrow, app.screen.usage.y).contains("19.5k"));
+    let hit = app.screen.usage;
+    assert_eq!(narrow[(hit.x, hit.y)].symbol(), "1");
+    assert!(line(&narrow, hit.y).contains("19.5k"));
     command(&mut app, "/usage");
     draw(&mut app, 100, 28);
     assert!(
@@ -343,8 +358,53 @@ fn usage_sums_root_replies_but_context_uses_one_request() {
     assert!(
         text.contains("Total  30500")
             && text.contains("Cache hit rate  —")
-            && text.contains("Net tokens  —")
+            && text.contains("⚡  —")
     );
+}
+
+#[test]
+fn unmatched_slash_text_is_sent_as_a_message() {
+    let mut app = App::default();
+    for text in [
+        "/tmp/input.rs",
+        "/help me with this",
+        "/中文消息",
+        "/usr/bin/env\ncheck this",
+    ] {
+        app.event(Event::Paste(text.into()));
+        assert_eq!(
+            key(&mut app, KeyCode::Enter),
+            Action::Request(Request::Send(text.into()))
+        );
+        assert!(app.editor.value.is_empty());
+        assert!(app.notice.is_none());
+    }
+    assert_eq!(
+        command(&mut app, "/unknown"),
+        Action::Request(Request::Send("/unknown".into()))
+    );
+}
+
+#[test]
+fn slash_text_at_the_start_of_a_draft_is_inserted_in_place() {
+    let mut app = App::default();
+    for paste in [true, false] {
+        app.event(Event::Paste(" is missing".into()));
+        ctrl(&mut app, 'a');
+        if paste {
+            app.event(Event::Paste("/tmp/example".into()));
+        } else {
+            for c in "/tmp/example".chars() {
+                key(&mut app, KeyCode::Char(c));
+            }
+        }
+        assert_eq!(app.editor.value, "/tmp/example is missing");
+        assert!(app.draft.is_none());
+        assert_eq!(
+            key(&mut app, KeyCode::Enter),
+            Action::Request(Request::Send("/tmp/example is missing".into()))
+        );
+    }
 }
 
 #[test]
@@ -559,8 +619,10 @@ fn help_lists_the_same_commands_as_the_menu_and_explains_stopping() {
     }
     assert!(!text.contains("/deny") && !text.contains("/approve "));
     assert!(text.contains("Shift+Tab"));
+    assert!(text.contains("⚡  Tokens used = input + output − cache reads"));
+    assert!(text.contains("⛁  Total tokens = input + output"));
     let help = super::TuiTools.help();
-    assert!(help.contains("Shift+Tab") && help.contains("/init"));
+    assert!(help.contains("Shift+Tab") && help.contains("/login"));
     assert!(!help.contains("/open") && !help.contains("/tools"));
 }
 
@@ -879,7 +941,7 @@ fn interrupt_cannot_clear_or_copy_a_draft_behind_the_setup_form() {
     let mut app = App::default();
     app.event(Event::Paste("draft".into()));
     app.editor.select(0, 5);
-    app.start_init();
+    app.start_login();
     assert_eq!(ctrl(&mut app, 'c'), Action::None);
     assert_eq!(app.editor.selected(), Some("draft"));
     assert_eq!(ctrl(&mut app, 'c'), Action::Quit);
@@ -986,10 +1048,11 @@ fn efforts_opens_on_the_saved_level_and_keeps_the_draft_until_confirmation() {
     let frame = draw(&mut app, 70, 22);
     let menu = app.screen.menu;
     assert!(line(&frame, menu.y).contains("Effort · medium"));
-    for (i, label) in REASONS.iter().enumerate() {
+    for (i, reason) in REASONS.iter().enumerate() {
+        let label = reason.label();
         let y = menu.y + 1 + i as u16;
         assert!(line(&frame, y).contains(&format!("/efforts {label}")));
-        assert_eq!(frame[(menu.x + 3, y)].fg, Reason(i).color());
+        assert_eq!(frame[(menu.x + 3, y)].fg, reason.color());
     }
     key(&mut app, KeyCode::Down);
     let Action::Request(Request::SetReason(selected)) = key(&mut app, KeyCode::Enter) else {
@@ -1014,7 +1077,8 @@ fn efforts_opens_on_the_saved_level_and_keeps_the_draft_until_confirmation() {
 #[test]
 fn efforts_supports_direct_values_completion_and_mouse_selection_on_short_screens() {
     let mut app = App::default();
-    for label in REASONS {
+    for reason in REASONS {
+        let label = reason.label();
         assert!(matches!(
             command(&mut app, &format!("/efforts {label}")),
             Action::Request(Request::SetReason(level)) if level.label() == label
@@ -2110,6 +2174,7 @@ fn management_and_mod_tabs_toggle_the_right_resource_and_show_feedback_in_place(
             }
             catalog.snapshot.enabled_mods.insert(source.into());
             catalog.snapshot.models.push(ModelInfo {
+                provider: "test_host".into(),
                 unavailable_reason: None,
                 id: id(source),
                 description: format!("Description {source}"),

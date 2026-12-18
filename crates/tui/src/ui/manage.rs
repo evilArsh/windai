@@ -1,4 +1,4 @@
-mod init;
+mod login;
 
 use super::dialog::Dialog;
 use super::input::Editor;
@@ -6,12 +6,12 @@ use super::layout::{centered, fit, inset};
 use super::text::Document;
 use super::theme::{GOLD, LINE, MINT, MUTED, PANEL, RED, TEXT, fg};
 use super::widgets::Buttons;
-use super::{Action, App};
+use super::{Action, App, Reason};
 use crate::backend::{Catalog, EditReply, EditRequest, Request, Resource};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
-use init::Setup;
+use login::Setup;
 use module::{ModFiles, ModelRule, valid_name};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -24,7 +24,7 @@ use utils::name::is_file_component;
 enum Target {
     Loading,
     Name,
-    Init(Box<Setup>),
+    Login(Box<Setup>),
     Files(ModFiles),
     Rule(ModelRule),
     Disable(Resource),
@@ -50,6 +50,7 @@ struct Preview {
     body: String,
     scroll: usize,
     buttons: Option<Buttons<2>>,
+    login_change: Option<ModFiles>,
 }
 
 impl Preview {
@@ -58,6 +59,7 @@ impl Preview {
             body,
             scroll: 0,
             buttons: Some(Buttons::new(["Confirm", "Back"])),
+            login_change: None,
         }
     }
 }
@@ -146,6 +148,7 @@ impl Management {
                     body: pretty(&spec),
                     scroll: 0,
                     buttons: None,
+                    login_change: None,
                 });
             }
             Ok(EditReply::Files(files)) => self.edit_files(files),
@@ -158,17 +161,21 @@ impl Management {
                     Field::new(
                         "Sample request JSON",
                         &pretty(
-                            &json!({"model":rule.model, "messages":[], "reason":catalog.reason().label(), "stream":true}),
+                            &json!({"model":rule.model, "messages":[], (Reason::KEY):catalog.reason().label(), "stream":true}),
                         ),
                     ),
                 ];
                 self.target = Target::Rule(rule);
             }
-            Ok(EditReply::Preview(report)) => {
-                if let Target::Init(form) = &self.target {
-                    self.preview = Some(Preview::new(form.summary()));
-                    return;
+            Ok(EditReply::LoginPreview(files)) => {
+                if let Target::Login(form) = &self.target {
+                    self.preview = Some(Preview {
+                        login_change: Some(files),
+                        ..Preview::new(form.summary())
+                    });
                 }
+            }
+            Ok(EditReply::Preview(report)) => {
                 let mut body = format!(
                     "{}  v{}\n\nChanged files\n{}\n\nModels       {}\nChat models  {}\n\nAffects all topics using this Mod.",
                     report.info.name,
@@ -211,14 +218,13 @@ impl Management {
     fn operation(&mut self, save: bool) -> Result<EditRequest, String> {
         match &self.target {
             Target::Name => Err("Mod name required".into()),
-            Target::Init(form) => {
-                let files = form.files()?;
-                Ok(if save {
-                    EditRequest::Initialize(files)
-                } else {
-                    EditRequest::Preview(files)
-                })
-            }
+            Target::Login(_) if save => self
+                .preview
+                .as_mut()
+                .and_then(|preview| preview.login_change.take())
+                .map(EditRequest::SaveLogin)
+                .ok_or_else(|| "Preview the model before saving".to_owned()),
+            Target::Login(form) => Ok(EditRequest::PreviewLogin(form.files()?)),
             Target::Files(original) => {
                 let mut files = original.clone();
                 files.files = self
@@ -308,7 +314,7 @@ impl Management {
             return Some(Action::None);
         }
         self.error = None;
-        if let Target::Init(form) = &mut self.target {
+        if let Target::Login(form) = &mut self.target {
             if key.code == KeyCode::Esc {
                 return None;
             }
@@ -377,7 +383,7 @@ impl Management {
             Event::Key(key) if key.kind == KeyEventKind::Press => return self.key(key),
             Event::Paste(text) if self.preview.is_none() => {
                 self.error = None;
-                if let Target::Init(form) = &mut self.target {
+                if let Target::Login(form) = &mut self.target {
                     form.paste(&text);
                 } else {
                     self.input().insert(&text);
@@ -385,7 +391,7 @@ impl Management {
             }
             Event::Mouse(mouse) => {
                 let Some(preview) = &mut self.preview else {
-                    if let Target::Init(form) = &mut self.target
+                    if let Target::Login(form) = &mut self.target
                         && mouse.kind == MouseEventKind::Down(MouseButton::Left)
                     {
                         form.click(Position::new(mouse.column, mouse.row));
@@ -415,7 +421,7 @@ impl Management {
             94,
             if matches!(self.target, Target::Name | Target::Loading) && self.preview.is_none() {
                 9
-            } else if matches!(self.target, Target::Init(_)) {
+            } else if matches!(self.target, Target::Login(_)) {
                 14
             } else if matches!(self.target, Target::Disable(_)) {
                 7
@@ -437,7 +443,7 @@ impl Management {
             match &self.target {
                 Target::Loading => "Loading config".into(),
                 Target::Name => "New Mod".into(),
-                Target::Init(_) => "Set up a model".into(),
+                Target::Login(_) => "Add a model".into(),
                 Target::Files(files) => format!("Mod · {}", files.name),
                 Target::Rule(rule) => format!("Model rule · {}/{}", rule.source, rule.model),
                 Target::Disable(_) => return,
@@ -473,7 +479,7 @@ impl Management {
             {
                 buttons.draw(frame, footer);
             }
-        } else if let Target::Init(form) = &mut self.target {
+        } else if let Target::Login(form) = &mut self.target {
             form.draw(
                 frame,
                 Rect {
@@ -568,7 +574,7 @@ impl App {
             Err(error) if matches!(editor.target, Target::Loading) => self.error(error),
             Ok(EditReply::Saved) => self.feedback("Saved", MINT),
             Ok(EditReply::EnableFailed(error)) => {
-                self.error(format!("Installed. Activation failed · {error}"))
+                self.error(format!("Saved. Activation failed · {error}"))
             }
             result => return editor.receive(result, &self.catalog),
         }

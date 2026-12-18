@@ -17,6 +17,27 @@ async fn apply(app: &mut App, modules: &Modules, topic: &TopicHandle, action: Ac
     app.update(Update::Edited(result.map_err(|error| error.to_string())));
 }
 
+async fn expect_edit_error(
+    app: &mut App,
+    modules: &Modules,
+    topic: &TopicHandle,
+    action: Action,
+    reason: &str,
+) {
+    let Action::Request(Request::Edit(edit)) = action else {
+        panic!("expected edit, got {action:?}")
+    };
+    let error = edit
+        .run(modules.clone(), topic)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains(reason), "{error}");
+    app.update(Update::Edited(Err(error)));
+    assert!(app.management.is_some());
+}
+
 async fn refresh(app: &mut App, topic: &TopicHandle) {
     let snapshot = topic.snapshot().await.unwrap();
     let installed = snapshot.installed.iter().map(|m| m.name.clone()).collect();
@@ -199,7 +220,7 @@ fn management_preserves_an_invalid_name_and_blocks_edits_while_waiting() {
 }
 
 #[tokio::test]
-async fn init_installs_one_enabled_model_without_leaking_or_overwriting_credentials() {
+async fn login_adds_models_to_one_mod_without_leaking_or_overwriting_credentials() {
     let tmp = TempDir::new().unwrap();
     let dirs = AppDirs::under(tmp.path());
     let mut allocator = Allocator::open(dirs.clone(), Default::default()).unwrap();
@@ -207,13 +228,10 @@ async fn init_installs_one_enabled_model_without_leaking_or_overwriting_credenti
     let modules = allocator.modules();
     let mut app = App::default();
     refresh(&mut app, &topic).await;
-    assert_eq!(command(&mut app, "/init"), Action::None);
-    contains_text(&mut app, "OpenAI");
-    contains_text(&mut app, "openai_responses");
-    contains_text(&mut app, "openai_completion");
-    contains_text(&mut app, "deepseek_ocr");
+    assert_eq!(command(&mut app, "/login"), Action::None);
+    contains_text(&mut app, "‹ OpenAI ›");
+    contains_text(&mut app, "‹ openai_responses ›");
     key(&mut app, KeyCode::Tab);
-    key(&mut app, KeyCode::Left);
     key(&mut app, KeyCode::Enter);
     contains_text(&mut app, "https://api.openai.com/v1");
     ctrl(&mut app, 'u');
@@ -222,6 +240,8 @@ async fn init_installs_one_enabled_model_without_leaking_or_overwriting_credenti
     let base_url = "https://proxy.example.invalid/v1";
     app.event(Event::Paste(format!(" {base_url}\r\n")));
     key(&mut app, KeyCode::Tab);
+    assert_eq!(ctrl(&mut app, 's'), Action::None);
+    contains_text(&mut app, "Model is required");
     app.event(Event::Paste("custom-model".into()));
     key(&mut app, KeyCode::Tab);
     assert_eq!(key(&mut app, KeyCode::Enter), Action::None);
@@ -234,6 +254,15 @@ async fn init_installs_one_enabled_model_without_leaking_or_overwriting_credenti
     };
     masked(&mut app);
     contains_text(&mut app, "••••");
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Up);
+    }
+    key(&mut app, KeyCode::Right);
+    contains_text(&mut app, "‹ openai_completion ›");
+    masked(&mut app);
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Down);
+    }
     let action = key(&mut app, KeyCode::Enter);
     assert!(!format!("{action:?}").contains(secret));
     apply(&mut app, &modules, &topic, action).await;
@@ -254,6 +283,7 @@ async fn init_installs_one_enabled_model_without_leaking_or_overwriting_credenti
     let bytes = fs::read(&provider).unwrap();
     let value: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(value["api_key"], secret);
+    assert_eq!(value["provider"], "openai");
     assert_eq!(value["base_url"], base_url);
     assert_eq!(value["adapter"], "openai_completion");
     assert_eq!(value["models"][0]["name"], "custom-model");
@@ -261,61 +291,174 @@ async fn init_installs_one_enabled_model_without_leaking_or_overwriting_credenti
     assert_eq!(value["models"][0]["config"]["stream"], true);
     assert_eq!(value["models"][0]["rule"][0]["path"], "reason");
     assert!(!dir.join("prompts").exists() && !dir.join("skills").exists());
-    command(&mut app, "/init");
-    assert!(app.management.is_none());
-    assert_eq!(
-        app.notice.as_ref().unwrap().text,
-        "Quickstart already installed"
-    );
+    command(&mut app, "/login");
+    assert!(app.management.is_some());
+    key(&mut app, KeyCode::Right);
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Tab);
+    }
+    app.event(Event::Paste("second-model".into()));
+    key(&mut app, KeyCode::Tab);
+    app.event(Event::Paste("second-key".into()));
+    let action = key(&mut app, KeyCode::Enter);
+    apply(&mut app, &modules, &topic, action).await;
+    contains_text(&mut app, "second-model");
+    masked(&mut app);
     assert_eq!(fs::read(&provider).unwrap(), bytes);
+    assert_eq!(fs::read_dir(dir.join("models")).unwrap().count(), 1);
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(fs::read_dir(dir.join("models")).unwrap().count(), 1);
+    let action = ctrl(&mut app, 's');
+    apply(&mut app, &modules, &topic, action).await;
+    let action = confirm(&mut app);
+    assert!(!format!("{action:?}").contains("second-key"));
+    apply(&mut app, &modules, &topic, action).await;
+    refresh(&mut app, &topic).await;
+    assert_eq!(app.catalog.usable_llms(), 2);
+    assert_eq!(app.catalog.installed, ["quickstart"]);
+    assert_eq!(fs::read(&provider).unwrap(), bytes);
+    let second = fs::read_dir(dir.join("models"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path != &provider)
+        .unwrap();
+    let data: Value = serde_json::from_slice(&fs::read(second).unwrap()).unwrap();
+    assert_eq!(data["api_key"], "second-key");
+    assert_eq!(data["provider"], "deepseek");
+    assert_eq!(data["base_url"], "https://api.deepseek.com");
+    assert_eq!(data["models"][0]["name"], "second-model");
+    command(&mut app, "/models");
+    let frame = draw(&mut app, 86, 22);
+    let body = app.popup.as_ref().unwrap().body;
+    for (provider, model) in [("OpenAI", "custom-model"), ("DeepSeek", "second-model")] {
+        let heading = body
+            .rows()
+            .find(|r| line(&frame, r.y).contains(provider))
+            .unwrap();
+        assert!(line(&frame, heading.y + 1).contains(model));
+    }
     let next = allocator.create_topic("next", tmp.path()).await.unwrap();
-    assert_eq!(next.snapshot().await.unwrap().models.len(), 1);
+    assert_eq!(next.snapshot().await.unwrap().models.len(), 2);
+    allocator.shutdown().await;
+}
+
+#[tokio::test]
+async fn login_protects_existing_models_and_rechecks_the_revision_on_confirm() {
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let dir = dirs.mod_root("quickstart");
+    let models = dir.join("models");
+    fs::create_dir_all(&models).unwrap();
+    let manifest = r#"{"name":"quickstart","version":3,"default_enabled":false}"#;
+    fs::write(dir.join("mod.json"), manifest).unwrap();
+    let existing = r#"{"adapter":"openai_completion","base_url":"https://example.invalid","api_key":"old-key","models":[{"name":"existing"}]}"#;
+    fs::write(models.join("provider.json"), existing).unwrap();
+    let mut allocator = Allocator::open(dirs, Default::default()).unwrap();
+    let topic = allocator.create_topic("work", tmp.path()).await.unwrap();
+    let modules = allocator.modules();
+    let mut app = App::default();
+    refresh(&mut app, &topic).await;
+    assert_eq!(app.catalog.usable_llms(), 0);
+    command(&mut app, "/login");
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Tab);
+    }
+    app.event(Event::Paste("existing".into()));
+    key(&mut app, KeyCode::Tab);
+    app.event(Event::Paste("new-key".into()));
+    let action = ctrl(&mut app, 's');
+    expect_edit_error(&mut app, &modules, &topic, action, "duplicate model").await;
+    assert_eq!(
+        fs::read_to_string(models.join("provider.json")).unwrap(),
+        existing
+    );
+    key(&mut app, KeyCode::Up);
+    ctrl(&mut app, 'u');
+    app.event(Event::Paste("another".into()));
+    let action = ctrl(&mut app, 's');
+    apply(&mut app, &modules, &topic, action).await;
+    let concurrent = existing.replace("existing", "concurrent");
+    fs::write(models.join("provider-2.json"), &concurrent).unwrap();
+    let action = confirm(&mut app);
+    expect_edit_error(&mut app, &modules, &topic, action, "revision changed").await;
+    let action = ctrl(&mut app, 's');
+    apply(&mut app, &modules, &topic, action).await;
+    let action = confirm(&mut app);
+    apply(&mut app, &modules, &topic, action).await;
+    refresh(&mut app, &topic).await;
+    assert_eq!(app.catalog.usable_llms(), 3);
+    assert_eq!(fs::read_to_string(dir.join("mod.json")).unwrap(), manifest);
+    assert_eq!(
+        fs::read_to_string(models.join("provider-2.json")).unwrap(),
+        concurrent
+    );
+    assert_eq!(
+        fs::read_to_string(models.join("provider.json")).unwrap(),
+        existing
+    );
     allocator.shutdown().await;
 }
 
 #[test]
-fn narrow_init_stacks_all_adapters_and_supports_direct_selection() {
+fn login_click_focuses_then_cycles_the_adapter_or_provider() {
     let mut app = App::default();
-    command(&mut app, "/init");
+    command(&mut app, "/login");
     let frame = draw(&mut app, 48, 14);
     let row = |name: &str| (0..14).find(|&y| line(&frame, y).contains(name)).unwrap();
-    assert!(row("openai_completion") < row("openai_responses"));
-    let ocr = row("deepseek_ocr");
-    assert!(row("openai_responses") < ocr && ocr < row("API URL"));
-    assert!(row("API URL") < row("API key"));
-    let x = (0..48).find(|&x| frame[(x, ocr)].symbol() == "d").unwrap();
-    assert_ne!(frame[(x, ocr)].bg, MINT);
-    mouse(&mut app, DOWN, x, ocr);
-    assert_eq!(draw(&mut app, 48, 14)[(x, ocr)].bg, MINT);
+    let provider = row("Provider");
+    let adapter = row("Adapter");
+    assert_eq!(adapter, row("‹ openai_responses ›"));
+    assert!((0..14).all(|y| {
+        let text = line(&frame, y);
+        !text.contains("openai_completion") && !text.contains("deepseek_ocr")
+    }));
+    let x = (0..48)
+        .find(|&x| frame[(x, adapter)].symbol() == "o")
+        .unwrap();
+    for (y, focus, value) in [
+        (adapter, "› Adapter", "‹ openai_responses ›"),
+        (adapter, "› Adapter", "‹ openai_completion ›"),
+        (adapter, "› Adapter", "‹ deepseek_ocr ›"),
+        (provider, "› Provider", "‹ OpenAI ›"),
+        (provider, "› Provider", "‹ DeepSeek ›"),
+    ] {
+        mouse(&mut app, DOWN, x, y);
+        let text = line(&draw(&mut app, 48, 14), y);
+        assert!(text.contains(focus) && text.contains(value), "{text}");
+    }
 }
 
 #[test]
 fn setup_keeps_adapter_names_distinct_at_minimum_width() {
     let mut app = App::default();
-    command(&mut app, "/init");
+    command(&mut app, "/login");
     let frame = draw(&mut app, 20, 14);
     let text = (0..14).map(|y| line(&frame, y)).collect::<String>();
     for label in [
         "Provider",
         "OpenAI",
         "Adapter",
-        "openai_completion",
         "openai_responses",
-        "deepseek_ocr",
         "API URL",
         "https://api.open",
         "Model",
-        "gpt-5.4-mini",
         "API key",
     ] {
         assert!(text.contains(label), "missing {label} in {text}");
     }
+    assert!(line(&frame, 8).trim_matches(['│', ' ']).is_empty());
     key(&mut app, KeyCode::Tab);
-    let frame = draw(&mut app, 20, 6);
-    assert!(line(&frame, 1).contains("Adapter"));
-    assert!(line(&frame, 2).contains("openai_completion"));
-    assert!(line(&frame, 3).contains("openai_responses"));
-    assert!(line(&frame, 4).contains("deepseek_ocr"));
+    for (code, value) in [
+        (KeyCode::Left, "‹ deepseek_ocr ›"),
+        (KeyCode::Left, "openai_completion"),
+        (KeyCode::Right, "‹ deepseek_ocr ›"),
+        (KeyCode::Right, "openai_responses"),
+    ] {
+        key(&mut app, code);
+        let frame = draw(&mut app, 20, 6);
+        assert!(line(&frame, 3).contains("› Adapter"));
+        assert_eq!(line(&frame, 4).trim_matches(['│', ' ']), value);
+    }
     key(&mut app, KeyCode::Up);
     key(&mut app, KeyCode::Up);
     app.event(Event::Paste("private-key".into()));
@@ -326,40 +469,53 @@ fn setup_keeps_adapter_names_distinct_at_minimum_width() {
 }
 
 #[test]
-fn changing_provider_resets_the_secret_and_url_and_shows_every_adapter() {
+fn changing_provider_restores_the_preset_and_clears_the_secret() {
     let mut app = App::default();
-    command(&mut app, "/init");
+    command(&mut app, "/login");
     key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Right);
     key(&mut app, KeyCode::Tab);
     app.event(Event::Paste("/custom".into()));
     contains_text(&mut app, "https://api.openai.com/v1/custom");
-    key(&mut app, KeyCode::Up);
-    key(&mut app, KeyCode::Up);
-    key(&mut app, KeyCode::Up);
+    key(&mut app, KeyCode::Tab);
+    app.event(Event::Paste("custom-model".into()));
+    key(&mut app, KeyCode::Tab);
     app.event(Event::Paste("private-key".into()));
     key(&mut app, KeyCode::Down);
     key(&mut app, KeyCode::Right);
-    contains_text(&mut app, "DeepSeek");
+    contains_text(&mut app, "‹ DeepSeek ›");
     contains_text(&mut app, "https://api.deepseek.com");
-    contains_text(&mut app, "openai_completion");
-    contains_text(&mut app, "openai_responses");
-    contains_text(&mut app, "deepseek_ocr");
+    contains_text(&mut app, "‹ openai_responses ›");
+    assert_eq!(ctrl(&mut app, 's'), Action::None);
+    contains_text(&mut app, "Model is required");
+    key(&mut app, KeyCode::Up);
+    key(&mut app, KeyCode::Up);
+    app.event(Event::Paste("test-model".into()));
     assert_eq!(ctrl(&mut app, 's'), Action::None);
     contains_text(&mut app, "Invalid API key");
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Left);
+    contains_text(&mut app, "‹ openai_responses ›");
+    key(&mut app, KeyCode::Left);
+    contains_text(&mut app, "‹ SiliconFlow ›");
+    contains_text(&mut app, "‹ openai_completion ›");
+    key(&mut app, KeyCode::Right);
+    contains_text(&mut app, "‹ OpenAI ›");
     key(&mut app, KeyCode::Esc);
     assert!(app.management.is_none());
     assert!(app.editor.value.is_empty());
 }
 
 #[test]
-fn init_reports_partial_failure_without_offering_to_install_again() {
+fn login_reports_partial_failure_without_offering_to_save_again() {
     let mut app = App::default();
-    command(&mut app, "/init");
+    command(&mut app, "/login");
     app.update(Update::Edited(Ok(EditReply::EnableFailed(
         "offline".into(),
     ))));
     assert!(app.management.is_none());
     let notice = app.notice.as_ref().unwrap();
     assert_eq!(notice.color, RED);
-    assert_eq!(notice.text, "Installed. Activation failed · offline");
+    assert_eq!(notice.text, "Saved. Activation failed · offline");
 }

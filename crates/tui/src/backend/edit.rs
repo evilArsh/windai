@@ -1,11 +1,12 @@
-use module::{ModFiles, ModPreview, ModelRule, RulePreview};
+use module::{ModFiles, ModInfo, ModPreview, ModelRule, RulePreview};
 use topic::{ModName, ModelKey, Modules, Result, RuleExample, TopicHandle};
 
 #[derive(Debug, PartialEq)]
 pub enum EditRequest {
     ModSpec,
     RuleSpec,
-    Initialize(ModFiles),
+    PreviewLogin(ModFiles),
+    SaveLogin(ModFiles),
     Read(ModName),
     Rule(ModelKey),
     Preview(ModFiles),
@@ -19,6 +20,7 @@ pub enum EditReply {
     Files(ModFiles),
     Rule(ModelRule),
     Preview(ModPreview),
+    LoginPreview(ModFiles),
     PreviewRule(RulePreview),
     Saved,
     EnableFailed(String),
@@ -29,23 +31,40 @@ impl EditRequest {
         Ok(match self {
             Self::ModSpec => EditReply::Spec(modules.mod_spec()?),
             Self::RuleSpec => EditReply::Spec(modules.rule_spec()?),
-            Self::Initialize(files) => {
-                let name = modules.install(files).await?.name;
-                match topic.enable_mod(&name).await {
-                    Ok(()) => EditReply::Saved,
-                    Err(error) => EditReply::EnableFailed(error.to_string()),
+            Self::PreviewLogin(mut files) => {
+                if modules.list_mods()?.iter().any(|m| m.name == files.name) {
+                    let current = modules
+                        .read_mod(ModName {
+                            name: files.name.clone(),
+                        })
+                        .await?;
+                    files.revision = current.revision;
+                    files.files.remove("mod.json");
+                    if let Some((mut path, provider)) = files.files.pop_first() {
+                        let mut index = 2;
+                        while current.files.keys().any(|p| p.eq_ignore_ascii_case(&path)) {
+                            path = format!("models/provider-{index}.json");
+                            index += 1;
+                        }
+                        files.files.insert(path, provider);
+                    }
                 }
+                modules.preview_mod(files.clone()).await?;
+                EditReply::LoginPreview(files)
             }
             Self::Read(args) => EditReply::Files(modules.read_mod(args).await?),
             Self::Rule(args) => EditReply::Rule(modules.read_rule(args).await?),
             Self::Preview(files) => EditReply::Preview(modules.preview_mod(files).await?),
             Self::PreviewRule(args) => EditReply::PreviewRule(modules.preview_rule(args).await?),
-            Self::Save(files) => {
-                if files.revision.is_none() {
-                    modules.install(files).await?;
-                } else {
-                    modules.update(files).await?;
+            Self::SaveLogin(files) => {
+                let info = save(&modules, files).await?;
+                match topic.enable_mod(info.name).await {
+                    Ok(()) => EditReply::Saved,
+                    Err(error) => EditReply::EnableFailed(error.to_string()),
                 }
+            }
+            Self::Save(files) => {
+                save(&modules, files).await?;
                 EditReply::Saved
             }
             Self::SaveRule(change) => {
@@ -53,5 +72,13 @@ impl EditRequest {
                 EditReply::Saved
             }
         })
+    }
+}
+
+async fn save(modules: &Modules, files: ModFiles) -> Result<ModInfo> {
+    if files.revision.is_some() {
+        modules.update(files).await
+    } else {
+        modules.install(files).await
     }
 }

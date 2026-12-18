@@ -36,6 +36,7 @@ use sidebar::{Sidebar, Target};
 use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use strum::{AsRefStr, EnumString, VariantArray};
 use theme::{GOLD, MINT, RED};
 use tools::{tool, tool_router};
 use tracing::level_filters::LevelFilter;
@@ -51,37 +52,41 @@ impl TuiTools {
     }
 }
 
-const REASONS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
+const REASONS: &[Reason] = Reason::VARIANTS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Reason(usize);
-
-impl Default for Reason {
-    fn default() -> Self {
-        Self(2)
-    }
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, AsRefStr, EnumString, VariantArray)]
+#[strum(serialize_all = "lowercase")]
+pub enum Reason {
+    None,
+    Low,
+    #[default]
+    Medium,
+    High,
+    XHigh,
+    Max,
 }
 
 impl Reason {
+    const KEY: &'static str = "reason";
+
     pub fn selected(config: &Map<String, Value>) -> Option<Self> {
-        let label = config.get("reason")?.as_str()?;
-        REASONS.iter().position(|&level| level == label).map(Self)
+        config.get(Self::KEY)?.as_str()?.parse().ok()
     }
 
     pub fn next(self) -> Self {
-        Self((self.0 + 1) % REASONS.len())
+        REASONS[(self as usize + 1) % REASONS.len()]
     }
 
     pub fn config(self) -> Map<String, Value> {
-        Map::from_iter([("reason".into(), self.label().into())])
+        Map::from_iter([(Self::KEY.into(), self.label().into())])
     }
 
-    pub fn label(self) -> &'static str {
-        REASONS[self.0]
+    pub fn label(&self) -> &str {
+        self.as_ref()
     }
 
     fn color(self) -> Color {
-        theme::REASON_COLORS[self.0]
+        theme::REASON_COLORS[self as usize]
     }
 }
 
@@ -232,10 +237,11 @@ impl App {
                     && (change == Refresh::Reload
                         || catalog.snapshot.diagnostics != self.catalog.snapshot.diagnostics);
                 self.sidebar.modules(&catalog);
-                self.catalog = catalog;
                 if let Some(popup) = &mut self.popup {
+                    popup.refresh_models(&self.catalog, &catalog);
                     popup.transcript.dirty = true;
                 }
+                self.catalog = catalog;
                 if lost {
                     self.notice("No chat models");
                 } else if scan_errors {
@@ -307,24 +313,20 @@ impl App {
         if self.editor.value.trim().is_empty() {
             return Action::None;
         }
-        let command = self.editor.chosen();
-        if command.is_none()
-            && self.editor.value.starts_with('/')
-            && !self.editor.value.starts_with("//")
-        {
-            self.notice(match self.editor.argument() {
-                Some((Command::Efforts, _)) => "Invalid effort",
-                Some((Command::LogLevel, _)) => "Invalid log level",
-                _ => "Unknown command",
-            });
-            return Action::None;
-        }
-        if let Some(command) = command {
+        if let Some(command) = self.editor.chosen() {
             if !matches!(command, Command::LogLevel | Command::Efforts) {
                 self.editor = Editor::default();
                 self.restore_draft();
             }
             return self.execute(command);
+        }
+        if let Some((command, _)) = self.editor.argument() {
+            self.notice(if command == Command::Efforts {
+                "Invalid effort"
+            } else {
+                "Invalid log level"
+            });
+            return Action::None;
         }
         let value = mem::take(&mut self.editor).value;
         self.restore_draft();

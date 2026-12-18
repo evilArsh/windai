@@ -80,6 +80,7 @@ impl App {
             self.popup = None;
         }
         self.editor.insert(text);
+        self.resume_draft_if_unmatched();
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Action {
@@ -196,9 +197,7 @@ impl App {
             }
             _ => {
                 self.editor.key(key);
-                if self.draft.is_some() && !self.editor.value.starts_with('/') {
-                    self.restore_draft();
-                }
+                self.resume_draft_if_unmatched();
             }
         }
         Action::None

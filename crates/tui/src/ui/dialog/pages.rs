@@ -3,6 +3,7 @@ use crate::ui::REASONS;
 use crate::ui::command::Command;
 use crate::ui::text::Document;
 use crate::ui::theme::{MINT, MUTED, REASON_COLORS, RED, SKY, TEXT, fg};
+use crate::ui::usage::{NET_ICON, TOTAL_ICON};
 use module::ResourceInfo;
 use ratatui::text::{Line, Span};
 
@@ -88,21 +89,32 @@ pub fn help(doc: &mut Document) {
         ("Enter", "Send a message or run a command"),
         ("Shift+Enter / Alt+Enter / Ctrl+J", "New line"),
         ("/", "Open commands. Use ↑ ↓ to choose and Tab to complete"),
-        ("//", "Start a message with /"),
+        ("Paths", "Send paths such as /tmp/example directly"),
+        ("//", "Send a command as text, e.g. //help sends /help"),
         ("?", "Open help at an empty prompt"),
         ("Shift+Tab", "Change reasoning effort for the next request"),
     ] {
         instruction(doc, key, hint);
     }
     let mut levels = Line::from(Span::styled("Effort  ", fg(SKY)));
-    for (level, color) in REASONS.into_iter().zip(REASON_COLORS) {
-        if level != REASONS[0] {
+    for (level, color) in REASONS.iter().zip(REASON_COLORS) {
+        if *level != REASONS[0] {
             levels.push_span(Span::styled(" → ", fg(MUTED)));
         }
-        levels.push_span(Span::styled(level, fg(color)));
+        levels.push_span(Span::styled(level.label(), fg(color)));
     }
     doc.push(levels);
     instruction(doc, "Border", "Warmer colors mean higher effort");
+    instruction(
+        doc,
+        NET_ICON,
+        "Tokens used = input + output − cache reads (K = 1,000, M = 1,000,000)",
+    );
+    instruction(
+        doc,
+        TOTAL_ICON,
+        "Total tokens = input + output. Click for /usage",
+    );
     instruction(
         doc,
         "Ctrl+C",
@@ -190,7 +202,13 @@ pub fn help(doc: &mut Document) {
     doc.push("");
     doc.raw("Model setup and Mods", fg(MINT).bold());
     for (key, hint) in [
-        ("/init", "Use ↑ ↓ or Tab for fields and ← → for choices"),
+        ("/login", "Add a model to quickstart. Repeat to add more"),
+        ("Fields", "Use ↑ ↓ or Tab for fields and ← → for choices"),
+        (
+            "Provider / Adapter",
+            "Click to focus, then click again to cycle",
+        ),
+        ("Model", "Enter a model ID that supports the selected API"),
         ("Enter", "Next field or preview after the API key"),
         ("Tab / Shift+Tab", "Switch tabs, files or samples"),
         ("← / →", "Switch tabs"),

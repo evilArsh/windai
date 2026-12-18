@@ -3,15 +3,25 @@ use crate::backend::Catalog;
 use crate::ui::layout::fit;
 use crate::ui::text::clean;
 use crate::ui::theme::{GOLD, MINT, MUTED, RED, SKY, TEXT, fg};
+use ai::Provider;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
+use std::collections::BTreeMap;
 use unicode_width::UnicodeWidthStr;
 
 const UNAVAILABLE: &str = "Unavailable";
 
-fn checkbox(width: u16, name: &str, checked: bool, available: bool) -> Line<'static> {
+fn provider_label(id: &str) -> &str {
+    if id.is_empty() {
+        return "Unspecified";
+    }
+    id.parse::<Provider>()
+        .map_or(id, |provider| provider.preset().name)
+}
+
+fn checkbox(width: u16, name: &str, checked: bool, available: bool, detail: &str) -> Line<'static> {
     let (mark, color) = if checked {
         ("✓", MINT)
     } else {
@@ -30,6 +40,11 @@ fn checkbox(width: u16, name: &str, checked: bool, available: bool) -> Line<'sta
         Span::styled(format!(" {mark} "), fg(color)),
         Span::styled(name, fg(if checked { TEXT } else { MUTED })),
     ]);
+    let space = usize::from(width).saturating_sub(line.width() + status.width() + 2);
+    if !detail.is_empty() && space >= detail.width() + 2 + usize::from(!available) {
+        let gap = " ".repeat(space - detail.width() - usize::from(!available));
+        line.push_span(Span::styled(format!("{gap}{detail}"), fg(MUTED)));
+    }
     if !available {
         let gap = " ".repeat(usize::from(width).saturating_sub(line.width() + status.width() + 2));
         line.push_span(Span::raw(gap));
@@ -53,31 +68,65 @@ impl Popup {
                 name,
                 catalog.snapshot.enabled_mods.contains(name),
                 true,
+                "",
             )
         });
     }
 
-    pub(super) fn layout_models(&mut self, input: Rect, catalog: &Catalog) {
+    fn group_models(&mut self, catalog: &Catalog) {
         self.visible.clear();
-        let mut previous = None;
-        let mut width = 30;
+        let mut groups = BTreeMap::new();
         for (index, model) in catalog.snapshot.models.iter().enumerate() {
-            let source = model.id.source.as_str();
-            if previous != Some(source) {
-                self.visible.push(Row {
-                    index,
-                    heading: true,
-                });
-                width = width.max(source.width() + 6);
-                previous = Some(source);
+            groups
+                .entry(&model.provider)
+                .or_insert_with(Vec::new)
+                .push(index);
+        }
+        for indices in groups.into_values() {
+            self.visible.push(Row {
+                index: indices[0],
+                heading: true,
+            });
+            self.visible.extend(indices.into_iter().map(Row::item));
+        }
+    }
+
+    pub fn refresh_models(&mut self, previous: &Catalog, catalog: &Catalog) {
+        if !matches!(self.kind, Dialog::Models) {
+            return;
+        }
+        let selected = self
+            .visible
+            .get(self.list.selected)
+            .and_then(|row| previous.snapshot.models.get(row.index));
+        self.group_models(catalog);
+        if let Some(selected) = selected
+            && let Some(index) = self.visible.iter().position(|row| {
+                !row.heading && catalog.snapshot.models[row.index].id == selected.id
+            })
+        {
+            self.list.update(self.visible.len(), self.body.height);
+            self.list.select(index);
+        }
+    }
+
+    pub(super) fn layout_models(&mut self, input: Rect, catalog: &Catalog) {
+        if self.visible.is_empty() {
+            self.group_models(catalog);
+        }
+        let mut width = 30;
+        for row in &self.visible {
+            let model = &catalog.snapshot.models[row.index];
+            if row.heading {
+                width = width.max(provider_label(&model.provider).width() + 6);
+                continue;
             }
-            self.visible.push(Row::item(index));
             let status = if model.available {
                 0
             } else {
-                UNAVAILABLE.width()
+                UNAVAILABLE.width() + 1
             };
-            width = width.max(model.id.name.width() + 10 + status);
+            width = width.max(model.id.name.width() + model.id.source.width() + 12 + status);
         }
         let bottom = input.y.saturating_sub(1);
         let height = (self.visible.len() + 2).clamp(4, 18) as u16;
@@ -100,10 +149,19 @@ impl Popup {
             let row = &self.visible[i];
             let model = &catalog.snapshot.models[row.index];
             if row.heading {
-                let label = fit(&model.id.source, usize::from(area.width.saturating_sub(2)));
+                let label = fit(
+                    provider_label(&model.provider),
+                    usize::from(area.width.saturating_sub(2)),
+                );
                 Line::styled(label, fg(SKY).bold())
             } else {
-                checkbox(area.width, &model.id.name, model.enabled, model.available)
+                checkbox(
+                    area.width,
+                    &model.id.name,
+                    model.enabled,
+                    model.available,
+                    &model.id.source,
+                )
             }
         });
     }
@@ -142,7 +200,13 @@ impl Popup {
             } else {
                 format!("{}/{}", model.id.source, model.id.name)
             };
-            checkbox(area.width, &name, model.enabled, model.available)
+            checkbox(
+                area.width,
+                &name,
+                model.enabled,
+                model.available,
+                provider_label(&model.provider),
+            )
         });
         if height == 0 {
             return;

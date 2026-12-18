@@ -1,11 +1,12 @@
 use super::*;
 
-fn model(source: &str, name: &str, enabled: bool) -> ModelInfo {
+fn model(source: &str, provider: &str, name: &str, enabled: bool) -> ModelInfo {
     ModelInfo {
         id: ModelId {
             source: source.into(),
             name: name.into(),
         },
+        provider: provider.into(),
         description: String::new(),
         adapter: AdapterType::OpenAICompletion,
         context_window: None,
@@ -18,9 +19,9 @@ fn model(source: &str, name: &str, enabled: bool) -> ModelInfo {
 fn catalog(second: bool) -> Catalog {
     let mut catalog = Catalog::default();
     catalog.snapshot.models = vec![
-        model("mod_a", "chat", true),
-        model("mod_a", "small", false),
-        model("mod_b", "chat", second),
+        model("mod_a", "deepseek", "chat", true),
+        model("mod_a", "deepseek", "small", false),
+        model("mod_b", "openai", "chat", second),
     ];
     catalog
 }
@@ -42,12 +43,12 @@ fn model_drawer_groups_choices_above_the_prompt_without_changing_the_draft() {
     let body = popup.body;
     for (row, expected) in body
         .rows()
-        .zip(["mod_a", "✓ chat", "○ small", "mod_b", "○ chat"])
+        .zip(["DeepSeek", "✓ chat", "○ small", "OpenAI", "○ chat"])
     {
         assert!(line(&frame, row.y).contains(expected));
     }
     assert_eq!(mouse(&mut app, DOWN, body.x, body.y), Action::None);
-    let second = Resource::Model(model("mod_b", "chat", false).id);
+    let second = Resource::Model(model("mod_b", "openai", "chat", false).id);
     assert_eq!(
         mouse(&mut app, DOWN, body.x + 2, body.y + 4),
         Action::Request(Request::SetEnabled(second.clone(), true))
@@ -89,16 +90,16 @@ fn model_drawer_scrolls_across_groups_and_works_in_short_terminals() {
     assert!((0..frame.area.height).any(|y| line(&frame, y).contains("No models")));
     key(&mut app, KeyCode::Esc);
     app.catalog.snapshot.models = (0..25)
-        .map(|i| model(&format!("mod{i:02}"), "chat", true))
+        .map(|i| model(&format!("mod{i:02}"), &format!("host{i:02}"), "chat", true))
         .collect();
     key(&mut app, KeyCode::F(8));
     draw(&mut app, 40, 15);
     key(&mut app, KeyCode::End);
     let frame = draw(&mut app, 40, 15);
     let body = app.popup.as_ref().unwrap().body;
-    assert!(line(&frame, body.bottom() - 2).contains("mod24"));
+    assert!(line(&frame, body.bottom() - 2).contains("host24"));
     let expected = Action::Request(Request::SetEnabled(
-        Resource::Model(model("mod24", "chat", true).id),
+        Resource::Model(model("mod24", "host24", "chat", true).id),
         false,
     ));
     assert_eq!(
@@ -112,8 +113,65 @@ fn model_drawer_scrolls_across_groups_and_works_in_short_terminals() {
     key(&mut app, KeyCode::Home);
     let frame = draw(&mut app, 20, 6);
     let body = app.popup.as_ref().unwrap().body;
-    assert!(line(&frame, body.y).contains("mod00"));
+    assert!(line(&frame, body.y).contains("host00"));
     assert!(line(&frame, body.y + 1).contains("✓ chat"));
     key(&mut app, KeyCode::F(8));
     assert!(app.popup.is_none());
+}
+
+#[test]
+fn drawer_matches_provider_ids_across_mods_and_tracks_the_selected_model_on_reload() {
+    let mut app = App::default();
+    let mut catalog = Catalog::default();
+    catalog.snapshot.models = vec![
+        model("quickstart", "huawei_maas", "chat", true),
+        model("quickstart", "deepseek", "other", true),
+        model("custom", "huawei_maas", "chat", false),
+        model("openai", "", "unspecified", true),
+    ];
+    app.update(Update::Resources(catalog, Refresh::Sync));
+    key(&mut app, KeyCode::F(8));
+    let frame = draw(&mut app, 86, 24);
+    let body = app.popup.as_ref().unwrap().body;
+    let heading = |label: &str| {
+        body.rows()
+            .find(|r| line(&frame, r.y).contains(label))
+            .unwrap()
+            .y
+    };
+    assert!(line(&frame, heading("DeepSeek") + 1).contains("✓ other"));
+    assert!(line(&frame, heading("Unspecified") + 1).contains("✓ unspecified"));
+    let group = heading("Huawei MaaS");
+    for (y, name, source) in [
+        (group + 1, "✓ chat", "quickstart"),
+        (group + 2, "○ chat", "custom"),
+    ] {
+        let row = line(&frame, y);
+        assert!(row.contains(name) && row.contains(source), "{row}");
+    }
+    let target = Resource::Model(model("custom", "huawei_maas", "chat", false).id);
+    assert_eq!(
+        mouse(&mut app, DOWN, body.x + 2, group + 2),
+        Action::Request(Request::SetEnabled(target.clone(), true))
+    );
+
+    let mut refreshed = Catalog::default();
+    refreshed.snapshot.models = vec![
+        model("custom", "openai", "chat", true),
+        model("quickstart", "huawei_maas", "chat", true),
+    ];
+    app.update(Update::Resources(refreshed, Refresh::Reload));
+    let frame = draw(&mut app, 86, 24);
+    let body = app.popup.as_ref().unwrap().body;
+    let row = body
+        .rows()
+        .find(|r| line(&frame, r.y).contains("OpenAI"))
+        .unwrap()
+        .y
+        + 1;
+    assert!(line(&frame, row).contains("custom"));
+    assert_eq!(
+        key(&mut app, KeyCode::Enter),
+        Action::Request(Request::SetEnabled(target, false))
+    );
 }

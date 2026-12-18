@@ -1,8 +1,8 @@
+use super::REASONS;
 use super::command::Command;
 use super::scroll::Scroll;
 use super::text::{Document, clean};
 use super::theme::{TEXT, fg};
-use super::{REASONS, Reason};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -58,9 +58,9 @@ impl Editor {
             if command == Command::Efforts {
                 return REASONS
                     .iter()
-                    .enumerate()
-                    .filter(|(_, label)| label.starts_with(&prefix))
-                    .map(|(index, _)| Command::SetReason(Reason(index)))
+                    .copied()
+                    .filter(|level| level.label().starts_with(&prefix))
+                    .map(Command::SetReason)
                     .collect();
             }
             return LEVELS

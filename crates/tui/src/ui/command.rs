@@ -12,7 +12,7 @@ use tracing::level_filters::LevelFilter;
 #[strum(serialize_all = "lowercase", prefix = "/")]
 pub enum Command {
     Help,
-    Init,
+    Login,
     Mods,
     Models,
     Efforts,
@@ -34,7 +34,7 @@ pub enum Command {
 impl Command {
     pub const MAIN: &'static [Self] = &[
         Self::Help,
-        Self::Init,
+        Self::Login,
         Self::Mods,
         Self::Models,
         Self::Efforts,
@@ -63,7 +63,7 @@ impl Command {
     pub fn description(self, popup: bool) -> (&'static str, &'static str) {
         match self {
             Self::Help => ("Show help", "F1"),
-            Self::Init => ("Set up a model", ""),
+            Self::Login => ("Add a model", ""),
             Self::Mods => ("Manage Mods", "F2"),
             Self::Models => ("Select models", "F8"),
             Self::Efforts => ("Set effort", "Shift+Tab"),
@@ -130,20 +130,35 @@ impl App {
         }
     }
 
+    pub(super) fn resume_draft_if_unmatched(&mut self) {
+        if self.draft.is_none()
+            || self.editor.chosen().is_some()
+            || self.editor.argument().is_some()
+        {
+            return;
+        }
+        let text = mem::take(&mut self.editor.value);
+        self.restore_draft();
+        if !text.is_empty() {
+            self.popup = None;
+            self.editor.insert(&text);
+        }
+    }
+
     fn popup_commands(popup: &Popup) -> Vec<Command> {
         use Command::*;
         let mut commands = vec![Close];
         if let Dialog::Node(_) = popup.kind {
             commands.extend([Context, Cancel]);
         }
-        commands.extend([Help, Init, Mods, Logs, Sidebar, Quit]);
+        commands.extend([Help, Login, Mods, Logs, Sidebar, Quit]);
         commands
     }
 
     pub(super) fn execute(&mut self, command: Command) -> Action {
         match command {
             Command::Help => self.open(Dialog::Help),
-            Command::Init => self.start_init(),
+            Command::Login => self.start_login(),
             Command::Mods => self.open(Dialog::Manage),
             Command::Models => {
                 if matches!(self.popup.as_ref().map(|p| &p.kind), Some(Dialog::Models)) {
