@@ -1,19 +1,17 @@
-# windai 仓库约定
+# windai repository conventions
 
-本文件对本仓库内的所有 agent 生效。
+These conventions apply to all agents working in this repository.
 
-## 文档写作要求
+## Documentation guidelines
 
-- 面向未来开发者，使用规范文体。不使用口语化表述
-- 引用同一文档内的章节使用**具名引用**，不使用编号引用
-- 概念在首次使用处就地定义，不依赖读者已读过其他文档
+- Write for future developers. Use formal language and avoid colloquial expressions.
+- Refer to sections within the same document **by name**. Do not use section numbers for cross-references.
+- Define each concept where it first appears. Do not assume readers have read other documents.
 
-## 文档
+## Live agent requests
 
-- `.env` 包含真实的提供商信息，可用于真实agent请求
+The repository's `.env` file contains provider settings that agents may use for live requests.
 
-以下文档仅供参考，并不是契约，任何对架构的设计思路和代码修改都不能被这些文档束缚
+## Design reference
 
-可参考设计文档：
-
-- `docs/agent.md`
+[Session execution and recovery](docs/agent.md) provides background on the current design. Its contents are nonbinding and must not constrain architectural decisions or code changes.

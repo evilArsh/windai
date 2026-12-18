@@ -1,37 +1,47 @@
-# agent crate：会话执行与恢复
+# Session execution and recovery in the `agent` crate
 
-`agent` 在 Tokio 中运行多轮模型会话。一次会话对应一棵 `Tree`，根节点承载主对话，调用计划中的每个 `Step::Spawn` 创建一个子节点（`Node`）。**轮次**（turn）表示模型节点处理一项用户任务的过程，从一条用户消息开始，到最终助手回复或中止时结束。模型可在一轮内多次调用外部工具或其他模型，每批调用结束后可接收追加的用户输入。每次派发的模型请求或工具调用称为**作业**（job），由 `JobId` 标识。
+The `agent` crate runs multi-turn conversations on Tokio. Each session owns a `Tree` of execution nodes. The root node runs the main conversation. Each `Step::Spawn` in a model's call plan creates a child `Node` that runs another model or an external tool.
 
-## 架构与数据流
+A **turn** is one task on a node. A model turn usually begins with a user message and ends with a final assistant reply or cancellation. A **job** is one dispatched model request or tool invocation. A single model turn can span several jobs as the model requests tools, receives results, and processes additional input.
+
+## Architecture and data flow
+
+The `Agent` event loop serializes changes to the tree. An `Event` is an input to the state machine, such as a queued task, an approval, or a job completion. `Tree::reduce` applies the event, broadcasts observable entries called `Context` records, and returns instructions called `Effect` values.
 
 ```mermaid
-flowchart LR
-    client["调用方 / 界面"] -->|AgentHandle 命令| queue["Command 通道"]
-    queue --> loopAgent["Agent 事件循环"]
-    loopAgent -->|reduce| tree["Tree / Node"]
-    tree -->|Context 广播| client
-    tree -->|Effect| loopAgent
-    loopAgent -->|Record| logFile["Log / 会话 JSONL"]
-    loopAgent -->|构造作业| router["Router"]
-    loopAgent -->|派发或取消| jobs["JobDispatcher"]
-    jobs --> model["ModelJob / ai 适配器"]
-    jobs --> tool["ToolCallJob / ToolHost"]
-    model -->|增量、完成、失败| queue
-    tool -->|增量、完成、失败| queue
+flowchart TD
+    client["Client"] -->|AgentHandle| queue["Command channel"]
+    queue --> loopAgent["Agent event loop"]
+    loopAgent -->|Event| tree["Tree"]
+    tree -->|Context| client
+    tree -->|Effects| loopAgent
+    loopAgent -->|Record| logFile["Session log"]
+    loopAgent -->|Build job| router["Router"]
+    loopAgent -->|Dispatch or stop| jobs["JobDispatcher"]
+    jobs --> model["ModelJob"]
+    jobs --> tool["ToolCallJob"]
+    model -->|Events| queue
+    tool -->|Events| queue
 ```
 
-`Event` 是交给状态机的输入，例如排队、批准调用或作业完成。`Tree::reduce` 串行更新节点并广播 `Context`（供外部观察的条目），返回 `Effect`（由事件循环执行的指令）。三种指令分别负责启动作业 `Launch`、停止作业 `Stop` 和写入记录 `Record`。作业构造失败时，事件循环将错误直接交给状态机。异步作业通过命令通道返回结果。模型作业完成时，实际使用的模型标识和适配器类型随助手消息一起写入日志。[事件与指令](../crates/agent/src/tree/event.rs) · [事件循环](../crates/agent/src/handler.rs) · [状态机](../crates/agent/src/tree/reduce.rs)
+The loop handles three effects. `Launch` asks the router to build a job and the dispatcher to run it. `Stop` cancels a specific job. `Record` appends an entry to the session log. If job construction fails, the loop passes the failure directly to the state machine. Running jobs send deltas, completions, and failures through the command channel.
 
-## 接入一个会话
+See [events and effects](../crates/agent/src/tree/event.rs), the [event loop](../crates/agent/src/handler.rs), and the [state machine](../crates/agent/src/tree/reduce.rs).
 
-以 `Router::model(Model)` 注册可用模型，以 `Router::tool_host(Arc<dyn ToolHost>)` 注册外部工具。`AgentOptions` 携带路由器、会话文件路径 `session` 和关闭令牌 `cancel`。`Agent::new` 同步读取历史、恢复树并打开追加写入端，返回执行器及可克隆的 `AgentHandle`；`Agent::start` 还会在当前 Tokio 运行时派发事件循环。下面的接入方式允许调用方先订阅，再开始执行，并在关闭时等待事件循环收尾。
+## Opening a session
+
+Register models with `Router::model` and external tool hosts with `Router::tool_host`. A tool host implements `ToolHost` to list and execute tools. `Router::with_defaults()` includes the [built-in node tools](../crates/agent/src/tools/nodes.rs). Pass the router, the session file path (`session`), and a cancellation token (`cancel`) in `AgentOptions`.
+
+`Agent::new` synchronously reads the log, restores the tree, opens the log for appends, and returns the agent and a cloneable `AgentHandle`. Subscribe before spawning the loop to receive the first live events. Keep the join handle to wait for shutdown.
 
 ```rust
 use agent::context::Context;
 use agent::handler::{Agent, AgentHandle, AgentOptions};
 use tokio::{sync::broadcast, task::JoinHandle};
 
-fn open_session(options: AgentOptions) -> (AgentHandle, broadcast::Receiver<Context>, JoinHandle<()>) {
+fn open_session(
+    options: AgentOptions,
+) -> (AgentHandle, broadcast::Receiver<Context>, JoinHandle<()>) {
     let (agent, handle) = Agent::new(options);
     let events = handle.subscribe();
     let runner = tokio::spawn(agent.run());
@@ -39,106 +49,194 @@ fn open_session(options: AgentOptions) -> (AgentHandle, broadcast::Receiver<Cont
 }
 ```
 
-| 调用方操作 | 接口和可观察行为 |
+`Agent::start(options)` spawns the loop on the current Tokio runtime and returns only the handle. To inspect a saved session before starting it, use `Agent::read_snapshot(path)` and pass the resulting nodes to `Agent::from_nodes`.
+
+### Submitting input and handling approvals
+
+- `enqueue(None, input, config).await` submits a task to the root. The input must be a `Role::User` message with a nonempty content array and no `ToolCallReq` items. The optional `config` map overrides settings for the request that consumes the input.
+- `append_prompt(node, prompt).await` queues a system or user prompt for the next batch of tasks. A prompt alone does not start a request.
+- Both methods fall back to the root for a missing or unknown node ID and create the root if necessary. External tool nodes and nodes waiting for approval ignore both commands.
+- `subscribe()` returns a receiver for future `Context` entries. Use `context.node` to group events by node. `Kind::Message` carries a complete message and `Kind::Phase` reports a transition.
+- On `Kind::Approve { call_id, tool, args, options }`, call `approve(node, call_id).await` or `deny(node, call_id, reason).await` with the **child node ID** from the entry. The request includes the original call name, the proposed input, and the scheduling options. The decision takes effect only if the child is still `Suspended` with the same call ID.
+
+These async commands return once the loop has processed them. Jobs run independently. The command channel holds 1,024 entries and senders wait when it fills. A stopped agent or closed channel yields `CoreError::Closed`. The broadcast channel retains 256 entries. A slow subscriber can receive `RecvError::Lagged` and use `snapshot().await` to refresh its view. The log cannot recover missed streaming deltas or phase changes.
+
+### Inspecting and stopping work
+
+A root in `Done` can still have active background children. Use the [task APIs](../crates/agent/src/handler/tasks.rs) to distinguish completion of a turn from completion of the session's work.
+
+| Operation | Behavior |
 | --- | --- |
-| 提交任务 | `enqueue(None, input, config).await` 发往根节点。`config` 的类型为 `Option<Map<String, Value>>`，仅覆盖消费该输入的请求参数。`input` 必须是内容数组非空的 `Role::User` 消息，且不含 `ToolCallReq`。`enqueue` 和 `append_prompt` 指定不存在的节点 ID 时也回退到根，必要时创建根。工具节点忽略这两种输入。 |
-| 添加提示词 | `append_prompt(node, prompt).await` 接受 System 或 User，与下批用户输入一起处理。仅添加提示词不会启动模型。 |
-| 接收结果 | `subscribe()` 接收订阅后的 `Context`。按 `context.node` 跟踪节点，`Message` 给出完整内容，`Phase` 给出阶段。根节点 `Done` 时，后台子节点可能仍在运行。重新打开会话时可从 `Log::read` 读取已有记录。 |
-| 处理审批 | 收到 `Kind::Approve { call_id, tool, args, options }` 后，使用该条目的节点 ID 和 `call_id` 调用 `approve` 或 `deny`。`tool` 是模型原始调用名，`args` 是待审批的 `params`，`options` 是调度选项。节点须处于 `Suspended` 且调用 ID 匹配。 |
-| 停止 | `cancel(node)` 中止指定的非终态节点及其子树。`shutdown()` 触发会话取消令牌，覆盖仍在运行的后台节点。`is_stopped()` 反映令牌状态；需要确认事件循环处理完关闭与写入时，等待示例中的 `runner`。 |
+| `node(id).await` or `snapshot().await` | Read a clone of one node or all nodes. An unknown ID passed to `node` returns `CoreError::Denied`. |
+| `tasks().await` | Return a `TaskSnapshot` for node, ancestor, and subtree queries. |
+| `wait_background(id, timeout).await` | Wait for a background node to finish. A timeout returns its current task result with `timed_out` set and leaves the job running. |
+| `cancel(id).await` | Abort an active subtree. A terminal target returns `AlreadyFinished` even if a background child is busy. |
+| `cancel_task().await` | Cancel active work across the tree and keep the event loop open for new input. Both cancellation methods return a `CancelReport` with the status and affected IDs. |
+| `shutdown_if_idle().await` | Close the session only if the tree has no busy nodes. Return whether shutdown started. |
+| `shutdown()` | Signal session cancellation, including background work. `is_stopped()` checks the token and command channel. Await `runner` to confirm that the loop has processed shutdown and waited for its jobs. |
 
-提交输入、追加提示词和处理审批时，句柄等待事件循环处理对应命令后返回。模型与工具在独立的异步作业中运行。命令通道容量为 1024，队列满时异步发送等待。接收端已关闭时返回 `CoreError::Closed`。广播保留 256 条记录，订阅者落后可能收到 `Lagged`。文件只保存持久化类别，无法补播遗漏的流式片段或阶段通知。[句柄与容量定义](../crates/agent/src/handler.rs) · [运行与订阅示例](../crates/agent/tests/llm_flow.rs)
+## Node lifecycle
 
-## 节点生命周期
+A node's [phase](../crates/agent/src/tree/phase.rs) describes the current turn. `Suspended` means the node needs a decision before it can start. `Awaiting` means a model has issued a call plan and must account for its synchronous calls before continuing.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Idle : 创建节点
-    Idle --> Suspended : 调用等待审批
-    Idle --> Running : 输入就绪，无需审批
-    Suspended --> Running : 批准
-    Suspended --> Done : 拒绝并生成结果
-    Running --> Awaiting : 模型发出调用计划
-    Awaiting --> Running : 同步子节点均已终止，模型续跑
-    Running --> Done : 最终回答或内部失败
-    Idle --> Aborted : 取消
-    Running --> Aborted : 取消
-    Awaiting --> Aborted : 取消
-    Suspended --> Aborted : 取消
-    Done --> Running : 模型节点收到新任务
-    Aborted --> Running : 模型节点收到新任务
+    [*] --> Idle
+    Idle --> Suspended : Approval required
+    Idle --> Running : Input ready
+    Suspended --> Running : Approved
+    Suspended --> Done : Denied or failed
+    Running --> Awaiting : Calls
+    Awaiting --> Running : Resume
+    Running --> Done : Reply or failure
+    Idle --> Aborted : Shutdown
+    Running --> Aborted : Cancel
+    Awaiting --> Aborted : Cancel
+    Suspended --> Aborted : Cancel
+    Done --> Running : New turn
+    Aborted --> Running : New turn
 ```
 
-- **执行身份。** `NodeId` 标识会话中的节点，`TurnId` 标识该节点的一轮任务，`call_id` 标识模型发出的工具请求。`Node::turn()` 返回当前轮次 `Turn`，其中 `id()` 返回本轮标识，`by()` 返回派发该任务的父节点轮次标识。独立任务没有派发来源。`Context.id` 只标识单条记录。节点在首次派发或等待审批前取得首个 `turn_id`，因此提示词、审批、阶段变化、增量和故障均可标明所属轮次。作业的完成事件、增量及带作业 ID 的失败事件仅在节点仍为 `Running` 且 `JobId` 匹配时生效。
-- **输入与历史。** `Node.pending` 保存待消费的任务和提示词，`Node.contexts` 保存节点历史。`Contexts::entries` 提供前端展示所需的记录，`Contexts::messages` 从同一份历史生成模型请求所需的消息。System 提示词作为 `Kind::Prompt` 单独进入历史。User 提示词作为 `Kind::PromptUpdate` 记录，其内容与排队输入合成一条 `Message(User)`。回放时从合成消息恢复用户输入。模型请求持有 `Arc<Contexts>` 快照，节点后续写入通过 `Arc::make_mut` 处理。
-- **续跑条件。** 父节点以 `StopReason::ToolCalls` 记录助手的调用消息，进入 `Awaiting`。状态机检查子节点的派发来源、执行模式和阶段。当前轮次的同步子节点全部结束后，父节点再次请求模型，称为**续跑**。等待审批的同步调用仍会阻塞续跑。后台调用以及已重新接收独立任务的子节点不阻塞父节点。
-- **排队输入。** 续跑前，状态机先写入全部工具结果，再将排队任务按到达顺序合为一条 User 消息，沿用当前 `turn_id` 和 `by_turn`。只有提示词时，提示词保留至下批任务。模型直接返回最终回答时，排队任务开启新轮次。
-- **终态与空闲。** `Done` 表示该轮已产出结果，内部错误也可产生 `Done`。`Aborted` 表示中止或恢复时缺少完整收尾。`Tree::is_quiescent()` 检查所有节点的阶段。任一节点处于 `Running`、`Awaiting` 或 `Suspended` 时，树仍处于活动状态。
-- **节点快照。** 工具读取的节点仅含 `node_id`、`children`、`spawn`、`phase`、`background` 和 `created_at`。`spawn` 包含工具名、调用类型、调用标识和调度选项。`created_at` 是节点创建时的 Unix 毫秒时间戳，回放时取自创建记录的 `at`。
+`Done` and `Aborted` are terminal for the turn. Check `Node::outcome()` to distinguish success, failure, denial, and cancellation. `Tree::is_quiescent()` returns true when no node is `Running`, `Awaiting`, or `Suspended`.
 
-[节点与输入](../crates/agent/src/tree/node.rs) · [树与节点查询](../crates/agent/src/tree.rs) · [阶段定义](../crates/agent/src/tree/phase.rs)
+### Identifiers and history
 
-## 模型、工具与调用计划
+| Identifier | Scope |
+| --- | --- |
+| `NodeId` | One node in the session tree. |
+| `TurnId` | One task on a node. `Node::turn().id()` identifies the current turn. `Node::turn().by()` identifies the parent turn that dispatched it, if any. |
+| `call_id` | One call in a model response. The corresponding tool result carries the same ID. |
+| `JobId` | One dispatch. The tree accepts deltas, completions, and job-specific failures only while the node is `Running` with that job ID. |
+| `Context.id` | One entry, including a prompt, approval request, phase change, delta, message, or fault. |
 
-`Router` 把每个模型和每件外部工具映射为 `ToolId { host_source, source, server_name, tool_name }`，再用 `_m_` 连接四段形成模型可见的声明名。模型固定登记为 `agent + 模型来源 + model + 模型名`，例如 `agent_m_demo_m_model_m_chat`；宿主来源 `agent` 为保留值。各段只允许 ASCII 字母、数字、下划线和连字符；声明名中的 `.` 会转义为 `_d_`（`gpt-6.2` 声明为 `gpt-6_d_2`），解析时还原。完整声明名最长 64 字节；超长时前三个段共享一个 10 位十六进制别名，仍超限则跳过该声明。段内含 `_m_`、非法字符或无法唯一分段的声明会被跳过并告警。同一来源下的重复模型名、重复宿主来源或宿主占用 `agent` 会触发 `ToolNameConflict`。根节点首次选型或已选模型不可用时，路由器从具备密钥的语言模型中随机选择一个。没有可用语言模型时，候选范围扩大到其他模型。模型子调用使用调用名指定的模型。[声明与命名](../crates/agent/src/tools.rs) · [名称编码](../crates/agent/src/router/names.rs) · [注册与选型](../crates/agent/src/router.rs)
+The [tree](../crates/agent/src/tree.rs) assigns the first turn ID when it creates a node, before approval or dispatch. A [node](../crates/agent/src/tree/node.rs) holds pending tasks and prompts separately from its ordered history (`Contexts`). Jobs share an `Arc<Contexts>` snapshot. Subsequent writes use `Arc::make_mut` to preserve the snapshot.
 
-外部宿主通过 `ToolHost` 提供来源、工具列表和调用接口。`ToolRequest` 保存工具地址的后三段及业务参数。`CallCtx` 提供节点、调用标识、取消令牌、截止时间和扩展数据。工具声明包含业务参数的 JSON Schema 和支持的调度选项。模型以 JSON 字符串传递 `call_arguments`。下例为支持同步执行与审批的命令工具调用。
+`Contexts::entries()` exposes the stored history. `turn(id)` selects the range from the first through the last message of a turn, excluding leading system prompts. `tool_request(id, call_id)` finds the assistant message that requested a call. `last_message()` returns the latest message, while `Node::turn_output()` returns only the current turn's terminal assistant reply.
+
+[Serialized nodes](../crates/agent/src/tree/report.rs) expose `node_id`, `children`, `phase`, `background`, and `created_at`. The creation time is a Unix timestamp in milliseconds, restored from the `Spawn` entry's `at` field.
+
+### Queued input and continuation
+
+When a model requests calls, the parent records the assistant message with `StopReason::ToolCalls` and enters `Awaiting`. It can send another model request in the same turn once every synchronous child dispatched by that turn has finished. A synchronous child waiting for approval blocks this **continuation**. Background children and children that have moved on to independent turns do not block it.
+
+Before continuing, the parent records the tool results and combines queued tasks in arrival order into one user message. The turn keeps its `turn_id` and `by_turn`. If the model gives a final answer instead of requesting calls, queued tasks start a new turn.
+
+System prompts enter history as `Kind::Prompt`. The agent records user prompts as `Kind::PromptUpdate` and prepends their content to the combined user message. Prompts remain pending until a task arrives. With `Agent::with_source`, a `TaskSource` also supplies the current router and can prepare a full system prompt or a user-level update from history.
+
+## Models, tools, and call plans
+
+### Routing and naming
+
+The [router](../crates/agent/src/router.rs) identifies each model and external tool with a [`ToolId`](../crates/agent/src/tools.rs) composed of `host_source`, `source`, `server_name`, and `tool_name`, in that order. Models use the reserved host `agent` and the server `model`. For example, the model `chat` from `demo` has the full name `agent_m_demo_m_model_m_chat`.
+
+The router escapes each period as `_d_` and joins the parts with `_m_`. For example, `gpt-6.2` becomes `gpt-6_d_2`. Each escaped part must be nonempty and contain only ASCII letters, digits, underscores, or hyphens. Decoding must reproduce the original four parts. The router rejects invalid model addresses at registration and skips invalid or duplicate tool declarations. Duplicate model names within a source, duplicate host sources, and hosts claiming `agent` produce `ToolNameConflict`.
+
+[Names exposed to the model](../crates/agent/src/router/names.rs) are limited to 64 bytes. For longer names, the router replaces the first three parts with a shared 16-digit hexadecimal alias. If the name still exceeds the limit, the router adds a second alias for the full name and truncates the escaped tool name. The request retains the mapping to the original `ToolId`.
+
+When the root needs a model or its previous choice becomes unavailable, the router randomly selects a language model with a nonempty API key. If none qualify, it considers all models with a key. A child model call fails if the requested model is unavailable.
+
+### Arguments and validation
+
+At the start of each model job, `Router::prepare_tools` captures the available declarations, input schemas, and supported scheduling options. The same snapshot determines how the agent interprets calls in the response. The model sends `call_arguments` as a JSON string. For a command tool that supports approval, the decoded object could look like this.
 
 ```json
-{"params":{"command":"pwd"},"options":{"mode":"sync","approval":true}}
+{
+  "params": { "command": "pwd" },
+  "options": { "mode": "sync", "approval": true }
+}
 ```
 
-| 参数 | 行为 |
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `params` | Required | External tools accept arguments according to their input schema. Models take a nonempty array of `Content` items. The router preserves audio, files, and images and combines the remaining items into one text block. |
+| `options.mode` | `"sync"` | Use `"background"` to let the parent continue before the child finishes. |
+| `options.fork` | `false` | Inherit history preceding the dispatching turn's first user message. |
+| `options.approval` | `false` | Suspend the model or tool call until the caller approves or denies it. |
+
+`RequestTools::plan` processes `ToolCallReq` items in response order. Each becomes a `Step::Spawn` or `Step::Deny`. An unknown tool, malformed arguments, invalid model input, or an unsupported nondefault option denies that call. [`ToolArg` and `CallOptions`](../crates/agent/src/tools/options.rs) reject unknown fields. The host validates external tool parameters during job preparation.
+
+The tree checks that call IDs are nonblank and unique within the response and that approval steps have the required request and input. A failed plan check fails the node. An individual `Step::Deny` records a fault and a tool response on the parent, allowing the remaining steps to proceed.
+
+### Synchronous and background results
+
+Every entry in a child's first turn carries the dispatching parent turn's ID in `by_turn`. Only that first turn delivers a result to the parent. A new task submitted to a finished model child gets a fresh `turn_id` and clears `by_turn`.
+
+For example, suppose parent turn `t1` makes synchronous call `c1` and the child runs turn `t2`. The following table shows the order of the main records.
+
+| Parent (`turn_id=t1`) | Child (`turn_id=t2`, `by_turn=t1`) |
 | --- | --- |
-| `params` | 必填。外部工具按自身的输入 Schema 校验参数。模型工具接收非空的 `Content` 数组，保留音频、文件和图片，其余内容合并为文本。 |
-| `options.mode` | 缺省为 `sync`，`background` 创建后台子节点。 |
-| `options.fork` | 缺省为 `false`。启用后，子节点继承父节点派发轮次的首条用户消息之前的历史。外部工具可从 `CallCtx` 扩展数据中读取这段历史。 |
-| `options.approval` | 缺省为 `false`。外部工具和模型调用在启用审批时均挂起等待决定。审批条目中的 `tool` 保留模型发出的原始调用名。 |
+| User submits a task. | |
+| Assistant requests `c1`. | |
+| | `Spawn` records the child and its parent. |
+| | Assistant records the child's output. |
+| Tool message returns the result for `c1`. | |
+| Assistant gives the final answer. | |
 
-`Router` 在模型作业启动时用 `prepare_tools` 生成声明快照，`RequestTools::plan` 按助手消息中 `ToolCallReq` 的顺序生成 `Step::Spawn` 或 `Step::Deny`。未知工具、无法解析的 `ToolArg` 或工具未声明的选项会使该次调用生成拒绝步骤；`ToolArg` 也拒绝未知字段。业务参数 Schema 不在计划阶段校验，而在作业执行前进行。`Tree::reduce` 检查调用 ID 是否非空且唯一，并检查需要审批的步骤是否包含对应的调用及输入。校验失败时节点以内部故障收尾。单项拒绝在父历史中写入对应工具响应，其余步骤仍可派发。[计划与参数校验](../crates/agent/src/router.rs) · [计划分派](../crates/agent/src/tree/reduce.rs)
+**Synchronous delivery** requires the parent to be `Awaiting` in the turn identified by `by_turn`. The parent records a tool response under the original `call_id`. A single external `ToolCallRes` retains its JSON value. A model child's output becomes text.
 
-### 同步调用与后台交付
+**Background delivery** immediately gives the parent a tool response containing `node_id`, `call_id`, `"background": true`, and a status of `running` or `suspended`. When the child finishes, the tree converts its output to user text and queues it on the parent as `Pending::Task`. The parent consumes it with other queued input at the next continuation or starts a new turn if it has already finished.
 
-子节点首轮的每条记录均以 `by_turn` 指向父节点发出调用时的 `turn_id`。外部工具节点以及在审批阶段被拒绝或中止的节点也有独立轮次，可在没有自身用户消息的情况下产生终态回复。手动向已结束的模型子节点提交新任务时，节点取得新的 `turn_id` 并清空 `by_turn`。
+### Inherited history
 
-假设父节点在轮次 `t1` 发出调用 `c1`，工具子节点的轮次为 `t2`。下图的横向箭头表示记录顺序。
+With `options.fork` enabled, the child inherits the parent's history up to, but excluding, the first user message of the dispatching turn. The inherited entries include any system prompts immediately preceding that message and retain their original node, entry, and turn IDs. External tools can read this history from `CallCtx` extensions.
 
-```text
-父节点  turn_id=t1              User → Assistant 请求(c1) → Tool 结果(c1) → Assistant 最终回答
-                                         ↓                    ↑
-子节点  turn_id=t2, by_turn=t1          Spawn ─────────→ Assistant 输出
+The parent ID and `by_turn` fix the boundary even if the parent begins another turn before approval. If the identified turn does not start with the parent's own user message, the child inherits nothing. A child denied or cancelled while awaiting approval discards its inherited history.
+
+## Jobs, streaming, and failures
+
+The [job dispatcher](../crates/agent/src/jobs.rs) spawns one Tokio task per job and indexes cancellation tokens by `(NodeId, JobId)`. `Stop` cancels the matching token. Session shutdown signals cancellation, aborts unfinished nodes, and waits for the tracked tasks to exit. The dispatcher does not convert job panics into `Event::Failed`.
+
+### Model requests
+
+A [model job](../crates/agent/src/jobs/model.rs) selects a provider adapter with `ai::adapter_of`. The adapter builds the request body from the model configuration, `Contexts::messages()`, and the tool declarations for this request.
+
+Configuration overrides replace top-level keys. In sessions managed by the [topic source](../crates/topic/src/source.rs), a **topic** groups sessions that share a working directory and settings. A **module** supplies the base model configuration and request rules. Topic settings override the module configuration at registration. The optional `enqueue` map (`Option<Map<String, Value>>`) has the highest priority. When tasks merge, later values win.
+
+The agent passes these per-request overrides through `Effect::Launch`. They apply only to the request consuming that input and are never saved to node history or the log. Continuations and child requests use their own configuration at dispatch.
+
+The router compiles [request rules](../crates/agent/src/rule.rs) from the JSON array in `rule_str` during registration. Invalid rules prevent registration. Rules can read the merged settings through `$ctx.config` and modify the JSON body before transmission. An evaluation error fails the job.
+
+### Streaming and usage
+
+Language models default to streaming. Set `"stream": false` to disable it. After rules run, the job uses `once_stream` only when the JSON body has `"stream": true`. All other requests use `once`.
+
+[`BlockAbsorb`](../crates/agent/src/block.rs) maps provider item indices and content types to stable block indices. It accumulates text, reasoning, audio, and call arguments and merges metadata. The job batches pending changes on a 50 ms timer and flushes remaining changes when the stream ends. `Event::Delta` carries the node ID, job ID, and changes. On success, `Event::Completed` delivers the complete message with the model identity and adapter type. Failure or cancellation can leave visible deltas without a completed model response.
+
+`Message.meta.usage` holds the provider's usage for one request. `Node::latest_model_reply()` returns the node's latest completed model reply, including one that requested tools. It excludes inherited replies. If that reply lacks usage data, the built-in `usage` tool returns `None`.
+
+### External tool jobs
+
+A [tool job](../crates/agent/src/jobs/toolcall.rs) builds a `ToolRequest` from the last three address parts and the arguments. `ToolHost::prepare` validates the request and supplies a timeout. The deadline starts after preparation. `CallCtx` carries the node ID, call ID, cancellation token, deadline, and extensions. `Agent::with_session` makes the topic and session IDs available to tool jobs.
+
+The job consumes the stream from `ToolHost::call(request, ctx)`. It publishes `ToolDelta` batches on a 50 ms timer or when a batch reaches 128 items or 64 KiB of text. `ToolChunk::Finish` supplies the final JSON value for `ToolCallRes`. A timeout or a stream that ends without a result fails the job. On a [job error](../crates/agent/src/error.rs), the tree emits a `Fault` and records an assistant message with `StopReason::Failed`.
+
+## Session logs and recovery
+
+The in-memory tree determines session state. The [session log](../crates/agent/src/log.rs) stores one JSON object per line (JSONL). If opening the file fails, the session continues in memory. A failed append produces a warning. The loop still attempts later writes, and state transitions stand even if a write fails.
+
+| Entries | Persistence and replay |
+| --- | --- |
+| `Spawn` | Stores the parent relationship, creation time, and available routing metadata, call ID, and options. It omits the one-time model input and external tool arguments. |
+| `Message`, `Prompt` | Rebuild the node's message history, including system prompts. |
+| `PromptUpdate`, `Fault` | Remain available through `Log::read`. Replay recovers user prompt content from the combined user message so it appears only once. |
+| `Approve`, `Phase`, `Delta`, `ToolDelta` | Available only to live subscribers. |
+
+`Log::iter` skips blank lines and malformed JSON records. [`fold`](../crates/agent/src/log/fold.rs) rebuilds nodes and their histories, then `Tree::restore` installs the recovered nodes. A child needs a prior parent record, and each node needs its own `Spawn`. A pending approval alone cannot restore a child.
+
+A user message can begin a new turn or add input after tool calls in the same turn. Replay can retain that input even if a tool result was lost. Assistant and tool messages must match the current turn and its origin. External tool nodes and calls that ended during approval can have a terminal reply without a user message of their own.
+
+The [request history](../crates/agent/src/context.rs) treats an assistant call message and the immediately following tool responses on the same node and turn as a batch. Incomplete batches remain visible in `entries()`. To reach the provider through `messages()`, a batch must have nonblank, unique call IDs with exactly one result per call. The agent preserves record order and skips orphan results. Live cancellation records aborted results for outstanding calls. Replay neither fabricates missing results nor reruns tools.
+
+Terminal replies with `End`, `Failed`, or `Denied` restore the node as `Done`. An explicit abort or missing terminal reply restores it as `Aborted`. The root recovers its model from its own latest assistant message carrying a model ID. Pending input and in-flight jobs do not survive restart.
+
+## Verification
+
+Run the default suite from the repository root without provider credentials.
+
+```sh
+cargo test -p agent
 ```
 
-同步交付要求父节点仍处于 `Awaiting` 且当前轮次与子节点的 `by_turn` 一致。子节点以 Assistant 保存自身输出。交付时父节点按原 `call_id` 生成本轮的 Tool 响应，外部工具的单个结果保留 JSON 值，模型子调用的输出转为文本。仅保留派发来源 `by_turn` 的子节点首轮向父节点交付结果。[调用与交付](../crates/agent/src/tree/reduce.rs)
+The [session tests](../crates/agent/tests/session_flow.rs) cover multi-turn execution, approvals, and tool results across restarts. The [record tests](../crates/agent/tests/record.rs) exercise replay and result delivery. The [usage tests](../crates/agent/tests/usage_log.rs) verify that usage stays with the correct model message through delegation and replay.
 
-后台调用同样保留派发来源。父节点立即记录带原 `call_id` 的工具状态响应。后台节点完成后，输出转为用户文本加入父节点的 `Pending::Task`。若父节点即将续跑，该结果随其他排队输入一同进入续跑请求。若父节点已结束，该结果开启新轮次。
-
-### 轮次查询与历史继承
-
-`Contexts` 仅保存按顺序排列的历史条目。查询时，`turn(id)` 定位从首条消息到末条消息的区间，`tool_request(id, call_id)` 定位发出调用的助手消息，`last_message()` 返回最后一条消息记录。`Node::turn_output()` 仅返回当前节点本轮的终态助手消息。
-
-启用 `options.fork` 后，子节点按 `Spawn` 记录中的父节点和 `by_turn` 定位派发轮次，继承父节点有效历史中该轮首条用户消息之前的全部记录，包含紧邻用户消息的 System 提示词。继承的记录保留原节点、记录标识和轮次。后台审批即使延迟至父节点开始下一轮，继承边界也保持不变。若指定轮次缺少父节点自身的用户消息，则跳过继承。
-
-## 作业、流式输出与故障
-
-`JobDispatcher` 为每次派发创建 Tokio 任务，以 `(NodeId, JobId)` 索引取消令牌。`ModelJob` 和 `ToolCallJob` 均通过事件通道交付结果。节点取消时，`Stop` 取消对应令牌；会话关闭时，事件循环先中止剩余节点，再取消调度器中的作业。当前调度器没有将作业 panic 转换为 `Event::Failed` 的处理。[作业调度](../crates/agent/src/jobs.rs)
-
-- **请求配置。** 话题（Topic）为同一工作目录下的会话提供共享配置。注册模型时，话题配置按顶层键覆盖模块（Mod）中的模型配置。`enqueue` 的 `config` 随输入排队，合并多条输入时，同名顶层键以后提交的值为准。状态机将单次覆盖项随 `Effect::Launch` 交给模型作业，优先于话题配置。单次覆盖项不写入节点或日志。续跑和子模型调用使用派发时各自的有效配置。规则仅由 Mod 定义，可通过 `$ctx.config` 读取合并结果。
-- **模型请求。** `ModelJob` 通过 `ai::adapter_of` 选择适配器，将请求历史和 `Router::prepare_tools` 生成的工具声明快照交给适配器构造请求体；同一份快照也用于解析本次回答的调用计划。模型注册时编译 `rule_str` 提供的 JSON 数组规则，并从模型配置构建求值上下文。规则编译失败会阻止模型注册。有效规则在发送前改写 JSON 请求体，执行错误进入作业失败流程。[模型作业](../crates/agent/src/jobs/model.rs) · [请求规则](../crates/agent/src/rule.rs)
-- **流式输出。** 语言模型默认开启流式输出，显式配置 `"stream": false` 可关闭。规则改写后的请求体中 `stream` 为 `true` 时使用 `once_stream`，其余情况使用 `once`。`BlockAbsorb` 按提供商条目索引和内容类型把片段归入稳定的块索引，累积文本、推理、音频或调用参数，并合并元数据。待推送的内容按 50 毫秒间隔批量发送，结束时刷新。`Event::Delta` 仅携带作业标识、节点标识和内容变化。模型作业成功完成后通过 `Event::Completed` 交付完整消息。流失败或取消时丢弃尚未完成的响应。[内容块聚合](../crates/agent/src/block.rs)
-- **用量。** `Message.meta.usage` 保存提供商返回的单次请求用量。`Node::latest_model_reply()` 返回本节点最近一次已完成的模型回复，包含发起工具调用的回复，排除继承的祖先回复。该回复未提供用量时，查询结果为空。[消息与请求历史](../crates/agent/src/context.rs)
-- **工具执行。** `ToolCallJob` 调用 `ToolHost::prepare` 校验请求并取得超时设置。校验完成后开始计时，随后消费 `call(request, ctx)` 返回的流。增量通过 `ToolDelta` 广播给订阅者。最终值封装为 `ToolCallRes` 交付给父节点。作业失败时，状态机发布 `Fault` 并以 `StopReason::Failed` 记录错误消息。[工具作业](../crates/agent/src/jobs/toolcall.rs) · [错误类型](../crates/agent/src/error.rs)
-
-## 会话文件与重启
-
-`Agent` 以内存中的树和节点历史为准，逐条尝试将 `Spawn`、完整消息、提示词和 `Fault` 追加到 JSONL 文件。`Spawn` 保存节点关系、路由、调用标识和选项，省略仅供首次派发使用的模型输入和工具参数。文件打开失败时，会话在内存中继续执行。单条写入失败只产生诊断警告，后续记录仍可写入。写盘结果不参与状态转换。
-
-重启时，`Log::iter` 跳过无法解析的行，`fold` 根据可归属的记录重建节点历史，`Tree::restore` 接收恢复后的节点。缺少创建记录或父节点的分支无法恢复。用户消息可开启新轮次，也可在工具调用后向同一轮次追加输入。即使工具结果未写入，后续的有效输入仍可保留。助手和工具消息须匹配当前轮次及其派发来源。只有工具节点和审批阶段终止的调用允许在本轮用户消息缺失时直接收尾。
-
-一批工具调用由一条助手调用消息和紧随其后的同节点、同轮次工具结果组成。前端可以展示残缺记录。构造模型请求时，只有调用 ID 非空、唯一且与结果一一对应的整批消息才会按记录顺序发送。孤立的工具结果会被跳过。主动取消产生的中止结果按实际记录保留。回放不补写结果，也不重新执行工具。[节点历史](../crates/agent/src/context.rs) · [记录回放](../crates/agent/src/log/fold.rs)
-
-`End`、`Failed`、`Denied` 分别表示成功、失败、拒绝，对应阶段均为 `Done`。明确中止或缺少终态助手回复时恢复为 `Aborted`。根节点从自身最近一条带模型标识的助手消息恢复路由。排队输入和在途作业仅在运行时保留。
-
-## 验证入口
-
-在仓库根目录执行 `cargo test -p agent` 可验证事件循环、记录恢复、工具调用计划与内容块聚合，无需访问模型服务；`session_flow` 覆盖多轮会话、审批和重启后的工具结果。`llm_flow` 和 `llm_jsonl` 是默认忽略的真实提供商用例，需要仓库 `.env` 中的模型配置。前者验证两轮问答、提示词和恢复后的工具结果；后者同时写出广播流与会话文件，可对照哪些记录持久化。[会话流程用例](../crates/agent/tests/session_flow.rs) · [恢复与交付用例](../crates/agent/tests/record.rs) · [真实模型流程](../crates/agent/tests/llm_flow.rs) · [JSONL 对照用例](../crates/agent/tests/llm_jsonl.rs)
+Two tests use live providers configured in the repository's `.env` and are ignored by default. [`llm_flow`](../crates/agent/tests/llm_flow.rs) checks prompts, two turns, and restored tool results. [`llm_jsonl`](../crates/agent/tests/llm_jsonl.rs) writes the broadcast stream and session log separately for comparison.
