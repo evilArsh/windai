@@ -6,8 +6,9 @@ use ::tools::{Tool, ToolCapabilities, ToolHost};
 use ai::{Content, FunctionTool, Model, Tools};
 pub use options::{CallOptions, Mode, ToolArg};
 use schemars::Schema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::fmt;
 use std::sync::{Arc, LazyLock};
 use utils::name::is_name;
 
@@ -40,12 +41,18 @@ fn unescape(part: &str) -> String {
     part.replace(DOT_ESCAPE, ".")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ToolId {
     pub host_source: String,
     pub source: String,
     pub server_name: String,
     pub tool_name: String,
+}
+
+impl fmt::Display for ToolId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.parts().map(escape).join(SEPARATOR))
+    }
 }
 
 impl ToolId {
@@ -60,6 +67,10 @@ impl ToolId {
             server_name: server_name.into(),
             tool_name: tool_name.into(),
         }
+    }
+
+    pub fn is_model(&self) -> bool {
+        self.host_source == MODEL_SOURCE
     }
 
     pub fn from_full_name(name: &str) -> Option<Self> {
@@ -96,11 +107,8 @@ impl ToolId {
     }
 
     pub(crate) fn declared_name(&self) -> Option<String> {
-        let parts: Vec<String> = self.parts().iter().map(|part| escape(part)).collect();
-        let name = parts.join(SEPARATOR);
-        if parts.iter().all(|part| is_name(part))
-            && Self::from_full_name(&name).as_ref() == Some(self)
-        {
+        let name = self.to_string();
+        if Self::from_full_name(&name).as_ref() == Some(self) {
             Some(name)
         } else {
             log::warn!("invalid or ambiguous tool name {self:?}, skipped");

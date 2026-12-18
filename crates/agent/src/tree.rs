@@ -3,14 +3,14 @@ mod node;
 pub mod phase;
 mod reduce;
 mod report;
+mod spawn;
 
 use crate::context::{Context, Kind};
 use crate::handler::TaskSource;
-pub use node::{
-    Node, Outcome, Pending, Plan, Spawn, SpawnInfo, SpawnKind, SpawnTarget, Step, Turn,
-};
+pub use node::{Node, Outcome, Pending, Plan, Step, Turn};
 pub use phase::Phase;
 pub use report::{TaskResult, TaskSnapshot};
+pub use spawn::{Spawn, SpawnInfo};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -109,7 +109,7 @@ impl Tree {
     pub(crate) fn insert_node(
         &mut self,
         parent: Option<NodeId>,
-        spawn: Option<SpawnInfo>,
+        spawn: Option<Arc<SpawnInfo>>,
     ) -> Option<NodeId> {
         let node_id = self
             .nodes

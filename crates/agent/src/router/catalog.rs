@@ -1,4 +1,4 @@
-use super::{MODEL_SOURCE, Router, ToolId};
+use super::{Router, ToolId};
 use ::tools::Capability;
 use ai::{AdapterType, Tools};
 use schemars::JsonSchema;
@@ -88,7 +88,7 @@ impl Router {
                     .map(|registered| registered.model().adapter),
                 id: declared.id,
             };
-            if entry.id.host_source == MODEL_SOURCE {
+            if entry.id.is_model() {
                 catalog.models.push(entry);
             } else {
                 catalog.tools.push(entry);

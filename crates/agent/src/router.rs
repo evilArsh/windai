@@ -5,7 +5,7 @@ pub use catalog::{Catalog, CatalogEntry, CatalogQuery};
 use self::names::ToolNames;
 use super::error::{CoreError, Result};
 use super::jobs::{Job, model::ModelJob, toolcall::ToolCallJob};
-use super::tree::{Plan, Spawn, SpawnInfo, SpawnKind, SpawnTarget, Step};
+use super::tree::{Plan, Spawn, SpawnInfo, Step};
 use crate::context::Contexts;
 use crate::rule::{context_of, rules_of};
 use crate::tools::{self, MODEL_SOURCE, ToolArg, ToolId};
@@ -159,13 +159,13 @@ impl Router {
         request
     }
 
-    pub fn available(&self, tool: &str) -> bool {
-        ToolId::from_full_name(tool)
-            .and_then(|id| self.models.get(&id))
+    pub fn available(&self, tool: &ToolId) -> bool {
+        self.models
+            .get(tool)
             .is_some_and(|model| !model.model().api_key.is_empty())
     }
 
-    pub(crate) fn pick_model_tool(&self) -> Option<String> {
+    pub(crate) fn pick_model_tool(&self) -> Option<ToolId> {
         let mut rng = rand::rng();
         let candidates = self
             .models
@@ -176,7 +176,7 @@ impl Router {
             .filter(|(_, model)| model.model().adapter.is_llm())
             .choose(&mut rng)
             .or_else(|| candidates.choose(&mut rng))
-            .and_then(|(id, _)| id.declared_name())
+            .map(|(id, _)| id.clone())
     }
 
     pub(crate) fn host(&self, source: &str) -> Option<Arc<dyn ToolHost>> {
@@ -188,43 +188,44 @@ impl Router {
         spawn: &SpawnInfo,
         contexts: Arc<Contexts>,
     ) -> Result<Box<dyn Job>> {
-        if !spawn.is_call() && contexts.last_message().is_none() {
-            return Err(CoreError::Denied("input content is empty".into()));
-        }
-        let tool_name = spawn.tool();
-        let id = ToolId::from_full_name(tool_name)
-            .ok_or_else(|| CoreError::Denied(format!("invalid tool address: {tool_name}")))?;
-        match &spawn.kind {
-            SpawnKind::ModelRun { .. } => {
-                let model = self
-                    .models
-                    .get(&id)
-                    .ok_or_else(|| CoreError::Denied(format!("unknown model: {}", spawn.tool)))?;
-                Ok(Box::new(ModelJob::new(
-                    contexts,
-                    Arc::clone(model),
-                    Arc::clone(self),
-                )))
+        let id = &spawn.tool;
+        if id.is_model() {
+            if contexts.last_message().is_none() {
+                return Err(CoreError::Denied("input content is empty".into()));
             }
-            SpawnKind::ToolCall { call_id } => {
-                let host = self
-                    .host(&id.host_source)
-                    .ok_or_else(|| CoreError::Denied(format!("unknown tool: {}", spawn.tool)))?;
-                let (params, history) = contexts.tool_input(call_id).ok_or_else(|| {
-                    CoreError::Denied(format!("missing params for {}", spawn.tool))
-                })?;
-                Ok(Box::new(ToolCallJob::new(
-                    call_id.clone(),
-                    id,
-                    params,
-                    host,
-                    spawn
-                        .options
-                        .fork
-                        .then(|| Arc::new(Contexts::from(history))),
-                )))
-            }
+            let model = self
+                .models
+                .get(id)
+                .ok_or_else(|| CoreError::Denied(format!("unknown model: {id}")))?;
+            return Ok(Box::new(ModelJob::new(
+                contexts,
+                Arc::clone(model),
+                Arc::clone(self),
+            )));
         }
+        let host = self
+            .host(&id.host_source)
+            .ok_or_else(|| CoreError::Denied(format!("unknown tool: {id}")))?;
+        let call_id = spawn
+            .call_id()
+            .ok_or_else(|| CoreError::Denied("missing tool call ID".into()))?;
+        let (params, history) = contexts
+            .entries()
+            .split_last()
+            .and_then(|(entry, history)| {
+                Some((Spawn::tool_params(entry.message_data()?, call_id)?, history))
+            })
+            .ok_or_else(|| CoreError::Denied(format!("missing params for {id}")))?;
+        Ok(Box::new(ToolCallJob::new(
+            call_id.to_owned(),
+            id.clone(),
+            params,
+            host,
+            spawn
+                .options
+                .fork
+                .then(|| Arc::new(Contexts::from(history))),
+        )))
     }
 }
 
@@ -264,60 +265,16 @@ impl RequestTools {
         let arg = ToolArg::parse(arguments)
             .map_err(|error| CoreError::Denied(format!("invalid tool arguments: {error}")))?;
         arg.options.validate(declared.capabilities)?;
-        let address = declared
-            .id
-            .declared_name()
-            .ok_or_else(|| CoreError::Denied(format!("invalid tool address: {tool}")))?;
-        let target = if declared.id.host_source == MODEL_SOURCE {
-            SpawnTarget::ModelRun {
-                call_id: Some(call_id.to_owned()),
-                input: content_input(arg.params)?,
-            }
-        } else {
-            SpawnTarget::ToolCall {
-                call_id: call_id.to_owned(),
-                params: arg.params,
-            }
-        };
-        Ok(Step::Spawn(Spawn {
-            tool: address,
-            options: arg.options,
-            target,
-        }))
+        let spawn = Spawn::new(declared.id.clone(), call_id, arg.params, arg.options)?;
+        Ok(Step::Spawn(spawn))
     }
-}
-
-fn content_input(params: Value) -> Result<Vec<Content>> {
-    let contents: Vec<Content> = serde_json::from_value(params)
-        .map_err(|error| CoreError::Denied(format!("invalid tool params: {error}")))?;
-    if contents.is_empty() {
-        return Err(CoreError::Denied("tool params cannot be empty".into()));
-    }
-    let mut input = Vec::new();
-    let mut texts = Vec::new();
-    let mut text_index = None;
-    for content in contents {
-        match content {
-            Content::Audio { .. } | Content::File { .. } | Content::Image { .. } => {
-                input.push(content)
-            }
-            other => {
-                text_index.get_or_insert(input.len());
-                texts.push(other.to_string());
-            }
-        }
-    }
-    if let Some(index) = text_index {
-        input.insert(index, Content::new_text(texts.join("\n\n")));
-    }
-    Ok(input)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CatalogQuery, Contexts, CoreError, Router, Spawn, SpawnTarget, Step, Tool,
-        ToolCapabilities, ToolHost, ToolId,
+        CatalogQuery, Contexts, CoreError, Router, Spawn, Step, Tool, ToolCapabilities, ToolHost,
+        ToolId,
     };
     use crate::context::{Context, Kind, TurnId};
     use crate::handler::Command;
@@ -335,7 +292,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     fn tool_job(router: &Arc<Router>, spawn: Spawn, mut history: Contexts) -> Box<dyn Job> {
-        let (info, input) = spawn.into_parts();
+        let Spawn { info, input } = spawn;
         assert!(history.push(Context::new(2, TurnId::generate(), Kind::message(input))));
         router.build(&info, Arc::new(history)).unwrap()
     }
@@ -421,18 +378,15 @@ mod tests {
         router
             .model(model("ocr", AdapterType::DeepSeekOcr))
             .expect("register fallback");
-        assert_eq!(
-            router.pick_model_tool().as_deref(),
-            Some("agent_m_demo_m_model_m_ocr")
-        );
+        assert_eq!(router.pick_model_tool(), Some(ToolId::model("demo", "ocr")));
         for name in ["z-chat", "b-chat"] {
             router
                 .model(model(name, AdapterType::OpenAIResponses))
                 .expect("register chat");
         }
         assert!(matches!(
-            router.pick_model_tool().as_deref(),
-            Some("agent_m_demo_m_model_m_z-chat" | "agent_m_demo_m_model_m_b-chat")
+            router.pick_model_tool().unwrap().tool_name.as_str(),
+            "z-chat" | "b-chat"
         ));
     }
 
@@ -443,7 +397,8 @@ mod tests {
         router
             .model(model("gpt-6.2-sol", AdapterType::OpenAICompletion))
             .unwrap();
-        assert_eq!(router.pick_model_tool().as_deref(), Some(declared));
+        let id = ToolId::model("demo", "gpt-6.2-sol");
+        assert_eq!(router.pick_model_tool(), Some(id.clone()));
 
         let request = router.prepare_tools();
         let arguments = json!({ "params": [Content::new_text("hello")] });
@@ -453,7 +408,7 @@ mod tests {
         else {
             panic!("expected a spawn step");
         };
-        assert_eq!(spawn.tool(), declared);
+        assert_eq!(spawn.info.tool, id);
     }
 
     #[test]
@@ -557,7 +512,7 @@ mod tests {
                 .collect()
         };
         for (spawn, source) in calls.into_iter().zip(expected) {
-            let name = spawn.tool().to_owned();
+            let name = spawn.info.tool.tool_name.clone();
             let task = task_context();
             let job = tool_job(&router, spawn, Contexts::default());
             task.cancel.cancel();
@@ -624,10 +579,8 @@ mod tests {
             panic!("expected the first request's tool");
         };
         assert_eq!(
-            spawn.tool(),
+            spawn.info.tool,
             ToolId::new("mcp", &"s".repeat(55), "echoes", "echo")
-                .declared_name()
-                .unwrap()
         );
     }
 
@@ -656,7 +609,7 @@ mod tests {
                 .unwrap();
             assert_eq!(body["model"], json!(name));
         }
-        assert!(!router.available("agent_m_demo_m_model_m_baseline"));
+        assert!(!router.available(&ToolId::model("demo", "baseline")));
     }
 
     #[test]
@@ -695,14 +648,12 @@ mod tests {
         };
         assert_eq!(unknown, "unknown");
         assert_eq!(empty, "empty");
-        let SpawnTarget::ModelRun { input, .. } = &run.target else {
-            panic!("expected model")
-        };
-        assert_eq!(run.call_id(), Some("child"));
-        assert_eq!(run.tool, tool);
-        assert!(run.is_detached() && run.options.fork);
+        assert_eq!(run.info.call_id(), Some("child"));
+        assert_eq!(run.info.tool, ToolId::model("demo", "chat"));
+        assert!(run.info.is_detached() && run.info.options.fork);
+        assert_eq!(run.input.role, Role::User);
         assert_eq!(
-            json!(input),
+            json!(run.input.content),
             json!([image, Content::new_text("first\n\nsecond"), audio, file])
         );
     }
@@ -831,13 +782,18 @@ mod tests {
                 panic!("expected an external tool call for {arguments}");
             };
             assert_eq!(
-                (call.options.fork, call.is_detached(), call.options.approval),
+                (
+                    call.info.options.fork,
+                    call.info.is_detached(),
+                    call.info.options.approval
+                ),
                 flags,
                 "{arguments}"
             );
-            assert_eq!(call.tool, tool);
-            assert_eq!(call.call_id(), Some("c"));
-            assert!(matches!(call.target,SpawnTarget::ToolCall{params:ref v,..} if v == "hello"));
+            assert_eq!(call.info.tool, ToolId::from_full_name(tool).unwrap());
+            assert_eq!(call.info.call_id(), Some("c"));
+            assert_eq!(call.input.role, Role::Tool);
+            assert_eq!(call.params(), Some(json!("hello")));
         }
     }
 
@@ -868,9 +824,8 @@ mod tests {
         let mut contexts = Contexts::default();
         assert!(contexts.push(user));
         assert!(contexts.push(request));
-        let (spawn, _) = spawn.clone().into_parts();
         assert!(matches!(
-            router.build(&spawn, Arc::new(contexts)),
+            router.build(&spawn.info, Arc::new(contexts)),
             Err(CoreError::Denied(reason)) if reason.contains("missing params")
         ));
     }
@@ -933,11 +888,13 @@ mod tests {
             panic!("unexpected plan: {:?}", plan.steps);
         };
         let build = |params: &Value| {
-            let mut input = call.clone();
-            let SpawnTarget::ToolCall { params: stored, .. } = &mut input.target else {
-                panic!("tool")
-            };
-            *stored = params.clone();
+            let input = Spawn::new(
+                call.info.tool.clone(),
+                "c",
+                params.clone(),
+                call.info.options,
+            )
+            .unwrap();
             tool_job(&router, input, Contexts::default())
         };
         let (empty_tx, mut empty_rx) = mpsc::channel(1);
@@ -945,10 +902,7 @@ mod tests {
         assert!(
             matches!(empty_rx.recv().await, Some(Command::Event(Event::Failed { error, .. })) if error.contains("without a result"))
         );
-        let SpawnTarget::ToolCall { params, .. } = &call.target else {
-            panic!("params")
-        };
-        let rejected = build(params);
+        let rejected = tool_job(&router, call.clone(), Contexts::default());
         let malformed = build(&json!(42));
         let accepted = build(&json!(42));
         let removed = build(&json!(42));

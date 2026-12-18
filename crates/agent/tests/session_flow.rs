@@ -2,7 +2,7 @@ use agent::context::{Context, Kind, StopReason, TurnId};
 use agent::handler::{Agent, AgentHandle, AgentOptions, CancelStatus};
 use agent::log::{Log, fold};
 use agent::router::Router;
-use agent::tools::{AgentCaller, SEPARATOR, SessionIdentity};
+use agent::tools::{AgentCaller, SEPARATOR, SessionIdentity, ToolId};
 use agent::tree::{Outcome, Phase, is_busy};
 use ai::{AdapterType, Body, Content, Message, Model, Role, Tools, adapter_of};
 use async_stream::try_stream;
@@ -75,11 +75,15 @@ fn text(role: Role, value: &str) -> Message {
 }
 
 fn router(listener: &TcpListener, stream: bool) -> Router {
+    model_router(listener, stream, "chat")
+}
+
+fn model_router(listener: &TcpListener, stream: bool, name: &str) -> Router {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let mut model = Model::new(
         "demo",
         "test_host",
-        "chat",
+        name,
         "",
         AdapterType::OpenAICompletion,
         url,
@@ -433,10 +437,10 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
         unreachable!()
     };
     assert!(options.approval);
-    assert_eq!(
-        (call_id.as_str(), tool.as_str(), args),
-        ("c7", name, json!(7))
-    );
+    let canonical = ToolId::new("catalog", "demo", CATALOG_SERVER, "lookup");
+    assert!(ToolId::from_full_name(name).is_none());
+    assert_eq!(tool, canonical);
+    assert_eq!((call_id.as_str(), args), ("c7", json!(7)));
     *lookup.schema.lock().unwrap() = schema_for!(u64);
     session
         .handle
@@ -513,8 +517,7 @@ async fn approved_tool_result_reaches_the_next_model_request_and_survives_restar
     let records = Log::read(&path);
     let nodes = fold(records);
     assert_eq!(nodes.len(), 2);
-    let canonical = ["catalog", "demo", CATALOG_SERVER, "lookup"].join(SEPARATOR);
-    assert_eq!(nodes[1].spawn().unwrap().tool(), canonical);
+    assert_eq!(nodes[1].spawn().unwrap().tool, canonical);
     let dispatch = approval.by_turn.as_ref().unwrap();
     assert_ne!(dispatch, nodes[0].turn_id());
     assert_ne!(dispatch, &approval.turn_id);
@@ -797,7 +800,11 @@ async fn cancelled_approval_remains_in_the_next_child_request_after_restart() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");
-    let mut session = Session::open(&path, router(&listener, false));
+    // Escaping the periods forces both the address and the model name to be shortened.
+    let name = "chat.1.2.3.4.5.6.7.8.9.10.11.12";
+    let id = ToolId::model("demo", name);
+    let router = model_router(&listener, false, name);
+    let mut session = Session::open(&path, router.clone());
     session
         .handle
         .enqueue(None, text(Role::User, "history"), None)
@@ -818,20 +825,31 @@ async fn cancelled_approval_remains_in_the_next_child_request_after_restart() {
         .enqueue(None, text(Role::User, "delegate"), None)
         .await
         .unwrap();
-    let (socket, _) = next_request(&listener).await;
-    let call = child_call("pending", json!({"approval":true, "fork":true}));
+    let (socket, request) = next_request(&listener).await;
+    let alias = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .find(|name| ToolId::from_full_name(name).is_none())
+        .unwrap();
+    assert_eq!(alias.len(), 64);
+    let mut call = child_call("pending", json!({"approval":true, "fork":true}));
+    call["function"]["name"] = json!(alias);
     complete(
         socket,
         json!({"role":"assistant", "tool_calls":[call]}),
         "tool_calls",
     )
     .await;
-    let child = session
+    let approval = session
         .until(|e| matches!(e.data, Kind::Approve { .. }))
-        .await
-        .node;
+        .await;
+    assert!(matches!(approval.data, Kind::Approve { tool, .. } if tool == id));
+    let child = approval.node;
     let waiting = session.handle.node(child).await.unwrap();
-    assert!(waiting.job().is_none());
+    assert!(waiting.is_model() && waiting.job().is_none());
+    assert_eq!(waiting.approval().unwrap().info.tool, id);
     assert_eq!(
         waiting.current_turn()[0].message_data(),
         Some(&text(Role::User, "child"))
@@ -841,6 +859,10 @@ async fn cancelled_approval_remains_in_the_next_child_request_after_restart() {
         [child]
     );
     let (socket, parent) = next_request(&listener).await;
+    assert_eq!(
+        parent["messages"][3]["tool_calls"][0]["function"]["name"],
+        alias
+    );
     assert_eq!(parent["messages"][4]["tool_call_id"], "pending");
     complete(
         socket,
@@ -853,13 +875,17 @@ async fn cancelled_approval_remains_in_the_next_child_request_after_restart() {
         .await;
     session.close().await;
 
-    let mut reopened = Session::open(&path, router(&listener, false));
+    let mut reopened = Session::open(&path, router);
+    let restored = reopened.handle.node(child).await.unwrap();
+    assert!(restored.is_model());
+    assert_eq!(restored.spawn().unwrap().tool, id);
     reopened
         .handle
         .enqueue(Some(child), text(Role::User, "new task"), None)
         .await
         .unwrap();
     let (socket, next) = next_request(&listener).await;
+    assert_eq!(next["model"], name);
     assert_eq!(
         next["messages"],
         json!([
@@ -933,8 +959,7 @@ async fn node_tools_observe_trusted_session_pending_background_calls_and_actual_
     assert_eq!(
         json!(child.spawn().unwrap()),
         json!({
-            "tool": "agent_m_demo_m_model_m_chat",
-            "kind": "model_run",
+            "tool": {"host_source":"agent", "source":"demo", "server_name":"model", "tool_name":"chat"},
             "call_id": "later",
             "options": {"mode": "background", "approval": true, "fork": false}
         })
@@ -1065,7 +1090,7 @@ async fn delegated_models_can_read_the_whole_tree_and_only_cancel_descendants() 
         .await
         .unwrap();
     let spawn = node.spawn().unwrap();
-    assert!(spawn.is_call());
+    assert!(!spawn.tool.is_model());
     assert_eq!(spawn.call_id(), Some("own"));
     assert!(json!(spawn).get("params").is_none());
     let branch = tool_reply(&next, "branch");

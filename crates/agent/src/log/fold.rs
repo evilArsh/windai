@@ -39,9 +39,8 @@ pub fn fold(entries: impl IntoIterator<Item = Context>) -> Vec<Node> {
 fn settle(mut node: Node) -> Node {
     if node.parent().is_none()
         && let Some(model) = node.latest_model_reply().and_then(Context::model)
-        && let Some(tool) = ToolId::model(&model.source, &model.name).declared_name()
     {
-        node.set_tool(tool);
+        node.set_tool(ToolId::model(&model.source, &model.name));
     }
     let done = node
         .turn_output()
@@ -55,10 +54,11 @@ fn settle(mut node: Node) -> Node {
 mod tests {
     use super::fold;
     use crate::context::{Context, Kind, ModelId, StopReason, TurnId};
-    use crate::tools::{CallOptions, Mode};
-    use crate::tree::{NodeId, Phase, SpawnInfo, SpawnKind};
+    use crate::tools::{CallOptions, Mode, ToolId};
+    use crate::tree::{NodeId, Phase, SpawnInfo};
     use ai::{Content, Message, Role};
     use serde_json::json;
+    use std::sync::Arc;
 
     fn root(turn: &TurnId) -> Context {
         Context::new(
@@ -81,16 +81,14 @@ mod tests {
             TurnId::generate(),
             Kind::Spawn {
                 parent: Some(parent),
-                data: Some(SpawnInfo {
-                    tool: "model".into(),
+                data: Some(Arc::new(SpawnInfo {
+                    tool: ToolId::model("demo", "model"),
                     options: CallOptions {
                         fork: true,
                         ..Default::default()
                     },
-                    kind: SpawnKind::ModelRun {
-                        call_id: Some(format!("call-{node}")),
-                    },
-                }),
+                    call_id: Some(format!("call-{node}")),
+                })),
             },
         );
         entry.by_turn = Some(turn.clone());
@@ -153,18 +151,14 @@ mod tests {
             approval: true,
         };
         let model = SpawnInfo {
-            tool: "model".into(),
+            tool: ToolId::model("demo", "model"),
             options,
-            kind: SpawnKind::ModelRun {
-                call_id: Some("run".into()),
-            },
+            call_id: Some("run".into()),
         };
         let tool = SpawnInfo {
-            tool: "tool".into(),
+            tool: ToolId::new("mcp", "demo", "test", "tool"),
             options,
-            kind: SpawnKind::ToolCall {
-                call_id: "call".into(),
-            },
+            call_id: Some("call".into()),
         };
         let entries = vec![
             Context::new(
@@ -172,7 +166,7 @@ mod tests {
                 TurnId::generate(),
                 Kind::Spawn {
                     parent: None,
-                    data: Some(model),
+                    data: Some(Arc::new(model)),
                 },
             ),
             Context::new(
@@ -180,7 +174,7 @@ mod tests {
                 TurnId::generate(),
                 Kind::Spawn {
                     parent: Some(1),
-                    data: Some(tool),
+                    data: Some(Arc::new(tool)),
                 },
             ),
         ];
@@ -189,10 +183,10 @@ mod tests {
         let nodes = fold(serde_json::from_str::<Vec<Context>>(&log).unwrap());
         let model = nodes[0].spawn().unwrap();
         let tool = nodes[1].spawn().unwrap();
-        assert!(!model.is_call());
-        assert!(tool.is_call());
+        assert!(model.tool.is_model());
+        assert!(!tool.tool.is_model());
         for (spawn, name, id) in [(model, "model", "run"), (tool, "tool", "call")] {
-            assert_eq!(spawn.tool(), name);
+            assert_eq!(spawn.tool.tool_name, name);
             assert_eq!(spawn.call_id(), Some(id));
             assert!(spawn.is_detached());
         }

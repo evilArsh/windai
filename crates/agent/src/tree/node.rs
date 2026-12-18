@@ -1,8 +1,8 @@
-use super::{JobId, NodeId, Phase};
+use super::{JobId, NodeId, Phase, Spawn, SpawnInfo};
 use crate::context::{Context, Contexts, Kind, StopReason, TurnId};
-use crate::tools::CallOptions;
-use ai::{Content, Message, Role};
-use serde::{Deserialize, Serialize};
+use crate::tools::{CallOptions, ToolId};
+use ai::Message;
+use serde::Serialize;
 use serde_json::{Map, Value};
 use std::fmt;
 use std::mem;
@@ -22,111 +22,9 @@ pub enum Step {
 impl Step {
     pub fn call_id(&self) -> Option<&str> {
         match self {
-            Self::Spawn(spawn) => spawn.call_id(),
+            Self::Spawn(spawn) => spawn.info.call_id(),
             Self::Deny { call_id, .. } => Some(call_id),
         }
-    }
-}
-
-/// A planned call, including its initial input.
-#[derive(Debug, Clone)]
-pub struct Spawn {
-    pub tool: String,
-    pub options: CallOptions,
-    pub target: SpawnTarget,
-}
-
-#[derive(Debug, Clone)]
-pub enum SpawnTarget {
-    ModelRun {
-        call_id: Option<String>,
-        input: Vec<Content>,
-    },
-    ToolCall {
-        call_id: String,
-        params: Value,
-    },
-}
-
-/// Routing metadata retained on the node. The initial message owns the input.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SpawnInfo {
-    pub tool: String,
-    pub options: CallOptions,
-    #[serde(flatten)]
-    pub kind: SpawnKind,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SpawnKind {
-    ModelRun { call_id: Option<String> },
-    ToolCall { call_id: String },
-}
-
-impl SpawnInfo {
-    pub fn tool(&self) -> &str {
-        &self.tool
-    }
-
-    pub fn call_id(&self) -> Option<&str> {
-        match &self.kind {
-            SpawnKind::ModelRun { call_id } => call_id.as_deref(),
-            SpawnKind::ToolCall { call_id } => Some(call_id),
-        }
-    }
-
-    pub fn is_call(&self) -> bool {
-        matches!(self.kind, SpawnKind::ToolCall { .. })
-    }
-
-    pub fn is_detached(&self) -> bool {
-        self.options.mode.is_background()
-    }
-}
-
-impl Spawn {
-    pub(crate) fn into_parts(self) -> (SpawnInfo, Message) {
-        let (kind, message) = match self.target {
-            SpawnTarget::ModelRun { call_id, input } => (
-                SpawnKind::ModelRun { call_id },
-                Message::new(Role::User, input),
-            ),
-            SpawnTarget::ToolCall { call_id, params } => {
-                let request = Content::new_tool_req(&call_id, &self.tool, Some(params.to_string()));
-                (
-                    SpawnKind::ToolCall { call_id },
-                    Message::new(Role::Tool, vec![request]),
-                )
-            }
-        };
-        (
-            SpawnInfo {
-                tool: self.tool,
-                options: self.options,
-                kind,
-            },
-            message,
-        )
-    }
-
-    pub fn tool(&self) -> &str {
-        &self.tool
-    }
-
-    pub fn call_id(&self) -> Option<&str> {
-        match &self.target {
-            SpawnTarget::ModelRun { call_id, .. } => call_id.as_deref(),
-            SpawnTarget::ToolCall { call_id, .. } => Some(call_id),
-        }
-    }
-
-    pub fn is_call(&self) -> bool {
-        matches!(self.target, SpawnTarget::ToolCall { .. })
-    }
-
-    pub fn is_detached(&self) -> bool {
-        self.options.mode.is_background()
     }
 }
 
@@ -176,7 +74,7 @@ pub struct Node {
     children: Vec<NodeId>,
     phase: Phase,
     job: Option<JobId>,
-    spawn: Option<SpawnInfo>,
+    spawn: Option<Arc<SpawnInfo>>,
     created_at: i64,
     turn: Turn,
     pending: Vec<Pending>,
@@ -190,7 +88,10 @@ impl fmt::Display for Node {
             "node #{} [{}] tool={} job={} parent={} detached={} children={} contexts={} pending={} call_id={}",
             self.id,
             self.phase,
-            self.spawn().map(SpawnInfo::tool).unwrap_or("-"),
+            self.spawn()
+                .map(|s| s.tool.to_string())
+                .as_deref()
+                .unwrap_or("-"),
             self.job().unwrap_or(-1),
             self.parent.unwrap_or(-1),
             self.spawn().is_some_and(SpawnInfo::is_detached),
@@ -208,7 +109,7 @@ impl Node {
         parent: Option<NodeId>,
         created_at: i64,
         turn: Turn,
-        spawn: Option<SpawnInfo>,
+        spawn: Option<Arc<SpawnInfo>>,
     ) -> Self {
         Self {
             id,
@@ -309,26 +210,25 @@ impl Node {
     }
 
     pub fn spawn(&self) -> Option<&SpawnInfo> {
-        self.spawn.as_ref()
+        self.spawn.as_deref()
     }
 
-    /// Reconstruct the pending call from the recorded input, excluding prompt updates.
+    pub(super) fn share_spawn(&self) -> Option<Arc<SpawnInfo>> {
+        self.spawn.clone()
+    }
+
+    pub fn is_model(&self) -> bool {
+        self.spawn().is_none_or(|spawn| spawn.tool.is_model())
+    }
+
+    /// The pending call uses the recorded task without any attached prompts.
     pub fn approval(&self) -> Option<Spawn> {
-        let spawn = self.spawn().filter(|_| self.phase.is_suspended())?;
-        let target = match &spawn.kind {
-            SpawnKind::ModelRun { call_id } => SpawnTarget::ModelRun {
-                call_id: call_id.clone(),
-                input: self.last_in_turn()?.message_data()?.content.clone(),
-            },
-            SpawnKind::ToolCall { call_id } => SpawnTarget::ToolCall {
-                call_id: call_id.clone(),
-                params: self.contexts.tool_input(call_id)?.0,
-            },
-        };
+        if !self.phase.is_suspended() {
+            return None;
+        }
         Some(Spawn {
-            tool: spawn.tool.clone(),
-            options: spawn.options,
-            target,
+            info: self.share_spawn()?,
+            input: self.last_in_turn()?.message_data()?.clone(),
         })
     }
 
@@ -365,16 +265,16 @@ impl Node {
         self.job = Some(job);
     }
 
-    pub(crate) fn set_tool(&mut self, tool: String) {
+    pub(crate) fn set_tool(&mut self, tool: ToolId) {
         match &mut self.spawn {
-            Some(spawn) if !spawn.is_call() => spawn.tool = tool,
+            Some(spawn) if spawn.tool.is_model() => Arc::make_mut(spawn).tool = tool,
             Some(_) => (),
             None => {
-                self.spawn = Some(SpawnInfo {
+                self.spawn = Some(Arc::new(SpawnInfo {
                     tool,
                     options: CallOptions::default(),
-                    kind: SpawnKind::ModelRun { call_id: None },
-                })
+                    call_id: None,
+                }))
             }
         }
     }
@@ -389,9 +289,7 @@ impl Node {
             if data.role.is_user() {
                 let same_turn = &context.turn_id == self.turn_id();
                 let origin = if same_turn { self.by_turn() } else { None };
-                if self.spawn().is_some_and(SpawnInfo::is_call)
-                    || context.by_turn.as_ref() != origin
-                {
+                if !self.is_model() || context.by_turn.as_ref() != origin {
                     return;
                 }
                 if !same_turn {
@@ -406,9 +304,7 @@ impl Node {
                 }
                 match self.last_in_turn() {
                     Some(last) if last.is_terminal_reply() => return,
-                    None if !data.role.is_tool()
-                        || !self.spawn().is_some_and(SpawnInfo::is_call) =>
-                    {
+                    None if !data.role.is_tool() || self.is_model() => {
                         return;
                     }
                     _ => {}

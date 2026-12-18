@@ -108,7 +108,7 @@ impl Agent {
             if !self.tree.node(caller.executor).is_some_and(|node| {
                 node.job() == Some(caller.job)
                     && node.parent() == Some(caller.model)
-                    && node.spawn().is_some_and(SpawnInfo::is_call)
+                    && !node.is_model()
             }) {
                 return skipped(CancelStatus::StaleCaller);
             }

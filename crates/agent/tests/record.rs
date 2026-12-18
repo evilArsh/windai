@@ -1,13 +1,15 @@
 use agent::block::BlockDelta;
 use agent::context::{Context, Contexts, Kind, StopReason, TurnId};
 use agent::log::{Log, fold};
-use agent::tools::{CallOptions, Mode};
+use agent::tools::{CallOptions, Mode, ToolId};
 use agent::tree::event::{Effect, Event};
-use agent::tree::{NodeId, Outcome, Phase, Plan, Spawn, SpawnTarget, Step, TaskSnapshot, Tree};
+use agent::tree::{NodeId, Outcome, Phase, Plan, Spawn, Step, TaskSnapshot, Tree};
 use ai::{Content, Message, Role};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Write;
+use std::ptr;
+use std::sync::Arc;
 use tokio::sync::broadcast;
 
 #[test]
@@ -100,7 +102,7 @@ impl Session {
     fn call(&mut self, spawn: Spawn) {
         self.complete(
             1,
-            tool_requests(&[spawn.call_id().unwrap()]),
+            tool_requests(&[spawn.info.call_id().unwrap()]),
             Some(Plan {
                 steps: vec![Step::Spawn(spawn)],
             }),
@@ -148,10 +150,16 @@ impl Session {
     }
 }
 
+fn tool_id() -> ToolId {
+    ToolId::new("local", "demo", "test", "tool")
+}
+
 fn tool(detached: bool, fork: bool) -> Spawn {
-    Spawn {
-        tool: "tool".into(),
-        options: CallOptions {
+    Spawn::new(
+        tool_id(),
+        "call",
+        json!({}),
+        CallOptions {
             mode: if detached {
                 Mode::Background
             } else {
@@ -160,21 +168,68 @@ fn tool(detached: bool, fork: bool) -> Spawn {
             fork,
             ..Default::default()
         },
-        target: SpawnTarget::ToolCall {
-            call_id: "call".into(),
-            params: json!({}),
-        },
-    }
+    )
+    .unwrap()
 }
 
 fn model_call(id: &str, input: &str, options: CallOptions) -> Spawn {
-    Spawn {
-        tool: "model".into(),
+    Spawn::new(
+        ToolId::model("demo", "model"),
+        id,
+        json!([Content::new_text(input)]),
         options,
-        target: SpawnTarget::ModelRun {
-            call_id: Some(id.into()),
-            input: vec![Content::new_text(input)],
-        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn calls_without_approval_share_metadata_across_the_node_log_and_broadcast() {
+    for spawn in [
+        tool(false, false),
+        model_call("call", "task", Default::default()),
+    ] {
+        let mut s = Session::new();
+        s.enqueue("first");
+        let info = Arc::clone(&spawn.info);
+        let effects = s.tree.reduce(Event::Completed {
+            node: 1,
+            job: s.tree.node(1).unwrap().job().unwrap(),
+            result: Kind::message(tool_requests(&["call"])),
+            plan: Some(Plan {
+                steps: vec![Step::Spawn(spawn)],
+            }),
+        });
+        let child = s.tree.node(2).unwrap();
+        assert_eq!(child.phase(), Phase::Running);
+        assert!(ptr::eq(child.spawn().unwrap(), info.as_ref()));
+        let recorded = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Record(Context {
+                    data:
+                        Kind::Spawn {
+                            data: Some(data), ..
+                        },
+                    ..
+                }) => Some(data),
+                _ => None,
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(recorded, &info));
+        let mut received = false;
+        while let Ok(event) = s.events.try_recv() {
+            match event.data {
+                Kind::Spawn {
+                    data: Some(data), ..
+                } => {
+                    assert!(Arc::ptr_eq(&data, &info));
+                    received = true;
+                }
+                Kind::Approve { .. } => panic!("unexpected approval"),
+                _ => {}
+            }
+        }
+        assert!(received);
     }
 }
 
@@ -691,7 +746,7 @@ fn delayed_approval_keeps_the_detached_tools_original_turn() {
     s.enqueue("first");
     let original = s.tree.node(1).unwrap().turn_id().clone();
     let mut spawn = tool(true, false);
-    spawn.options.approval = true;
+    Arc::make_mut(&mut spawn.info).options.approval = true;
     s.call(spawn);
     s.complete(1, text(Role::Assistant, "started"), None);
     s.enqueue("second");
@@ -786,17 +841,18 @@ fn pending_inputs_wait_for_all_tools_including_approvals_and_denials() {
     let steps = calls
         .iter()
         .map(|&id| {
-            Step::Spawn(Spawn {
-                tool: "tool".into(),
-                options: CallOptions {
-                    approval: true,
-                    ..Default::default()
-                },
-                target: SpawnTarget::ToolCall {
-                    call_id: id.into(),
-                    params: json!({"op":id}),
-                },
-            })
+            Step::Spawn(
+                Spawn::new(
+                    tool_id(),
+                    id,
+                    json!({"op":id}),
+                    CallOptions {
+                        approval: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
         })
         .collect();
     s.complete(1, tool_requests(&calls), Some(Plan { steps }));
@@ -815,8 +871,8 @@ fn pending_inputs_wait_for_all_tools_including_approvals_and_denials() {
     assert_eq!(
         approvals,
         [
-            (2, "read".into(), "tool".into(), json!({"op": "read"})),
-            (3, "write".into(), "tool".into(), json!({"op": "write"})),
+            (2, "read".into(), tool_id(), json!({"op": "read"})),
+            (3, "write".into(), tool_id(), json!({"op": "write"})),
         ]
     );
     let approve = |node, id: &str| Event::Approve {
@@ -848,7 +904,7 @@ fn pending_inputs_wait_for_all_tools_including_approvals_and_denials() {
                 Role::Tool,
                 vec![Content::new_tool_req(
                     "write",
-                    "tool",
+                    "local_m_demo_m_test_m_tool",
                     Some(r#"{"op":"write"}"#)
                 )],
             ))
@@ -899,16 +955,7 @@ fn duplicate_call_ids_fail_before_dispatching_any_step() {
     s.enqueue("task");
     let steps = calls
         .iter()
-        .map(|&id| {
-            Step::Spawn(Spawn {
-                tool: "tool".into(),
-                options: Default::default(),
-                target: SpawnTarget::ToolCall {
-                    call_id: id.into(),
-                    params: Value::Null,
-                },
-            })
-        })
+        .map(|&id| Step::Spawn(Spawn::new(tool_id(), id, Value::Null, Default::default()).unwrap()))
         .collect();
     s.complete(1, tool_requests(&calls), Some(Plan { steps }));
     let records = s.records();
@@ -1318,7 +1365,11 @@ fn cancellation_preserves_started_inputs_without_repeating_them_on_resume() {
         tool.current_turn()[0].message_data(),
         Some(&Message::new(
             Role::Tool,
-            vec![Content::new_tool_req("call", "tool", Some("{}"))]
+            vec![Content::new_tool_req(
+                "call",
+                "local_m_demo_m_test_m_tool",
+                Some("{}")
+            )]
         ))
     );
     assert_eq!(child.outcome(), Some(Outcome::Cancelled));

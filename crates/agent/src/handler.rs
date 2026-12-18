@@ -7,7 +7,7 @@ use crate::log::{Log, fold};
 use crate::router::Router;
 use crate::tools::{AgentCaller, SessionIdentity};
 use crate::tree::event::{Effect, Event};
-use crate::tree::{JobId, Node, NodeId, SpawnInfo, Tree};
+use crate::tree::{JobId, Node, NodeId, Tree};
 use ::tools::Extensions;
 use ai::{Content, Message, Role};
 use serde_json::{Map, Value};
@@ -318,11 +318,11 @@ impl Agent {
         let node = self.tree.node(node_id)?;
         let job_id = node.job()?;
         let router = self.router();
-        let is_model = !node.spawn().is_some_and(SpawnInfo::is_call);
+        let is_model = node.is_model();
         let fallback = is_model
             && !node
                 .spawn()
-                .is_some_and(|spawn| router.available(spawn.tool()));
+                .is_some_and(|spawn| router.available(&spawn.tool));
         if fallback {
             if node.parent().is_some() {
                 let error = if node.spawn().is_some_and(|spawn| spawn.options.approval) {
@@ -389,8 +389,9 @@ impl Agent {
 mod tests {
     use super::*;
     use crate::context::{Kind, StopReason};
-    use crate::tree::{Outcome, Phase, Plan, Spawn, SpawnTarget, Step};
-    use serde_json::Value;
+    use crate::tools::{CallOptions, ToolId};
+    use crate::tree::{Outcome, Phase, Plan, Spawn, Step};
+    use serde_json::{Value, json};
     use std::fs::File;
     use std::io::{self, Write};
 
@@ -459,15 +460,16 @@ mod tests {
         tree.set_source(Arc::new(SyncSource { role: Role::User }));
         tree.reduce(task());
         let job = tree.node(1).unwrap().job().unwrap();
-        let mut spawn = Spawn {
-            tool: "model".into(),
-            options: Default::default(),
-            target: SpawnTarget::ModelRun {
-                call_id: Some("call".into()),
-                input: vec![Content::new_text("original")],
+        let spawn = Spawn::new(
+            ToolId::model("demo", "model"),
+            "call",
+            json!([Content::new_text("original")]),
+            CallOptions {
+                approval: true,
+                ..Default::default()
             },
-        };
-        spawn.options.approval = true;
+        )
+        .unwrap();
         tree.reduce(Event::Completed {
             node: 1,
             job,
@@ -486,9 +488,7 @@ mod tests {
             recorded.message_data().unwrap().content,
             [Content::new_text("original")]
         );
-        let SpawnTarget::ModelRun { input, .. } = child.approval().unwrap().target else {
-            panic!("expected a model request")
-        };
+        let input = child.approval().unwrap().input.content;
         assert_eq!(input, [Content::new_text("original")]);
         assert_eq!(
             child.contexts().messages()[0].content,
@@ -674,14 +674,15 @@ mod tests {
             plan: Some(Plan {
                 steps: ids
                     .map(|id| {
-                        Step::Spawn(Spawn {
-                            tool: "missing-tool".into(),
-                            options: Default::default(),
-                            target: SpawnTarget::ToolCall {
-                                call_id: id.into(),
-                                params: Value::Null,
-                            },
-                        })
+                        Step::Spawn(
+                            Spawn::new(
+                                ToolId::new("missing", "demo", "test", "missing-tool"),
+                                id,
+                                Value::Null,
+                                Default::default(),
+                            )
+                            .unwrap(),
+                        )
                     })
                     .into(),
             }),

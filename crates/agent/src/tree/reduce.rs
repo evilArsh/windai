@@ -1,9 +1,10 @@
 use super::event::{Effect, Event};
-use super::{Node, NodeId, Pending, Phase, Plan, Spawn, SpawnInfo, SpawnTarget, Step, Tree};
+use super::{Node, NodeId, Pending, Phase, Plan, Spawn, SpawnInfo, Step, Tree};
 use crate::context::{Kind, StopReason, checked_call_ids};
 use crate::handler::PreparedPrompt;
 use ai::{Content, Message, Role};
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
 
 impl Tree {
     pub fn reduce(&mut self, event: Event) -> Vec<Effect> {
@@ -156,9 +157,8 @@ impl Tree {
     }
 
     fn rejects_input(&self, node: NodeId) -> bool {
-        self.node(node).is_some_and(|node| {
-            node.phase().is_suspended() || node.spawn().is_some_and(SpawnInfo::is_call)
-        })
+        self.node(node)
+            .is_some_and(|node| node.phase().is_suspended() || !node.is_model())
     }
 
     fn accepts_job(&self, node: NodeId, job: super::JobId) -> bool {
@@ -226,40 +226,49 @@ impl Tree {
     }
 
     fn spawn(&mut self, parent: NodeId, step: Spawn) -> Vec<Effect> {
-        let background = step.is_detached();
-        let approval = step.options.approval;
-        let (info, input) = step.into_parts();
-        let Some(child) = self.insert_node(Some(parent), Some(info)) else {
+        let info = &step.info;
+        let Some(child) = self.insert_node(Some(parent), Some(Arc::clone(info))) else {
             return vec![];
         };
         let mut effects = self.record_spawn(child);
+        let request = if info.options.approval {
+            info.call_id().zip(step.params())
+        } else {
+            None
+        };
+        let input = step.input;
         if input.role.is_tool() {
             effects.extend(self.emit(child, Kind::message(input)));
         } else {
             effects.extend(self.record_model_input(child, input.content, Vec::new()));
         }
-        if background
-            && let Some(id) = self
-                .node(child)
-                .and_then(Node::spawn)
-                .and_then(SpawnInfo::call_id)
+        if info.is_detached()
+            && let Some(id) = info.call_id()
         {
-            let marker = background_marker(child, id, approval);
+            let marker = background_marker(child, id, info.options.approval);
             let message = Message::new(Role::Tool, vec![Content::new_tool_result(id, marker)]);
             effects.extend(self.emit(parent, Kind::message(message)));
         }
-        if approval {
+        if let Some((call_id, args)) = request {
             self.set_phase(child, Phase::Suspended);
-            let (Some(caller), Some(current)) = (self.node(parent), self.node(child)) else {
-                return effects;
-            };
-            match approval_request(caller, current) {
-                Ok(request) => self.publish(child, request),
-                Err(error) => effects.extend(self.fail_node(child, error, StopReason::Failed)),
-            }
-            return effects;
+            self.publish(
+                child,
+                Kind::Approve {
+                    call_id: call_id.to_owned(),
+                    tool: info.tool.clone(),
+                    args,
+                    options: info.options,
+                },
+            );
+        } else if info.options.approval {
+            effects.extend(self.fail_node(
+                child,
+                "invalid approval arguments".into(),
+                StopReason::Failed,
+            ));
+        } else {
+            effects.extend(self.launch(child, None));
         }
-        effects.extend(self.launch(child, None));
         effects
     }
 
@@ -378,7 +387,7 @@ impl Tree {
         };
         let spawn = Kind::Spawn {
             parent: current.parent(),
-            data: current.spawn().cloned(),
+            data: current.share_spawn(),
         };
         self.emit(node, spawn)
     }
@@ -484,7 +493,7 @@ impl Tree {
         }
         let message = if let Some(call_id) = spawn.call_id() {
             let content = match output.content.as_slice() {
-                [Content::ToolCallRes { content, .. }] if spawn.is_call() => content.clone(),
+                [Content::ToolCallRes { content, .. }] if !spawn.tool.is_model() => content.clone(),
                 _ => Value::String(output.clone().to_text()),
             };
             Message::new(Role::Tool, vec![Content::new_tool_result(call_id, content)])
@@ -499,37 +508,13 @@ fn check_plan(result: &Message, plan: &Plan) -> Result<(), &'static str> {
     let calls = checked_call_ids(result)?;
     for step in &plan.steps {
         if let Step::Spawn(spawn) = step
-            && spawn.options.approval
-            && !calls.clone().any(|id| Some(id) == spawn.call_id())
+            && spawn.info.options.approval
+            && !calls.clone().any(|id| Some(id) == spawn.info.call_id())
         {
             return Err("approval request is missing");
         }
     }
     Ok(())
-}
-
-fn approval_request(parent: &Node, node: &Node) -> Result<Kind, String> {
-    let spawn = node.approval().ok_or("approval target is missing")?;
-    let call_id = spawn
-        .call_id()
-        .ok_or("approval call ID is missing")?
-        .to_owned();
-    let (_, name) = parent
-        .contexts()
-        .tool_call(parent.turn_id(), &call_id)
-        .ok_or("tool request is missing")?;
-    let args = match spawn.target {
-        SpawnTarget::ModelRun { input, .. } => {
-            serde_json::to_value(input).map_err(|e| e.to_string())?
-        }
-        SpawnTarget::ToolCall { params, .. } => params,
-    };
-    Ok(Kind::Approve {
-        call_id,
-        tool: name.to_owned(),
-        args,
-        options: spawn.options,
-    })
 }
 
 fn background_marker(node_id: NodeId, call_id: &str, suspended: bool) -> Value {

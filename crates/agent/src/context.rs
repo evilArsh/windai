@@ -1,5 +1,5 @@
 use crate::block::BlockDelta;
-use crate::tools::CallOptions;
+use crate::tools::{CallOptions, ToolId};
 use crate::tree::{NodeId, Phase, SpawnInfo};
 use ai::{AdapterType, Content, Message, Model, Role};
 use serde::{Deserialize, Serialize};
@@ -62,7 +62,7 @@ pub enum Kind {
     /// Node creation before input and approval
     Spawn {
         parent: Option<NodeId>,
-        data: Option<SpawnInfo>,
+        data: Option<Arc<SpawnInfo>>,
     },
     /// One message
     Message {
@@ -89,7 +89,7 @@ pub enum Kind {
     /// Call waiting for approval
     Approve {
         call_id: String,
-        tool: String,
+        tool: ToolId,
         args: Value,
         #[serde(default)]
         options: CallOptions,
@@ -297,22 +297,13 @@ impl Contexts {
     }
 
     pub fn tool_request(&self, id: &TurnId, call_id: &str) -> Option<&Context> {
-        self.tool_call(id, call_id).map(|(entry, _)| entry)
-    }
-
-    pub(crate) fn tool_call(&self, id: &TurnId, call_id: &str) -> Option<(&Context, &str)> {
         self.turn_messages(id).find_map(|(_, entry, message)| {
             if !message.role.is_assistant() || entry.stop_reason() != Some(StopReason::ToolCalls) {
                 return None;
             }
-            message.content.iter().find_map(|part| match part {
-                Content::ToolCallReq {
-                    call_id: id,
-                    call_name,
-                    ..
-                } if id == call_id => Some((entry, call_name.as_str())),
-                _ => None,
-            })
+            message.content.iter().any(|part| {
+                matches!(part, Content::ToolCallReq { call_id: current, .. } if current == call_id)
+            }).then_some(entry)
         })
     }
 
@@ -324,26 +315,6 @@ impl Contexts {
 
     pub(crate) fn fork(&self, node: NodeId, turn: &TurnId) -> Option<Self> {
         Some(Self::from(self.before_turn(node, turn)?))
-    }
-
-    /// A tool node holds the inherited prefix followed by its own invocation at launch.
-    pub(crate) fn tool_input(&self, id: &str) -> Option<(Value, &[Context])> {
-        let (entry, history) = self.entries.split_last()?;
-        let input = entry.message_data()?;
-        let [
-            Content::ToolCallReq {
-                call_id,
-                call_arguments: Some(args),
-                ..
-            },
-        ] = input.content.as_slice()
-        else {
-            return None;
-        };
-        if !input.role.is_tool() || call_id != id {
-            return None;
-        }
-        Some((serde_json::from_str(args).ok()?, history))
     }
 
     pub fn last_message(&self) -> Option<&Context> {
@@ -524,6 +495,7 @@ fn complete_batch(request: &Message, replies: &[Context]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Context, Contexts, Kind, StopReason, TurnId};
+    use crate::tools::ToolId;
     use crate::tree::Phase;
     use ai::{Content, Message, Role};
     use serde_json::json;
@@ -677,7 +649,7 @@ mod tests {
         for kind in [
             Kind::Approve {
                 call_id: "id".into(),
-                tool: "tool".into(),
+                tool: ToolId::new("local", "demo", "test", "tool"),
                 args: json!({}),
                 options: Default::default(),
             },
