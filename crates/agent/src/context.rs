@@ -335,11 +335,25 @@ impl Contexts {
         self.entries.iter().filter(|entry| entry.has_prompt_sync())
     }
 
+    /// During execution, additional user input in a turn follows a tool result.
     pub fn push(&mut self, context: Context) -> bool {
-        self.insert(context, false)
+        if let Kind::Message { data, .. } = &context.data
+            && let Some((_, last, previous)) = self.message_entries().next_back()
+        {
+            let follows = if last.turn_id == context.turn_id {
+                last.node == context.node && (!data.role.is_user() || previous.role.is_tool())
+            } else {
+                self.turn_messages(&context.turn_id).next().is_none()
+            };
+            if !follows {
+                return false;
+            }
+        }
+        self.append(context)
     }
 
-    pub(crate) fn insert(&mut self, context: Context, replay: bool) -> bool {
+    /// Store a prompt or message after the caller has checked its turn.
+    pub(crate) fn append(&mut self, context: Context) -> bool {
         let accepted = match &context.data {
             Kind::Prompt { data, .. } => data.role.is_system(),
             Kind::Message {
@@ -350,7 +364,6 @@ impl Contexts {
             } => {
                 !data.role.is_system()
                     && (data.role.is_user() || (prompts.is_empty() && updates.is_none()))
-                    && self.accepts_message(&context, data, replay)
             }
             _ => false,
         };
@@ -358,30 +371,6 @@ impl Contexts {
             self.entries.push(context);
         }
         accepted
-    }
-
-    fn accepts_message(&self, context: &Context, message: &Message, replay: bool) -> bool {
-        let mut messages = self.message_entries().rev();
-        let Some((_, last, previous)) = messages.next() else {
-            return true;
-        };
-        if last.turn_id != context.turn_id {
-            return !messages.any(|(_, entry, _)| entry.turn_id == context.turn_id);
-        }
-        if last.node != context.node {
-            return false;
-        }
-        if !message.role.is_user() {
-            return true;
-        }
-        if !replay {
-            return previous.role.is_tool();
-        }
-        // Lost tool results must not hide a queued input.
-        (previous.role.is_tool() || last.stop_reason() == Some(StopReason::ToolCalls))
-            && !messages
-                .take_while(|(_, entry, _)| entry.turn_id == context.turn_id)
-                .any(|(_, entry, _)| entry.id == context.id)
     }
 
     /// A tool response can only answer the immediately preceding batch on the same node and turn.

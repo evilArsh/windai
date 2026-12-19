@@ -1,7 +1,7 @@
 use super::{JobId, NodeId, Phase, Spawn, SpawnInfo};
 use crate::context::{Context, Contexts, Kind, StopReason, TurnId};
 use crate::tools::{CallOptions, ToolId};
-use ai::Message;
+use ai::{Message, Role};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::fmt;
@@ -284,37 +284,31 @@ impl Node {
     }
 
     pub(crate) fn restore_context(&mut self, context: Context) {
-        let mut next_turn = None;
         if let Kind::Message { data, .. } = &context.data {
-            if data.role.is_user() {
-                let same_turn = &context.turn_id == self.turn_id();
-                let origin = if same_turn { self.by_turn() } else { None };
-                if !self.is_model() || context.by_turn.as_ref() != origin {
+            if context.turn_id != self.turn.id {
+                if !self.is_model() || !data.role.is_user() || context.by_turn.is_some() {
                     return;
                 }
-                if !same_turn {
-                    next_turn = Some(Turn::new(context.turn_id.clone(), None));
-                }
-            } else {
-                if !(data.role.is_assistant() || data.role.is_tool())
-                    || &context.turn_id != self.turn_id()
-                    || context.by_turn.as_ref() != self.by_turn()
-                {
-                    return;
-                }
-                match self.last_in_turn() {
-                    Some(last) if last.is_terminal_reply() => return,
-                    None if !data.role.is_tool() || self.is_model() => {
-                        return;
-                    }
-                    _ => {}
-                }
+                self.turn = Turn::new(context.turn_id.clone(), None);
+            } else if context.by_turn != self.turn.by
+                || !self.accepts_turn_message(data.role, &context.id)
+            {
+                return;
             }
         }
-        if self.contexts_mut().insert(context, true)
-            && let Some(turn) = next_turn
-        {
-            self.turn = turn;
+        self.contexts_mut().append(context);
+    }
+
+    fn accepts_turn_message(&self, role: Role, id: &str) -> bool {
+        match self.last_in_turn() {
+            None if self.is_model() => role.is_user(),
+            None => role.is_tool(),
+            Some(last) if last.is_terminal_reply() => false,
+            // A missing tool batch can leave two distinct user inputs adjacent.
+            Some(_) if role.is_user() => {
+                self.is_model() && !self.current_turn().iter().any(|entry| entry.id == id)
+            }
+            Some(_) => role.is_assistant() || role.is_tool(),
         }
     }
 

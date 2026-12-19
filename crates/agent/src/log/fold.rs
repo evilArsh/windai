@@ -272,6 +272,7 @@ mod tests {
             message(&TurnId::generate(), Role::Assistant),
             result.clone(),
             message(&turn, Role::Assistant),
+            message(&turn, Role::User),
         ]);
         let history = nodes[0].current_turn();
         assert_eq!(history.len(), 4);
@@ -282,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_user_survives_partial_or_missing_tool_results() {
+    fn a_queued_user_survives_a_partial_or_missing_tool_batch() {
         let turn = TurnId::generate();
         let calls =
             ["saved", "missing"].map(|id| Content::new_tool_req(id, "tool", None::<String>));
@@ -303,8 +304,13 @@ mod tests {
             )),
         );
         let queued = message(&turn, Role::User);
-        for saved in [Some(result), None] {
-            let mut records = vec![root(&turn), message(&turn, Role::User), request.clone()];
+        for saved in [
+            vec![request.clone(), result.clone()],
+            vec![request],
+            vec![result],
+            vec![],
+        ] {
+            let mut records = vec![root(&turn), message(&turn, Role::User)];
             records.extend(saved);
             records.extend([
                 message(&turn, Role::System),
