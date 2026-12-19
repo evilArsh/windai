@@ -335,7 +335,8 @@ impl Contexts {
         self.entries.iter().filter(|entry| entry.has_prompt_sync())
     }
 
-    /// During execution, additional user input in a turn follows a tool result.
+    /// Append an externally supplied entry in execution order. Additional user
+    /// input in a turn must follow a tool result.
     pub fn push(&mut self, context: Context) -> bool {
         if let Kind::Message { data, .. } = &context.data
             && let Some((_, last, previous)) = self.message_entries().next_back()

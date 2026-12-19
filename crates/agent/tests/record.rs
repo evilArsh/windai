@@ -1076,6 +1076,50 @@ fn shutdown_stops_background_work_without_starting_another_user_round() {
 }
 
 #[test]
+fn adjacent_inputs_after_recovery_do_not_mix_turns() {
+    let mut s = Session::new();
+    s.enqueue("first");
+    s.complete(1, text(Role::Assistant, "answered"), None);
+    s.enqueue("task");
+    s.call(tool(false, false));
+    s.enqueue("task");
+    s.enqueue("detail");
+    s.complete(2, tool_result("call", true), None);
+
+    // Lose the parent's entire tool exchange before the continuation finishes.
+    let records = s.records().into_iter().filter(|entry| {
+        entry.node != 1
+            || (entry.stop_reason() != Some(StopReason::ToolCalls)
+                && !entry.message_data().is_some_and(|msg| msg.role.is_tool()))
+    });
+    s.tree = Tree::restore(fold(records), broadcast::channel(16).0);
+    let root = s.tree.node(1).unwrap();
+    let interrupted = root.turn_id().clone();
+    assert_eq!(root.phase(), Phase::Aborted);
+    assert!(root.turn_output().is_none());
+    assert_eq!(root.current_turn().len(), 2);
+    let queued = Message::new(
+        Role::User,
+        vec![Content::new_text("task"), Content::new_text("detail")],
+    );
+    assert_eq!(
+        root.contexts().last_message().unwrap().message_data(),
+        Some(&queued)
+    );
+
+    s.enqueue("task");
+    let root = s.tree.node(1).unwrap();
+    assert_ne!(root.turn_id(), &interrupted);
+    assert_eq!(root.current_turn().len(), 1);
+    assert_eq!(root.contexts().turn(&interrupted).len(), 2);
+    assert!(root.turn_output().is_none());
+    assert_eq!(
+        &root.contexts().messages()[2..],
+        &[text(Role::User, "task"), queued, text(Role::User, "task")]
+    );
+}
+
+#[test]
 fn a_reopened_session_skips_the_unfinished_call_and_accepts_a_new_task() {
     let mut s = Session::new();
     s.enqueue("interrupted task");

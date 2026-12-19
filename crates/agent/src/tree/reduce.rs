@@ -445,7 +445,8 @@ impl Tree {
         };
         let context = current.context(data);
         if context.is_request_context() {
-            let accepted = current.contexts_mut().push(context.clone());
+            // The tree assigns the turn and orders live messages before emission.
+            let accepted = current.contexts_mut().append(context.clone());
             debug_assert!(accepted, "reject an invalid live message");
         }
         if self.events.receiver_count() > 0 {
