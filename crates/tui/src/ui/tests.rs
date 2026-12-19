@@ -15,6 +15,7 @@ use crate::logging::Entry;
 use agent::block::Block;
 use agent::context::{Context, Kind, ModelId, TurnId};
 use agent::log::fold;
+use agent::router::Router;
 use agent::tools::ToolId;
 use agent::tree::event;
 use agent::tree::{Plan, Spawn, Step, Tree};
@@ -94,7 +95,7 @@ fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) -> Action {
 }
 
 fn running(text: &str, children: i64) -> Tree {
-    let mut tree = Tree::new(broadcast::channel(64).0);
+    let mut tree = Tree::new(broadcast::channel(64).0, Arc::new(Router::new()));
     tree.reduce(event::Event::Enqueue {
         config: None,
         node: None,
@@ -1924,7 +1925,7 @@ fn live_markdown_reuses_unchanged_lines_and_detects_style_changes() {
 #[test]
 fn finishing_a_stream_and_toggling_context_details_reuse_assistant_markdown() {
     let mut app = App::default();
-    let mut tree = Tree::new(broadcast::channel(64).0);
+    let mut tree = Tree::new(broadcast::channel(64).0, Arc::new(Router::new()));
     tree.reduce(event::Event::AppendPrompt {
         node: None,
         prompt: Message::new(Role::System, vec![Content::new_text("System prompt")]),

@@ -265,18 +265,14 @@ impl Node {
         self.job = Some(job);
     }
 
-    pub(crate) fn set_tool(&mut self, tool: ToolId) {
-        match &mut self.spawn {
-            Some(spawn) if spawn.tool.is_model() => Arc::make_mut(spawn).tool = tool,
-            Some(_) => (),
-            None => {
-                self.spawn = Some(Arc::new(SpawnInfo {
-                    tool,
-                    options: CallOptions::default(),
-                    call_id: None,
-                }))
-            }
-        }
+    pub(crate) fn set_root_model(&mut self, tool: Option<ToolId>) {
+        self.spawn = tool.map(|tool| {
+            Arc::new(SpawnInfo {
+                tool,
+                options: CallOptions::default(),
+                call_id: None,
+            })
+        });
     }
 
     pub(crate) fn contexts_mut(&mut self) -> &mut Contexts {

@@ -4,6 +4,7 @@ use ai::{AdapterType, Content, Message, Model, Role};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub fn init() {
@@ -60,7 +61,7 @@ pub fn ds_llm_flow_router() -> Router {
 /// Agent wired to the real router
 pub fn start(router: Router, session: PathBuf) -> (AgentHandle, tokio::task::JoinHandle<()>) {
     let (agent, handle) = Agent::new(AgentOptions {
-        router,
+        source: Arc::new(router),
         cancel: CancellationToken::new(),
         session,
     });

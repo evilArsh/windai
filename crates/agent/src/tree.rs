@@ -7,6 +7,7 @@ mod spawn;
 
 use crate::context::{Context, Kind};
 use crate::handler::TaskSource;
+use crate::router::Router;
 pub use node::{Node, Outcome, Pending, Plan, Step, Turn};
 pub use phase::Phase;
 pub use report::{TaskResult, TaskSnapshot};
@@ -23,7 +24,7 @@ pub fn is_busy(nodes: &[Node]) -> bool {
 }
 
 pub struct Tree {
-    source: Option<Arc<dyn TaskSource>>,
+    source: Arc<dyn TaskSource>,
     nodes: BTreeMap<NodeId, Node>,
     job_seq: JobId,
     /// Sender of every log entry
@@ -31,21 +32,17 @@ pub struct Tree {
 }
 
 impl Tree {
-    pub fn new(events: broadcast::Sender<Context>) -> Self {
+    pub fn new(events: broadcast::Sender<Context>, source: Arc<dyn TaskSource>) -> Self {
         Self {
-            source: None,
+            source,
             nodes: BTreeMap::new(),
             job_seq: 0,
             events,
         }
     }
 
-    pub(crate) fn source(&self) -> Option<&dyn TaskSource> {
-        self.source.as_deref()
-    }
-
-    pub(crate) fn set_source(&mut self, source: Arc<dyn TaskSource>) {
-        self.source = Some(source);
+    pub(crate) fn router(&self) -> Arc<Router> {
+        self.source.clone().router()
     }
 
     /// All nodes of the tree
@@ -137,8 +134,12 @@ impl Tree {
         Some(node_id)
     }
 
-    pub fn restore(nodes: Vec<Node>, events: broadcast::Sender<Context>) -> Self {
-        let mut tree = Self::new(events);
+    pub fn restore(
+        nodes: Vec<Node>,
+        events: broadcast::Sender<Context>,
+        source: Arc<dyn TaskSource>,
+    ) -> Self {
+        let mut tree = Self::new(events, source);
         for node in nodes {
             tree.job_seq = tree.job_seq.max(node.job().unwrap_or_default());
             tree.nodes.insert(node.id(), node);

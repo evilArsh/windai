@@ -3,9 +3,8 @@
 //! ```
 
 use agent::context::{Context, Kind};
-use agent::handler::AgentHandle;
-use agent::log::{Log, fold};
-use agent::tree::{NodeId, Phase, Tree};
+use agent::handler::{Agent, AgentHandle};
+use agent::tree::{NodeId, Phase, is_busy};
 use ai::{Content, Message};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -72,17 +71,20 @@ async fn a_real_llm_flow_test() {
     // the session file folds into a closed tree holding the tool result and the final answer
     handle.shutdown();
     runner.await.expect("finish writing session records");
-    let restored = Tree::restore(fold(Log::read(&session)), broadcast::channel(16).0);
-    assert!(restored.is_quiescent());
+    let restored = Agent::read_snapshot(&session);
+    assert!(!is_busy(&restored));
     assert_eq!(
         restored
-            .nodes()
+            .iter()
             .filter(|node| node.phase() != Phase::Done)
             .count(),
         0,
         "every node ends in a terminal phase"
     );
-    let root = restored.node(node).expect("the root is recovered");
+    let root = restored
+        .iter()
+        .find(|n| n.id() == node)
+        .expect("the root is recovered");
     let messages = root.contexts().messages();
     assert!(
         messages.iter().any(|message| message

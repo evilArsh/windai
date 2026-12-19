@@ -36,7 +36,7 @@ impl Session {
     fn open(path: &Path, router: Router) -> Self {
         utils::client::get().expect("initialize the HTTP client before timing requests");
         let (agent, handle) = Agent::new(AgentOptions {
-            router,
+            source: Arc::new(router),
             session: path.into(),
             cancel: Default::default(),
         });

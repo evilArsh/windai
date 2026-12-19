@@ -68,9 +68,8 @@
 //! ```
 
 use agent::context::{Context, Kind, TurnId};
-use agent::handler::AgentHandle;
-use agent::log::{Log, fold};
-use agent::tree::{NodeId, Phase, Tree};
+use agent::handler::{Agent, AgentHandle};
+use agent::tree::{NodeId, Phase, is_busy};
 use ai::Message;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -159,7 +158,10 @@ async fn a_real_llm_jsonl_test() {
     println!("flow log: {}", flow_path.display());
     println!("session log: {}", session.display());
 
-    let mut root = Tree::restore(fold(Log::read(&session)), broadcast::channel(16).0).root();
+    let mut root = Agent::read_snapshot(&session)
+        .iter()
+        .find(|node| node.parent().is_none())
+        .map(|node| node.id());
     let (handle, runner) = common::start(common::ds_llm_flow_router(), session.clone());
     let mut events = handle.subscribe();
     let mut outputs = BTreeMap::new();
@@ -236,8 +238,8 @@ async fn a_real_llm_jsonl_test() {
 
     handle.shutdown();
     runner.await.expect("finish writing session records");
-    let restored = Tree::restore(fold(Log::read(&session)), broadcast::channel(16).0);
-    let root = restored.node(node).unwrap();
+    let restored = Agent::read_snapshot(&session);
+    let root = restored.iter().find(|n| n.id() == node).unwrap();
     assert_eq!(flow.root_turns.len(), 2);
     assert_ne!(flow.root_turns[0], flow.root_turns[1]);
     assert_eq!(root.turn_id(), &flow.root_turns[1]);
@@ -257,9 +259,9 @@ async fn a_real_llm_jsonl_test() {
                 .is_assistant()
         );
     }
-    assert!(restored.is_quiescent(), "the restored session is quiescent");
+    assert!(!is_busy(&restored), "the restored session is quiescent");
     assert!(
-        restored.nodes().all(|node| node.phase() == Phase::Done),
+        restored.iter().all(|node| node.phase() == Phase::Done),
         "every restored node is done"
     );
 }

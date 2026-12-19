@@ -38,9 +38,14 @@ pub fn fold(entries: impl IntoIterator<Item = Context>) -> Vec<Node> {
 
 fn settle(mut node: Node) -> Node {
     if node.parent().is_none()
-        && let Some(model) = node.latest_model_reply().and_then(Context::model)
+        && let Some(model) = node
+            .contexts()
+            .entries()
+            .iter()
+            .rev()
+            .find_map(Context::model)
     {
-        node.set_tool(ToolId::model(&model.source, &model.name));
+        node.set_root_model(Some(ToolId::model(&model.source, &model.name)));
     }
     let done = node
         .turn_output()
@@ -73,6 +78,34 @@ mod tests {
 
     fn message(turn: &TurnId, role: Role) -> Context {
         Context::new(1, turn.clone(), Kind::message(Message::new(role, vec![])))
+    }
+
+    #[test]
+    fn root_uses_the_last_accepted_model_even_without_a_reply() {
+        let tagged = |turn: &TurnId, role, name: &str| {
+            let mut entry = message(turn, role);
+            if let Kind::Message { model, .. } = &mut entry.data {
+                *model = Some(ModelId {
+                    source: "demo".into(),
+                    name: name.into(),
+                });
+            }
+            entry
+        };
+        let first = TurnId::generate();
+        let next = TurnId::generate();
+        let nodes = fold([
+            root(&first),
+            tagged(&first, Role::User, "first"),
+            tagged(&first, Role::Assistant, "first"),
+            tagged(&next, Role::User, "next"),
+            tagged(&TurnId::generate(), Role::Assistant, "orphan"),
+        ]);
+        let root = &nodes[0];
+        assert_eq!(root.spawn().unwrap().tool, ToolId::model("demo", "next"));
+        assert_eq!(root.latest_model_reply().unwrap().turn_id, first);
+        assert_eq!(root.turn_id(), &next);
+        assert_eq!(root.phase(), Phase::Aborted);
     }
 
     fn fork(node: NodeId, parent: NodeId, turn: &TurnId) -> Context {

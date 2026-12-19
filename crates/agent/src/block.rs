@@ -1,4 +1,4 @@
-use ai::{Content, Delta, FunctionCall, Meta, Role};
+use ai::{Content, Delta, Meta, Role};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::mem::{Discriminant, discriminant};
@@ -11,22 +11,6 @@ pub struct Message {
     pub meta: Meta,
 }
 
-impl From<ai::Message> for Message {
-    fn from(message: ai::Message) -> Self {
-        let blocks = message
-            .content
-            .into_iter()
-            .enumerate()
-            .map(|(index, content)| Block::new(index as i64, content))
-            .collect();
-
-        Self {
-            role: message.role,
-            content: blocks,
-            meta: message.meta,
-        }
-    }
-}
 impl From<Message> for ai::Message {
     fn from(val: Message) -> Self {
         ai::Message {
@@ -47,25 +31,6 @@ pub struct Block {
 impl Block {
     pub fn new(index: i64, content: Content) -> Self {
         Self { index, content }
-    }
-
-    pub fn tag(&self) -> &str {
-        self.content.as_ref()
-    }
-
-    pub fn tool_call(self) -> Option<FunctionCall> {
-        match self.content {
-            Content::ToolCallReq {
-                call_id,
-                call_name,
-                call_arguments,
-            } => Some(FunctionCall {
-                call_id,
-                name: call_name,
-                arguments: call_arguments,
-            }),
-            _ => None,
-        }
     }
 
     pub fn append_text(&mut self, fragment: &str) -> bool {
@@ -213,17 +178,9 @@ impl BlockAbsorb {
         }
     }
 
-    pub fn absorb(&mut self, delta: Delta) {
-        self.consume(delta, false);
-    }
-
     pub fn absorb_delta(&mut self, delta: Delta) -> Vec<BlockDelta> {
-        self.consume(delta, true).unwrap_or_default()
-    }
-
-    fn consume(&mut self, delta: Delta, emit: bool) -> Option<Vec<BlockDelta>> {
         self.meta.merge(delta.meta);
-        let mut changed = emit.then(|| Vec::with_capacity(delta.parts.len()));
+        let mut changed = Vec::with_capacity(delta.parts.len());
         for (item, fragment) in delta.parts {
             if !self.carries(&fragment) {
                 continue;
@@ -232,33 +189,22 @@ impl BlockAbsorb {
             let Some(pos) = self.keys.get(&key).copied() else {
                 let index = self.blocks.len() as i64;
                 self.keys.insert(key, index as usize);
-                if let Some(changed) = changed.as_mut() {
-                    changed.push(BlockDelta {
-                        index,
-                        content: fragment.clone(),
-                    });
-                }
-                self.blocks.push(Block::new(index, fragment));
+                self.blocks.push(Block::new(index, fragment.clone()));
+                changed.push(BlockDelta {
+                    index,
+                    content: fragment,
+                });
                 continue;
             };
-            let index = self.blocks[pos].index;
-            if let Some(changed) = changed.as_mut() {
-                let copy = fragment.clone();
-                if self.blocks[pos].absorb(fragment) {
-                    changed.push(BlockDelta {
-                        index,
-                        content: copy,
-                    });
-                }
-            } else {
-                self.blocks[pos].absorb(fragment);
+            let block = &mut self.blocks[pos];
+            if block.absorb(fragment.clone()) {
+                changed.push(BlockDelta {
+                    index: block.index,
+                    content: fragment,
+                });
             }
         }
         changed
-    }
-
-    pub fn blocks(self) -> Vec<Block> {
-        self.blocks
     }
 
     pub fn finish(self) -> Message {
@@ -402,7 +348,7 @@ mod tests {
             extra: None,
         };
         let mut stream = BlockAbsorb::new(Role::Assistant);
-        stream.absorb(Delta {
+        stream.absorb_delta(Delta {
             parts: vec![(7, reasoning("start", None)), (7, audio("AB", None, None))],
             ..Delta::default()
         });
@@ -424,7 +370,7 @@ mod tests {
             [(1, samples), (0, signature), (1, transcript)]
         );
         assert_eq!(
-            stream.blocks(),
+            stream.finish().content,
             [
                 Block::new(0, reasoning("start end", Some("signature"))),
                 Block::new(1, audio("ABCD", Some("wav"), Some("spoken"))),

@@ -247,7 +247,7 @@ impl TaskSource for Source {
         self.current().resources.as_ref()?.prepare(history)
     }
 
-    fn router(&self) -> Arc<Router> {
+    fn router(self: Arc<Self>) -> Arc<Router> {
         self.current().router.clone()
     }
 }

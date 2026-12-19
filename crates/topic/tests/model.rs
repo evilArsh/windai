@@ -1,4 +1,5 @@
 use agent::context::{Context, Kind, ModelId};
+use agent::handler::Agent;
 use agent::tree::{Node, Phase};
 use ai::{AdapterType, Content, Message, Role};
 use serde_json::{Value, json};
@@ -466,6 +467,9 @@ async fn continuations_reload_models_and_sync_resources_when_consuming_queued_ta
     assert_eq!(latest_model(root), Some(&chat("two")));
     let first_turn = root.contexts().turn(&turn);
     assert_eq!(first_turn.len(), 7);
+    assert_eq!(first_turn[0].model(), Some(&chat("one")));
+    assert_eq!(first_turn[3].model(), Some(&chat("one")));
+    assert_eq!(first_turn[6].model(), Some(&chat("two")));
     assert_eq!(
         first_turn[3].message_data().unwrap().content.last(),
         Some(&Content::new_text("queued"))
@@ -501,6 +505,9 @@ async fn provider_failures_do_not_expose_response_bodies_in_events_or_history() 
         .await
         .expect("task");
     let (mut socket, _) = request(&listener, "private-key").await;
+    let pending = agent.node(1).await.unwrap();
+    assert_eq!(pending.current_turn()[0].model(), Some(&chat("one")));
+    assert!(pending.latest_model_reply().is_none());
     let body = "provider echoed private-key";
     let response = format!(
         "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -529,6 +536,12 @@ async fn provider_failures_do_not_expose_response_bodies_in_events_or_history() 
     let history = fs::read_to_string(dirs.session_file("work", "draft")).expect("log");
     assert!(history.contains("401"));
     assert!(!history.contains("private-key"));
+    let restored = Agent::read_snapshot(&dirs.session_file("work", "draft"));
+    let root = &restored[0];
+    assert_eq!(root.current_turn()[0].model(), Some(&chat("one")));
+    assert!(root.turn_output().unwrap().model().is_none());
+    assert!(root.latest_model_reply().is_none());
+    assert_eq!(root.spawn().unwrap().tool.source, "one");
 }
 
 #[tokio::test]
@@ -578,6 +591,9 @@ async fn model_approval_dispatches_only_the_selected_model() {
         |entry| matches!(&entry.data,Kind::Approve {call_id,..} if call_id == "first"),
     )
     .await;
+    let pending = agent.node(waiting.node).await.unwrap();
+    assert_eq!(pending.current_turn()[0].model(), Some(&chat("one")));
+    assert!(pending.latest_model_reply().is_none());
     agent
         .approve(waiting.node, "first")
         .await
@@ -724,7 +740,11 @@ async fn first_request_declares_all_enabled_models_and_never_changes_the_scope()
             let TopicEvent::Agent { context, .. } = events.recv().await.unwrap() else {
                 panic!("selecting a model must not trigger a resource change");
             };
-            if let Some(model) = context.model() {
+            if context
+                .message_data()
+                .is_some_and(|m| m.role.is_assistant())
+                && let Some(model) = context.model()
+            {
                 return model.clone();
             }
         }
@@ -766,7 +786,15 @@ async fn first_request_declares_all_enabled_models_and_never_changes_the_scope()
             [format!("agent_m_{manual}_m_model_m_chat")]
         );
         reply(socket, vec![]).await;
-        let response = event(&mut events, |entry| entry.model().is_some()).await;
+        let input = event(&mut events, |entry| {
+            entry.message_data().is_some_and(|m| m.role.is_user())
+        })
+        .await;
+        assert_eq!(input.model(), Some(&chat(manual)));
+        let response = event(&mut events, |entry| {
+            entry.message_data().is_some_and(|m| m.role.is_assistant())
+        })
+        .await;
         assert_eq!(response.model(), Some(&chat(manual)));
     }
     app.shutdown().await;
@@ -855,6 +883,7 @@ async fn disabling_all_models_blocks_execution_and_failed_writes_preserve_routin
         .unwrap();
     let nodes = agent.snapshot().await.unwrap();
     assert!(nodes[0].phase().is_done());
+    assert!(nodes[0].current_turn()[0].model().is_none());
     assert!(latest_model(&nodes[0]).is_none());
     assert!(
         nodes[0]

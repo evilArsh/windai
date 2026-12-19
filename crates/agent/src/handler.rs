@@ -65,8 +65,17 @@ pub enum PreparedPrompt {
 }
 
 pub trait TaskSource: Send + Sync {
-    fn prepare(&self, history: &Contexts) -> Option<PreparedPrompt>;
-    fn router(&self) -> Arc<Router>;
+    fn prepare(&self, _: &Contexts) -> Option<PreparedPrompt> {
+        None
+    }
+
+    fn router(self: Arc<Self>) -> Arc<Router>;
+}
+
+impl TaskSource for Router {
+    fn router(self: Arc<Self>) -> Arc<Router> {
+        self
+    }
 }
 
 impl AgentHandle {
@@ -180,7 +189,7 @@ impl AgentHandle {
 
 pub struct AgentOptions {
     pub cancel: CancellationToken,
-    pub router: Router,
+    pub source: Arc<dyn TaskSource>,
     /// Path of the session jsonl
     pub session: PathBuf,
 }
@@ -192,31 +201,25 @@ pub struct Agent {
     handle: Arc<AgentHandle>,
     session: Option<Arc<SessionIdentity>>,
     job: JobDispatcher,
-    router: Arc<Router>,
 }
 
 impl Agent {
     pub fn new(options: AgentOptions) -> (Self, AgentHandle) {
         let nodes = Self::read_snapshot(&options.session);
-        Self::from_nodes(options, nodes)
-    }
-
-    pub fn from_nodes(options: AgentOptions, nodes: Vec<Node>) -> (Self, AgentHandle) {
         let (event_tx, event_rx) = mpsc::channel(EVENT_CAPACITY);
         let (events, _) = broadcast::channel(SUBSCRIBER_CAPACITY);
         let handle = AgentHandle {
             event_tx: event_tx.clone(),
             events: events.clone(),
-            cancel: options.cancel.clone(),
+            cancel: options.cancel,
         };
         let agent = Self {
-            tree: Tree::restore(nodes, events),
+            tree: Tree::restore(nodes, events, options.source),
             log: Log::open(options.session),
             event_rx,
             handle: Arc::new(handle.clone()),
             session: None,
             job: JobDispatcher::new(event_tx),
-            router: Arc::new(options.router),
         };
         (agent, handle)
     }
@@ -233,19 +236,8 @@ impl Agent {
         self
     }
 
-    pub fn with_source(mut self, source: Arc<dyn TaskSource>) -> Self {
-        self.tree.set_source(source);
-        self
-    }
-
     pub fn read_snapshot(path: &Path) -> Vec<Node> {
         fold(Log::iter(path))
-    }
-
-    pub fn start(options: AgentOptions) -> AgentHandle {
-        let (agent, handle) = Self::new(options);
-        tokio::spawn(agent.run());
-        handle
     }
 
     pub async fn run(mut self) {
@@ -273,7 +265,7 @@ impl Agent {
                         let _ = reply.send(self.cancel_nodes(target, caller));
                     }
                     Some(Command::Router(reply)) => {
-                        let _ = reply.send(self.router());
+                        let _ = reply.send(self.tree.router());
                     }
                     Some(Command::Node(id, reply)) => {
                         let _ = reply.send(self.tree.node(id).cloned());
@@ -308,46 +300,30 @@ impl Agent {
         }
     }
 
-    fn router(&self) -> Arc<Router> {
-        self.tree
-            .source()
-            .map_or_else(|| self.router.clone(), |source| source.router())
-    }
-
-    fn launch(&mut self, node_id: NodeId, config: Option<Map<String, Value>>) -> Option<Event> {
+    fn launch(&self, node_id: NodeId, config: Option<Map<String, Value>>) -> Option<Event> {
         let node = self.tree.node(node_id)?;
         let job_id = node.job()?;
-        let router = self.router();
-        let is_model = node.is_model();
-        let fallback = is_model
-            && !node
-                .spawn()
-                .is_some_and(|spawn| router.available(&spawn.tool));
-        if fallback {
-            if node.parent().is_some() {
-                let error = if node.spawn().is_some_and(|spawn| spawn.options.approval) {
-                    "approved model is unavailable"
-                } else {
-                    "requested model is unavailable"
-                };
-                return Some(Event::Failed {
-                    node: node_id,
-                    job: Some(job_id),
-                    error: error.into(),
-                });
-            }
-            let Some(tool) = router.pick_model_tool() else {
-                return Some(Event::Failed {
-                    node: node_id,
-                    job: Some(job_id),
-                    error: "no model can serve the node".into(),
-                });
+        let failed = |error| Event::Failed {
+            node: node_id,
+            job: Some(job_id),
+            error,
+        };
+        let Some(spawn) = node.spawn() else {
+            return Some(failed("no model can serve the node".into()));
+        };
+        let router = self.tree.router();
+        if spawn.tool.is_model() && !router.available(&spawn.tool) {
+            let error = if spawn.options.approval {
+                "approved model is unavailable"
+            } else {
+                "requested model is unavailable"
             };
-            self.tree.node_mut(node_id)?.set_tool(tool);
+            return Some(failed(error.into()));
         }
-        let node = self.tree.node(node_id)?;
         let mut extensions = Extensions::default();
-        if !is_model && let Some(model) = node.parent() {
+        if !spawn.tool.is_model()
+            && let Some(model) = node.parent()
+        {
             if let Some(session) = &self.session {
                 extensions.insert(Arc::clone(session));
             }
@@ -371,16 +347,12 @@ impl Agent {
         };
         log::debug!("[Agent Launch] {node}");
 
-        match router.build(node.spawn()?, contexts) {
+        match router.build(spawn, contexts) {
             Ok(task) => {
                 self.job.dispatch(ctx, task);
                 None
             }
-            Err(error) => Some(Event::Failed {
-                node: node_id,
-                job: Some(job_id),
-                error: error.to_string(),
-            }),
+            Err(error) => Some(failed(error.to_string())),
         }
     }
 }
@@ -391,15 +363,17 @@ mod tests {
     use crate::context::{Kind, StopReason};
     use crate::tools::{CallOptions, ToolId};
     use crate::tree::{Outcome, Phase, Plan, Spawn, Step};
+    use ai::{AdapterType, Model};
     use serde_json::{Value, json};
     use std::fs::File;
     use std::io::{self, Write};
+    use std::sync::Mutex;
 
     fn options(session: PathBuf) -> AgentOptions {
         AgentOptions {
             session,
             cancel: CancellationToken::new(),
-            router: Router::new(),
+            source: Arc::new(Router::new()),
         }
     }
     fn task() -> Event {
@@ -449,15 +423,17 @@ mod tests {
             })
         }
 
-        fn router(&self) -> Arc<Router> {
+        fn router(self: Arc<Self>) -> Arc<Router> {
             Arc::new(Router::new())
         }
     }
 
     #[test]
     fn approval_uses_the_original_task_and_launches_the_prepared_message_once() {
-        let mut tree = Tree::new(broadcast::channel(16).0);
-        tree.set_source(Arc::new(SyncSource { role: Role::User }));
+        let mut tree = Tree::new(
+            broadcast::channel(16).0,
+            Arc::new(SyncSource { role: Role::User }),
+        );
         tree.reduce(task());
         let job = tree.node(1).unwrap().job().unwrap();
         let spawn = Spawn::new(
@@ -518,8 +494,11 @@ mod tests {
             let dir = tempfile::tempdir().expect("temp dir");
             let path = dir.path().join("session.jsonl");
             let source = Arc::new(SyncSource { role });
-            let (agent, handle) = Agent::new(options(path.clone()));
-            let mut agent = agent.with_source(source.clone());
+            let (mut agent, handle) = Agent::new(AgentOptions {
+                source: source.clone(),
+                cancel: CancellationToken::new(),
+                session: path.clone(),
+            });
             agent.log = Log::with_writer(Box::new(RejectRecord {
                 file: File::create(&path).expect("create log"),
                 reject: |entry| entry.has_prompt_sync(),
@@ -542,6 +521,50 @@ mod tests {
             let restored = Agent::read_snapshot(&path);
             assert!(source.prepare(restored[0].contexts()).is_some());
         }
+    }
+
+    #[test]
+    fn a_revoked_model_fails_instead_of_rerouting_recorded_input() {
+        struct Source(Mutex<Arc<Router>>);
+        impl TaskSource for Source {
+            fn router(self: Arc<Self>) -> Arc<Router> {
+                self.0.lock().unwrap().clone()
+            }
+        }
+        let router = |name: &str| {
+            let mut router = Router::new();
+            router
+                .model(Model::new(
+                    "demo",
+                    "test_host",
+                    name,
+                    "",
+                    AdapterType::OpenAICompletion,
+                    "",
+                    "test",
+                ))
+                .unwrap();
+            Arc::new(router)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(Source(Mutex::new(router("first"))));
+        let (mut agent, _) = Agent::new(AgentOptions {
+            session: dir.path().join("session.jsonl"),
+            cancel: CancellationToken::new(),
+            source: source.clone(),
+        });
+        agent.tree.reduce(task());
+        *source.0.lock().unwrap() = router("second");
+        let failure = agent.launch(1, None).unwrap();
+        assert!(
+            matches!(&failure, Event::Failed { error, .. } if error == "requested model is unavailable")
+        );
+        agent.apply(failure);
+        agent.tree.reduce(task());
+        let history = agent.tree.node(1).unwrap().contexts().entries();
+        assert_eq!(history[0].model().unwrap().name, "first");
+        assert!(history[1].model().is_none());
+        assert_eq!(history[2].model().unwrap().name, "second");
     }
 
     #[tokio::test]

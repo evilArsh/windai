@@ -1,6 +1,6 @@
 use super::event::{Effect, Event};
 use super::{Node, NodeId, Pending, Phase, Plan, Spawn, SpawnInfo, Step, Tree};
-use crate::context::{Kind, StopReason, checked_call_ids};
+use crate::context::{Kind, ModelId, StopReason, checked_call_ids};
 use crate::handler::PreparedPrompt;
 use ai::{Content, Message, Role};
 use serde_json::{Map, Value, json};
@@ -276,32 +276,41 @@ impl Tree {
         let Some(current) = self.node(node) else {
             return vec![];
         };
-        match current.phase() {
-            Phase::Suspended | Phase::Running => return vec![],
-            Phase::Awaiting => {
-                if current
-                    .children()
-                    .iter()
-                    .filter_map(|id| self.node(*id))
-                    .any(|child| {
-                        child.by_turn() == Some(current.turn_id())
-                            && !child.phase().is_terminal()
-                            && !child.spawn().is_some_and(SpawnInfo::is_detached)
-                    })
-                {
-                    return vec![];
-                }
-                if !current.has_tasks() {
-                    return self.launch(node, None);
-                }
-            }
-            _ if !current.has_tasks() => return vec![],
-            _ => {}
+        if current.phase().is_suspended() || current.phase().is_running() {
+            return vec![];
         }
+        let has_tasks = current.has_tasks();
+        if current.phase().is_awaiting() {
+            if current
+                .children()
+                .iter()
+                .filter_map(|id| self.node(*id))
+                .any(|child| {
+                    child.by_turn() == Some(current.turn_id())
+                        && !child.phase().is_terminal()
+                        && !child.spawn().is_some_and(SpawnInfo::is_detached)
+                })
+            {
+                return vec![];
+            }
+        } else if !has_tasks {
+            return vec![];
+        }
+        let router = current.parent().is_none().then(|| self.router());
         let mut effects = self.record_spawn(node);
         let Some(current) = self.node_mut(node) else {
             return effects;
         };
+        if let Some(router) = router
+            && !current
+                .spawn()
+                .is_some_and(|spawn| router.available(&spawn.tool))
+        {
+            current.set_root_model(router.pick_model_tool());
+        }
+        if !has_tasks {
+            return self.launch(node, None);
+        }
         if current.phase().is_terminal() {
             current.begin_turn();
         }
@@ -330,13 +339,17 @@ impl Tree {
         tasks: Vec<Content>,
         pending_prompts: Vec<Message>,
     ) -> Vec<Effect> {
+        let Some(current) = self.node(node) else {
+            return vec![];
+        };
+        let model = current.spawn().map(|spawn| ModelId {
+            source: spawn.tool.source.clone(),
+            name: spawn.tool.tool_name.clone(),
+        });
         let mut effects = Vec::new();
         let mut prompts = Vec::new();
         let mut updates = None;
-        if let Some(prepared) = self
-            .source()
-            .and_then(|source| source.prepare(self.node(node)?.contexts()))
-        {
+        if let Some(prepared) = self.source.prepare(current.contexts()) {
             match prepared {
                 PreparedPrompt::Full { text, sources } => {
                     effects.extend(self.emit(
@@ -365,7 +378,7 @@ impl Tree {
             prompts,
             updates,
             stop_reason: StopReason::End,
-            model: None,
+            model,
             adapter: None,
         };
         effects.extend(self.emit(node, user));

@@ -27,10 +27,6 @@ pub enum Phase {
 }
 
 impl Phase {
-    pub fn kind(&self) -> &str {
-        self.as_ref()
-    }
-
     pub fn is_busy(&self) -> bool {
         matches!(self, Self::Running | Self::Awaiting | Self::Suspended)
     }

@@ -34,9 +34,6 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub fn is_sync(&self) -> bool {
-        matches!(self, Mode::Sync)
-    }
     pub fn is_background(&self) -> bool {
         matches!(self, Mode::Background)
     }

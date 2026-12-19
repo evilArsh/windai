@@ -5,6 +5,7 @@ use agent::tree::{Node, Phase};
 use ai::{AdapterType, Content, Message, Model, Role, Tools, Usage};
 use serde_json::{Value, json};
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -83,7 +84,7 @@ async fn streamed_usage_stays_with_each_model_message_across_delegation_and_repl
     router.model(model).unwrap();
     let Tools::Function(tool) = router.tools().remove(0);
     let (agent, handle) = Agent::new(AgentOptions {
-        router,
+        source: Arc::new(router),
         session: path.clone(),
         cancel: Default::default(),
     });

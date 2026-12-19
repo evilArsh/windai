@@ -74,7 +74,6 @@ pub enum Kind {
         stop_reason: StopReason,
         #[serde(skip_serializing_if = "Option::is_none")]
         updates: Option<PromptChanges>,
-        /// Present only on a completed model response
         #[serde(skip_serializing_if = "Option::is_none")]
         model: Option<ModelId>,
         #[serde(skip_serializing_if = "Option::is_none")]

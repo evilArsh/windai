@@ -1,6 +1,7 @@
 use agent::block::BlockDelta;
 use agent::context::{Context, Contexts, Kind, StopReason, TurnId};
 use agent::log::{Log, fold};
+use agent::router::Router;
 use agent::tools::{CallOptions, Mode, ToolId};
 use agent::tree::event::{Effect, Event};
 use agent::tree::{NodeId, Outcome, Phase, Plan, Spawn, Step, TaskSnapshot, Tree};
@@ -62,7 +63,7 @@ impl Session {
         let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
         let (events, receiver) = broadcast::channel(256);
         Self {
-            tree: Tree::new(events),
+            tree: Tree::new(events, Arc::new(Router::new())),
             events: receiver,
             log: Log::open(&path),
             path,
@@ -126,7 +127,11 @@ impl Session {
                 assert_ne!(parent, &entry.turn_id);
             }
         }
-        let restored = Tree::restore(fold(records), broadcast::channel(2).0);
+        let restored = Tree::restore(
+            fold(records),
+            broadcast::channel(2).0,
+            Arc::new(Router::new()),
+        );
         assert_eq!(restored.all_node_ids(), self.tree.all_node_ids());
         assert!(restored.is_quiescent());
         for live in self.tree.nodes() {
@@ -461,7 +466,11 @@ fn a_reopened_model_fork_keeps_its_history_and_delivers_only_once() {
 
     s.complete(2, text(Role::Assistant, "child answer"), None);
     s.complete(1, text(Role::Assistant, "summary"), None);
-    s.tree = Tree::restore(fold(s.records()), broadcast::channel(16).0);
+    s.tree = Tree::restore(
+        fold(s.records()),
+        broadcast::channel(16).0,
+        Arc::new(Router::new()),
+    );
     assert!(s.tree.is_quiescent());
     assert_eq!(
         s.tree.node(2).unwrap().contexts().messages(),
@@ -1092,7 +1101,11 @@ fn adjacent_inputs_after_recovery_do_not_mix_turns() {
             || (entry.stop_reason() != Some(StopReason::ToolCalls)
                 && !entry.message_data().is_some_and(|msg| msg.role.is_tool()))
     });
-    s.tree = Tree::restore(fold(records), broadcast::channel(16).0);
+    s.tree = Tree::restore(
+        fold(records),
+        broadcast::channel(16).0,
+        Arc::new(Router::new()),
+    );
     let root = s.tree.node(1).unwrap();
     let interrupted = root.turn_id().clone();
     assert_eq!(root.phase(), Phase::Aborted);
@@ -1124,7 +1137,11 @@ fn a_reopened_session_skips_the_unfinished_call_and_accepts_a_new_task() {
     let mut s = Session::new();
     s.enqueue("interrupted task");
     s.call(tool(false, false));
-    s.tree = Tree::restore(fold(s.records()), broadcast::channel(16).0);
+    s.tree = Tree::restore(
+        fold(s.records()),
+        broadcast::channel(16).0,
+        Arc::new(Router::new()),
+    );
     assert!(s.tree.is_quiescent());
     let root = s.tree.node(1).unwrap();
     assert_eq!(root.current_turn().len(), 2);
@@ -1204,7 +1221,7 @@ fn a_missing_fork_spawn_does_not_hide_the_completed_parent() {
 
 #[test]
 fn queued_inputs_run_once_even_if_all_record_effects_are_discarded() {
-    let mut tree = Tree::new(broadcast::channel(8).0);
+    let mut tree = Tree::new(broadcast::channel(8).0, Arc::new(Router::new()));
     let enqueue = |input| Event::Enqueue {
         config: None,
         node: None,
@@ -1342,7 +1359,11 @@ fn denied_and_cancelled_forks_keep_input_and_history_for_later_turns() {
             Role::Assistant,
             if abort { "aborted" } else { "denied" },
         ));
-        let mut restored = Tree::restore(fold(s.records()), broadcast::channel(16).0);
+        let mut restored = Tree::restore(
+            fold(s.records()),
+            broadcast::channel(16).0,
+            Arc::new(Router::new()),
+        );
         assert_eq!(
             restored.node(2).unwrap().turn_id(),
             s.tree.node(2).unwrap().turn_id()

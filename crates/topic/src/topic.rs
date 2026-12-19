@@ -5,7 +5,6 @@ use super::storage::{self, SessionInfo, TopicFile};
 use super::{Result, Runtime, TopicError, TopicEvent};
 use agent::context::ModelId;
 use agent::handler::{Agent, AgentHandle, AgentOptions};
-use agent::router::Router;
 use agent::tree::Node;
 use mcp::McpEvent;
 use serde_json::{Map, Value};
@@ -338,22 +337,18 @@ impl Topic {
         let topic = self.id.clone();
         let key = id.clone();
         let cancel = self.cancel.child_token();
+        let source = self.source.clone();
         let (agent, handle) = spawn_blocking(move || {
             let session = storage::session_path(resources.store.dirs(), &topic, &key)?;
             Ok::<_, TopicError>(Agent::new(AgentOptions {
                 cancel,
-                router: Router::new(),
+                source,
                 session,
             }))
         })
         .await??;
         let events = handle.subscribe();
-        let job = tokio::spawn(
-            agent
-                .with_session(self.id.clone(), id.clone())
-                .with_source(self.source.clone())
-                .run(),
-        );
+        let job = tokio::spawn(agent.with_session(self.id.clone(), id.clone()).run());
         let task = tokio::spawn(forward_session(
             self.source.events.clone(),
             id.clone(),

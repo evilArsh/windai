@@ -42,17 +42,3 @@ impl fmt::Display for FunctionTool {
         }
     }
 }
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, schemars::JsonSchema)]
-pub struct FunctionCall {
-    /// Identifier for the tool call
-    pub call_id: String,
-    pub name: String,
-    pub arguments: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, schemars::JsonSchema)]
-pub struct FunctionCallOutput {
-    pub id: String,
-    pub content: Value,
-}
