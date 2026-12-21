@@ -8,6 +8,10 @@ pub fn is_name(value: &str) -> bool {
     !value.is_empty() && value.chars().all(is_name_char)
 }
 
+pub fn is_model_name(value: &str) -> bool {
+    (1..=32).contains(&value.len()) && value.chars().all(|c| c == '.' || is_name_char(c))
+}
+
 pub fn is_lower_name(value: &str) -> bool {
     first_and_rest(value, |c| c.is_ascii_lowercase())
 }
@@ -38,7 +42,16 @@ pub fn is_file_component(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_lower_name, is_name, is_symbol};
+    use super::{is_file_component, is_lower_name, is_model_name, is_name, is_symbol};
+
+    #[test]
+    fn model_names_allow_dots_and_at_most_32_ascii_characters() {
+        assert!(is_model_name("model-1.0_x"));
+        assert!(is_model_name(&"a".repeat(32)));
+        for invalid in ["", "a/b", "中文", &"a".repeat(33)] {
+            assert!(!is_model_name(invalid));
+        }
+    }
 
     #[test]
     fn a_name_holds_name_chars_and_at_least_one_of_them() {
@@ -63,6 +76,14 @@ mod tests {
         assert!(is_symbol("Mcp-Fetch"));
         for value in ["", "1abc", "-abc", "a b", "a!"] {
             assert!(!is_symbol(value), "{value} must not be a symbol");
+        }
+    }
+
+    #[test]
+    fn a_file_component_cannot_escape_its_parent() {
+        assert!(is_file_component("fetch"));
+        for value in ["", ".", "..", "a/b", "a\\b"] {
+            assert!(!is_file_component(value), "{value} must not be a component");
         }
     }
 }

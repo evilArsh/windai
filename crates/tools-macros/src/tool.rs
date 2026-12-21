@@ -81,6 +81,7 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream> {
     }
     let ident = &sig.ident;
     let factory = format_ident!("{ident}_tool");
+    let tool_name = format_ident!("{}_TOOL_NAME", ident.to_string().to_uppercase());
     let name = options
         .name
         .map(|n| n.value())
@@ -150,10 +151,12 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream> {
     Ok(quote! {
         #method
 
+        const #tool_name: &'static str = #name;
+
         fn #factory(__server: &str, __defaults: ::tools::ToolCapabilities) -> ::tools::ToolRoute<Self> {
             ::tools::ToolRoute::new::<#ty>(
                 __server,
-                #name,
+                Self::#tool_name,
                 #description,
                 #capabilities,
                 |__host: &Self, #binding, __ctx| { #call },

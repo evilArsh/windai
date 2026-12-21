@@ -35,10 +35,11 @@ pub(crate) enum Command {
 #[derive(Clone)]
 pub struct TopicHandle(Arc<Endpoint>);
 
-pub struct Scope(Weak<Endpoint>);
+#[derive(Clone)]
+pub struct WeakTopic(Weak<Endpoint>);
 
-impl Scope {
-    pub(crate) fn handle(&self) -> Result<TopicHandle> {
+impl WeakTopic {
+    pub fn upgrade(&self) -> Result<TopicHandle> {
         self.0.upgrade().map(TopicHandle).ok_or(TopicError::Closed)
     }
 }
@@ -58,8 +59,8 @@ impl TopicHandle {
         (Self(Arc::new(Endpoint { id, tx, cancel })), commands)
     }
 
-    pub fn scope(&self) -> Scope {
-        Scope(Arc::downgrade(&self.0))
+    pub fn downgrade(&self) -> WeakTopic {
+        WeakTopic(Arc::downgrade(&self.0))
     }
 
     pub fn id(&self) -> &str {

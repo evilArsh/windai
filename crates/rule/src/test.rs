@@ -2,6 +2,10 @@ use super::*;
 use crate::cond::{Arg, CompiledCond};
 use serde_json::json;
 
+fn compile_condition(raw: &Value) -> serde_json::Result<CompiledCond> {
+    serde_json::from_value::<Condition>(raw.clone()).map(Into::into)
+}
+
 fn ctx() -> EvalContext {
     EvalContext::new()
         .with("provider", "deepseek")
@@ -117,77 +121,77 @@ fn path_remove_through_non_object() {
 
 #[test]
 fn cond_compile_non_object() {
-    assert!(CompiledCond::compile(&json!("bad")).is_err());
-    assert!(CompiledCond::compile(&json!([])).is_err());
-    assert!(CompiledCond::compile(&json!(null)).is_err());
+    assert!(compile_condition(&json!("bad")).is_err());
+    assert!(compile_condition(&json!([])).is_err());
+    assert!(compile_condition(&json!(null)).is_err());
 }
 
 #[test]
 fn cond_compile_empty_obj() {
-    assert!(CompiledCond::compile(&json!({})).is_err());
+    assert!(compile_condition(&json!({})).is_err());
 }
 
 #[test]
 fn cond_compile_multi_key() {
-    assert!(CompiledCond::compile(&json!({"eq": [1, 2], "neq": [3, 4]})).is_err());
+    assert!(compile_condition(&json!({"eq": [1, 2], "neq": [3, 4]})).is_err());
 }
 
 #[test]
 fn cond_compile_unknown_op() {
-    assert!(CompiledCond::compile(&json!({"gt": [1, 2]})).is_err());
+    assert!(compile_condition(&json!({"gt": [1, 2]})).is_err());
 }
 
 #[test]
 fn cond_compile_exists_non_string() {
-    assert!(CompiledCond::compile(&json!({"exists": 123})).is_err());
-    assert!(CompiledCond::compile(&json!({"exists": ["a"]})).is_err());
+    assert!(compile_condition(&json!({"exists": 123})).is_err());
+    assert!(compile_condition(&json!({"exists": ["a"]})).is_err());
 }
 
 #[test]
 fn cond_compile_eq_neq_non_array() {
-    assert!(CompiledCond::compile(&json!({"eq": "bad"})).is_err());
-    assert!(CompiledCond::compile(&json!({"neq": 1})).is_err());
+    assert!(compile_condition(&json!({"eq": "bad"})).is_err());
+    assert!(compile_condition(&json!({"neq": 1})).is_err());
 }
 
 #[test]
 fn cond_compile_eq_neq_wrong_count() {
-    assert!(CompiledCond::compile(&json!({"eq": ["a"]})).is_err());
-    assert!(CompiledCond::compile(&json!({"eq": ["a", "b", "c"]})).is_err());
-    assert!(CompiledCond::compile(&json!({"neq": []})).is_err());
+    assert!(compile_condition(&json!({"eq": ["a"]})).is_err());
+    assert!(compile_condition(&json!({"eq": ["a", "b", "c"]})).is_err());
+    assert!(compile_condition(&json!({"neq": []})).is_err());
 }
 
 #[test]
 fn cond_compile_and_or_non_array() {
-    assert!(CompiledCond::compile(&json!({"and": "bad"})).is_err());
-    assert!(CompiledCond::compile(&json!({"or": 1})).is_err());
+    assert!(compile_condition(&json!({"and": "bad"})).is_err());
+    assert!(compile_condition(&json!({"or": 1})).is_err());
 }
 
 // ==================== 条件求值 ====================
 
 #[test]
 fn cond_eval_eq_types() {
-    let c = CompiledCond::compile(&json!({"eq": [42, "42"]})).unwrap();
+    let c = compile_condition(&json!({"eq": [42, "42"]})).unwrap();
     assert!(!c.eval(&json!({}), &EvalContext::new()).unwrap());
 }
 
 #[test]
 fn cond_eval_eq_bool_and_null() {
-    let t = CompiledCond::compile(&json!({"eq": [true, true]})).unwrap();
+    let t = compile_condition(&json!({"eq": [true, true]})).unwrap();
     assert!(t.eval(&json!({}), &EvalContext::new()).unwrap());
-    let n = CompiledCond::compile(&json!({"eq": [null, null]})).unwrap();
+    let n = compile_condition(&json!({"eq": [null, null]})).unwrap();
     assert!(n.eval(&json!({}), &EvalContext::new()).unwrap());
 }
 
 #[test]
 fn cond_eval_eq_value_ref() {
-    let c = CompiledCond::compile(&json!({"eq": ["$value", "hello"]})).unwrap();
+    let c = compile_condition(&json!({"eq": ["$value", "hello"]})).unwrap();
     assert!(c.eval(&json!("hello"), &EvalContext::new()).unwrap());
     assert!(!c.eval(&json!("world"), &EvalContext::new()).unwrap());
 }
 
 #[test]
 fn cond_eval_exists_nested() {
-    let c = CompiledCond::compile(&json!({"exists": "a.b"})).unwrap();
+    let c = compile_condition(&json!({"exists": "a.b"})).unwrap();
     assert!(
         c.eval(&json!({"a": {"b": 1}}), &EvalContext::new())
             .unwrap()
@@ -218,7 +222,7 @@ fn cond_eval_double_not() {
 
 #[test]
 fn cond_eval_missing_ctx_var_is_null() {
-    let c = CompiledCond::compile(&json!({"eq": ["$ctx.missing", null]})).unwrap();
+    let c = compile_condition(&json!({"eq": ["$ctx.missing", null]})).unwrap();
     assert!(c.eval(&json!({}), &EvalContext::new()).unwrap());
 }
 
@@ -429,9 +433,23 @@ fn map_value_no_match_no_default() {
     .unwrap();
     let mut body = json!({"x": "unknown"});
     rs.apply(&mut body, &EvalContext::new()).unwrap();
-    // remove_source 默认 false，源字段保留
     assert_eq!(body["x"], "unknown");
     assert!(body.get("y").is_none());
+}
+
+#[test]
+fn map_value_removes_source_before_merging_even_without_a_match() {
+    let rules = RuleSet::from_json(
+        r#"{"kind":"map_value","path":"x","mappings":{"a":{"x":"new"}},"remove_source":true}"#,
+    )
+    .unwrap();
+    let mut matched = json!({"x":"a"});
+    rules.apply(&mut matched, &EvalContext::new()).unwrap();
+    assert_eq!(matched, json!({"x":"new"}));
+
+    let mut unmatched = json!({"x":"unknown"});
+    rules.apply(&mut unmatched, &EvalContext::new()).unwrap();
+    assert_eq!(unmatched, json!({}));
 }
 
 #[test]
@@ -867,7 +885,7 @@ fn map_value_then_compute() {
 
 #[test]
 fn neq_with_value_ref_body() {
-    let c = CompiledCond::compile(&json!({"neq": ["$value", "str"]})).unwrap();
+    let c = compile_condition(&json!({"neq": ["$value", "str"]})).unwrap();
     assert!(c.eval(&json!({"a": 1}), &EvalContext::new()).unwrap());
 }
 
@@ -1248,4 +1266,29 @@ fn only_for_each_can_omit_its_path() {
     ] {
         assert!(RuleSet::from_json(&json!([rule]).to_string()).is_err());
     }
+}
+
+#[test]
+fn invalid_fields_and_mapping_targets_fail_during_compilation() {
+    for operation in [
+        json!({"kind":"remove","path":"x","extra":true}),
+        json!({"kind":"map_value","path":"x","mappings":{"a":1}}),
+        json!({"kind":"map_value","path":"x","mappings":{},"default":"wrong"}),
+    ] {
+        assert!(RuleSet::from_json(&json!([operation]).to_string()).is_err());
+    }
+}
+
+#[test]
+fn rule_formats_share_the_same_compiler() {
+    let op = json!({"kind":"set","path":"x","value":1});
+    for input in [op.clone(), json!([op]), json!({"rules":[op]})] {
+        let mut body = json!({});
+        RuleSet::from_json(&input.to_string())
+            .unwrap()
+            .apply(&mut body, &ctx())
+            .unwrap();
+        assert_eq!(body, json!({"x":1}));
+    }
+    assert!(RuleSet::from_json(r#"{"rules":[],"other":true}"#).is_err());
 }

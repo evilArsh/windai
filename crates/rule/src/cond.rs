@@ -1,6 +1,8 @@
 use super::EvalContext;
-use super::error::{Error, Result};
+use super::error::Result;
 use super::path;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone)]
@@ -9,55 +11,56 @@ pub enum Arg {
     Variable(String),
 }
 
-/// # examples
-///
-/// 1. [CompiledCond::Eq]
-/// ```json
-/// {
-///  "eq": ["$ctx.provider", "deepseek"]
-/// }
-/// ```
-///
-/// 2. [CompiledCond::Neq]
-/// ```json
-/// {
-///  "neq": ["$ctx.provider", "deepseek"]
-/// }
-/// ```
-///
-/// 3. [CompiledCond::Exists]
-/// ```json
-/// {
-///  "exists": ["reasoning_effort"]
-/// }
-/// ```
-///
-/// 4. [CompiledCond::And]
-/// ```json
-/// {
-///  "and": [
-///    {"eq": ["$ctx.provider", "deepseek"]},
-///    {"exists": ["reasoning_effort"]}
-///  ]
-/// }
-/// ```
-///
-/// 5. [CompiledCond::Or]
-/// ```json
-/// {
-///  "or": [
-///    {"eq": ["$ctx.provider", "deepseek"]},
-///    {"exists": ["reasoning_effort"]}
-///  ]
-/// }
-/// ```
-///
-/// 6. [CompiledCond::Not]
-/// ```json
-/// {
-///  "not": {"eq": ["$ctx.provider", "deepseek"]}
-/// }
-/// ```
+/// Use one operator per object. Comparisons treat strings starting with $ as variables.
+/// Use $value for the current root and $ctx.key for a context entry. Missing variables resolve to null
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Condition {
+    /// Match equal JSON values without converting types
+    Eq(
+        /// Two operands, each a JSON literal or a variable such as $value.role
+        [Value; 2],
+    ),
+    /// Match unequal JSON values without converting types
+    Neq(
+        /// Two operands, each a JSON literal or a variable such as $value.role
+        [Value; 2],
+    ),
+    /// Match an existing field even when its value is null
+    Exists(
+        /// Dot-separated key path relative to the current root, without a $value prefix
+        String,
+    ),
+    /// Require every condition to match
+    And(
+        /// Tests stop at the first failure. An empty list matches
+        Vec<Condition>,
+    ),
+    /// Require at least one condition to match
+    Or(
+        /// Tests stop at the first match. An empty list never matches
+        Vec<Condition>,
+    ),
+    /// Invert the result of a test
+    Not(
+        /// One condition evaluated against the same root and context
+        Box<Condition>,
+    ),
+}
+
+impl From<Condition> for CompiledCond {
+    fn from(value: Condition) -> Self {
+        match value {
+            Condition::Eq([a, b]) => Self::Eq(parse_arg(a), parse_arg(b)),
+            Condition::Neq([a, b]) => Self::Neq(parse_arg(a), parse_arg(b)),
+            Condition::Exists(path) => Self::Exists(path::segments(&path)),
+            Condition::And(items) => Self::And(items.into_iter().map(Self::from).collect()),
+            Condition::Or(items) => Self::Or(items.into_iter().map(Self::from).collect()),
+            Condition::Not(cond) => Self::Not(Box::new(Self::from(*cond))),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum CompiledCond {
     Eq(Arg, Arg),
@@ -69,67 +72,6 @@ pub enum CompiledCond {
 }
 
 impl CompiledCond {
-    pub fn compile(raw: &Value) -> Result<Self> {
-        let obj = raw
-            .as_object()
-            .ok_or_else(|| Error::Condition("condition must be an object".into()))?;
-        if obj.len() != 1 {
-            return Err(Error::Condition(format!(
-                "condition object must have exactly one key, got {}: {:?}",
-                obj.len(),
-                obj.keys().collect::<Vec<_>>()
-            )));
-        }
-        let (op, args) = obj
-            .iter()
-            .next()
-            .ok_or_else(|| Error::Condition("condition object must have exactly one key".into()))?;
-        match op.as_str() {
-            "eq" => {
-                let (a, b) = parse_two_args(args)?;
-                Ok(CompiledCond::Eq(a, b))
-            }
-            "neq" => {
-                let (a, b) = parse_two_args(args)?;
-                Ok(CompiledCond::Neq(a, b))
-            }
-            "exists" => {
-                let path_str = args
-                    .as_str()
-                    .ok_or_else(|| Error::Condition("exists requires a string path".into()))?;
-                let segs = path::segments(path_str);
-                Ok(CompiledCond::Exists(segs))
-            }
-            "and" => {
-                let arr = args.as_array().ok_or_else(|| {
-                    Error::Condition("and requires an array of conditions".into())
-                })?;
-                let subs = arr
-                    .iter()
-                    .map(CompiledCond::compile)
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(CompiledCond::And(subs))
-            }
-            "or" => {
-                let arr = args
-                    .as_array()
-                    .ok_or_else(|| Error::Condition("or requires an array of conditions".into()))?;
-                let subs = arr
-                    .iter()
-                    .map(CompiledCond::compile)
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(CompiledCond::Or(subs))
-            }
-            "not" => {
-                let sub = CompiledCond::compile(args)?;
-                Ok(CompiledCond::Not(Box::new(sub)))
-            }
-            _ => Err(Error::Condition(format!(
-                "unknown condition operator: {op}"
-            ))),
-        }
-    }
-
     pub fn eval(&self, body: &Value, ctx: &super::EvalContext) -> Result<bool> {
         match self {
             CompiledCond::Eq(a, b) => {
@@ -167,26 +109,11 @@ impl CompiledCond {
     }
 }
 
-fn parse_two_args(args: &Value) -> Result<(Arg, Arg)> {
-    let arr = args
-        .as_array()
-        .ok_or_else(|| Error::InvalidRule("eq/neq requires an array of two arguments".into()))?;
-    if arr.len() != 2 {
-        return Err(Error::Condition(format!(
-            "eq/neq requires exactly 2 arguments, got {}",
-            arr.len()
-        )));
+fn parse_arg(value: Value) -> Arg {
+    match value {
+        Value::String(name) if name.starts_with('$') => Arg::Variable(name),
+        value => Arg::Literal(value),
     }
-    Ok((parse_arg(&arr[0]), parse_arg(&arr[1])))
-}
-
-fn parse_arg(val: &Value) -> Arg {
-    if let Some(s) = val.as_str()
-        && s.starts_with('$')
-    {
-        return Arg::Variable(s.to_string());
-    }
-    Arg::Literal(val.clone())
 }
 
 fn resolve_arg(arg: &Arg, body: &Value, ctx: &EvalContext) -> Value {

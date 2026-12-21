@@ -10,7 +10,7 @@ use syn::{
 pub fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream> {
     let item: ItemImpl = parse2(input)?;
     let mut source: Option<LitStr> = None;
-    let mut server: Option<LitStr> = None;
+    let mut server: Option<Expr> = None;
     let mut router: Ident = parse_quote!(tool_router);
     let mut defaults: Expr = parse_quote!(::tools::ToolCapabilities::STANDARD);
     let mut host = false;
@@ -76,8 +76,8 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream> {
         ));
     }
     let server = server
-        .or_else(|| source.clone())
         .map(|s| quote!(#s))
+        .or_else(|| source.as_ref().map(|s| quote!(#s)))
         .unwrap_or(quote!(stringify!(#ty)));
     let (generics, _, where_clause) = item.generics.split_for_impl();
     let handler = if host {

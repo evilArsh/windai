@@ -23,7 +23,6 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::task::spawn_blocking;
 use tokio::time::{MissedTickBehavior, interval};
-use tools::ToolHost;
 use topic::{Allocator, Result, SessionInfo, TopicError, TopicEvent, TopicHandle};
 use utils::dirs::{AppDirs, canonical_directory};
 
@@ -103,6 +102,7 @@ pub struct Current {
 
 pub struct Backend {
     allocator: Allocator,
+    guides: guide::GuideView,
     topic: TopicHandle,
     cache: Cache,
 }
@@ -123,8 +123,10 @@ impl Backend {
         })?;
         let hash = Sha256::digest(work.as_os_str().as_encoded_bytes());
         let id = nanoid::nanoid!(21, &nanoid::alphabet::SAFE, |size| hash[..size].to_vec());
-        let hosts: Vec<Arc<dyn ToolHost>> = vec![Arc::new(TuiTools)];
-        let mut allocator = Allocator::open_with_hosts(dirs.clone(), Default::default(), hosts)?;
+        let mut guides = guide::GuideRegistry::builtin(module_builtin::registry())?;
+        guides.register_host(Arc::new(TuiTools))?;
+        let guides = Arc::new(guides);
+        let mut allocator = guides.open(dirs.clone(), Default::default())?;
         let topic = match allocator.open_topic(&id).await {
             Err(TopicError::Io { path, source })
                 if source.kind() == ErrorKind::NotFound && path == dirs.topic_dir(&id) =>
@@ -133,6 +135,7 @@ impl Backend {
             }
             other => other?,
         };
+        let guides = guides.view(&topic.runtime().await?.resources);
         let snapshot = topic.snapshot().await?;
         if snapshot.work_directory != work {
             return Err(TopicError::TopicFile {
@@ -147,6 +150,7 @@ impl Backend {
         let cache = Cache::new(limit, session_id());
         Ok(Self {
             allocator,
+            guides,
             topic,
             cache,
         })
@@ -207,7 +211,7 @@ impl Backend {
             }
             Request::Edit(operation) => {
                 let reply = operation
-                    .run(self.allocator.modules(), &self.topic)
+                    .run(self.allocator.modules(), &self.topic, &self.guides)
                     .await
                     .map_err(|e| e.to_string());
                 return Ok(Update::Edited(reply));
@@ -333,6 +337,8 @@ impl Backend {
 
 #[cfg(test)]
 mod tests {
+    mod schema;
+
     use super::{Backend, Current, Reason, Request, Resource, SessionRow, Update};
     use agent::context::{Context, Kind, ModelId, TurnId};
     use agent::log::Log;
@@ -352,43 +358,64 @@ mod tests {
 
     #[tokio::test]
     async fn builtin_tools_describe_their_arguments_and_fields() {
-        fn check_schema(path: &str, schema: &Value) {
-            assert!(
-                schema["description"]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty()),
-                "missing description for {path}"
-            );
-            for key in ["properties", "$defs"] {
-                if let Some(fields) = schema[key].as_object() {
-                    for (name, field) in fields {
-                        check_schema(&format!("{path}.{name}"), field);
-                    }
-                }
-            }
-        }
-
         let tmp = TempDir::new().unwrap();
         let app = Backend::open(AppDirs::under(tmp.path()), tmp.path(), NonZeroUsize::MIN)
             .await
             .unwrap();
         let session = app.topic.open_session("tools").await.unwrap();
-        let tools = session.router().await.unwrap().tools();
-        assert!(!tools.is_empty());
-        for Tools::Function(tool) in tools {
+        let mut router = session.router().await.unwrap().as_ref().clone();
+        router
+            .model(ai::Model::new(
+                "demo",
+                "test",
+                "chat",
+                "Delegate a request",
+                ai::AdapterType::OpenAICompletion,
+                "https://example.invalid",
+                "test",
+            ))
+            .unwrap();
+        let routes = router.route_views();
+        assert!(routes.iter().any(|route| route.id.is_model()));
+        assert!(routes.iter().any(|route| !route.id.is_model()));
+        let mut missing = Vec::new();
+        for Tools::Function(tool) in router.tools() {
             assert!(
                 tool.description.is_some_and(|s| !s.trim().is_empty()),
                 "missing description for {}",
                 tool.name
             );
             let parameters = tool.parameters.unwrap();
-            let fields = &parameters["properties"];
-            check_schema(&format!("{}.params", tool.name), &fields["params"]);
-            if let Some(options) = fields.get("options") {
-                check_schema(&format!("{}.options", tool.name), options);
-            }
+            assert!(parameters["properties"].get("params").is_some());
+            schema::check(&tool.name, &parameters, false, &mut missing);
         }
         app.allocator.shutdown().await;
+        assert!(
+            missing.is_empty(),
+            "missing descriptions:\n{}",
+            missing.join("\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn guide_pages_describe_their_schemas() {
+        let tmp = TempDir::new().unwrap();
+        let app = Backend::open(AppDirs::under(tmp.path()), tmp.path(), NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        let mut missing = Vec::new();
+        let mut schemas = 0;
+        for id in app.guides.index().keys() {
+            let page = app.guides.read(id).unwrap();
+            schemas += schema::check_page(id, &page.content, &mut missing);
+        }
+        app.allocator.shutdown().await;
+        assert!(schemas > 0, "no schemas found in guide pages");
+        assert!(
+            missing.is_empty(),
+            "missing descriptions:\n{}",
+            missing.join("\n")
+        );
     }
 
     #[test]
@@ -586,7 +613,7 @@ mod tests {
         fs::create_dir_all(mod_dir.join("models")).unwrap();
         fs::write(
             mod_dir.join("mod.json"),
-            json!({"name":name,"version":1,"default_enabled":true}).to_string(),
+            json!({"name":name,"version":"1","default_enabled":true}).to_string(),
         )
         .unwrap();
         fs::write(mod_dir.join("models").join("test.json"), json!({

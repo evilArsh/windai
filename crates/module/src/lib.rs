@@ -1,16 +1,19 @@
+mod edit;
 mod error;
+mod id;
 mod manifest;
-mod models;
 mod package;
-mod prompt;
-mod scan;
-mod skills;
+mod provider;
+mod registry;
+mod snapshot;
 mod store;
-mod summary;
-
-pub use error::{ModError, Result};
-pub use manifest::valid_name;
-pub use store::{
-    Loaded, ModDiagnostic, ModFiles, ModInfo, ModPreview, ModelRule, ModuleStore, RulePreview, View,
-};
-pub use summary::{ResourceInfo, ResourceKind};
+pub use edit::{ModFiles, ModPreview};
+pub use error::{Error, Result};
+pub use id::{ModId, ResourceKey, ResourceTypeId};
+pub use manifest::{MOD_MANIFEST, Manifest, ModInfo};
+pub use package::ModPackage;
+pub use provider::{ResourceDescriptor, ResourceDiagnostic, ResourceProvider, ResourceStatus};
+pub use registry::ResourceRegistry;
+pub use snapshot::{ActiveView, ModSnapshot, ModuleSnapshot, ResourceSnapshot};
+pub use store::ModuleStore;
+pub use utils::dirs::AppDirs;

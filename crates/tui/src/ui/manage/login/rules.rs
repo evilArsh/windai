@@ -1,29 +1,28 @@
 use crate::ui::{REASONS, Reason};
 use ai::{AdapterType, Provider};
+use rule::{Operation, Rule};
 use serde_json::{Map, Value, json};
 
-pub(super) fn rules(provider: Provider, adapter: AdapterType) -> Value {
+pub(super) fn rules(provider: Provider, adapter: AdapterType) -> Rule {
+    let path = Reason::KEY.into();
     match (provider, adapter) {
-        (_, AdapterType::DeepSeekOcr) => return json!([]),
+        (_, AdapterType::DeepSeekOcr) => Rule::Many(vec![]),
         (Provider::HuaweiMaaS, AdapterType::OpenAIResponses) => {
-            return json!([{"kind":"remove", "path":Reason::KEY}]);
+            Rule::Many(vec![Operation::Remove { path }])
         }
-        _ => (),
+        _ => Rule::Many(vec![Operation::MapValue {
+            path,
+            mappings: REASONS
+                .iter()
+                .map(|&level| (level.label().into(), parameters(provider, adapter, level)))
+                .collect(),
+            default: Some(Map::new()),
+            remove_source: true,
+        }]),
     }
-    let mappings: Map<_, _> = REASONS
-        .iter()
-        .map(|&level| (level.label().into(), parameters(provider, adapter, level)))
-        .collect();
-    json!([{
-        "kind": "map_value",
-        "path": Reason::KEY,
-        "mappings": mappings,
-        "default": {},
-        "remove_source": true
-    }])
 }
 
-fn parameters(provider: Provider, adapter: AdapterType, level: Reason) -> Value {
+fn parameters(provider: Provider, adapter: AdapterType, level: Reason) -> Map<String, Value> {
     use Provider::*;
     use Reason::{High, Low, Max, Medium, XHigh};
 
@@ -37,31 +36,35 @@ fn parameters(provider: Provider, adapter: AdapterType, level: Reason) -> Value 
         (Kimi | Zhipu, Medium) => High,
         _ => level,
     };
+    let mut params = Map::new();
     match (provider, adapter) {
-        (BaiduQianfan, _) | (XiaomiMiMo | HuaweiMaaS, AdapterType::OpenAICompletion) => {
-            json!({"thinking":{"type":mode}})
-        }
-        (_, AdapterType::OpenAIResponses) => json!({"reasoning":{"effort":effort.label()}}),
-        (SiliconFlow, _) => json!({"enable_thinking":thinking}),
-        (DeepSeek, _) => {
-            let mut params = json!({"thinking":{"type":mode}});
-            if thinking {
-                params["reasoning_effort"] = json!(effort.label());
+        (BaiduQianfan, _) | (XiaomiMiMo | HuaweiMaaS | DeepSeek, AdapterType::OpenAICompletion) => {
+            params.insert("thinking".into(), json!({"type":mode}));
+            if provider == DeepSeek && thinking {
+                params.insert("reasoning_effort".into(), effort.label().into());
             }
-            params
         }
-        (Qwen, _) => {
-            let budget = match level {
-                Low => 4_096,
-                Medium => 16_384,
-                High => 32_768,
-                XHigh => 65_536,
-                Reason::None | Max => return json!({"enable_thinking":thinking}),
-            };
-            json!({"enable_thinking":true,"thinking_budget":budget})
+        (_, AdapterType::OpenAIResponses) => {
+            params.insert("reasoning".into(), json!({"effort":effort.label()}));
         }
-        _ => json!({"reasoning_effort":effort.label()}),
+        (SiliconFlow | Qwen, _) => {
+            params.insert("enable_thinking".into(), thinking.into());
+            if provider == Qwen {
+                let budget = match level {
+                    Low => 4096,
+                    Medium => 16384,
+                    High => 32768,
+                    XHigh => 65536,
+                    Reason::None | Max => return params,
+                };
+                params.insert("thinking_budget".into(), budget.into());
+            }
+        }
+        _ => {
+            params.insert("reasoning_effort".into(), effort.label().into());
+        }
     }
+    params
 }
 
 #[cfg(test)]
@@ -69,11 +72,11 @@ mod tests {
     use super::{REASONS, Reason, rules};
     use ai::AdapterType::{self, DeepSeekOcr, OpenAICompletion, OpenAIResponses};
     use ai::Provider::{self, *};
-    use rule::{EvalContext, RuleSet};
+    use rule::EvalContext;
     use serde_json::{Value, json};
 
     fn apply(provider: Provider, adapter: AdapterType, mut body: Value) -> Value {
-        let rules = RuleSet::from_json(&rules(provider, adapter).to_string()).unwrap();
+        let rules = rules(provider, adapter).compile().unwrap();
         rules.apply(&mut body, &EvalContext::new()).unwrap();
         body
     }
@@ -179,6 +182,6 @@ mod tests {
         let mut expected = body;
         expected["reasoning"]["effort"] = json!("xhigh");
         assert_eq!(apply(OpenAI, OpenAIResponses, input), expected);
-        assert_eq!(rules(DeepSeek, DeepSeekOcr), json!([]));
+        assert!(rules(DeepSeek, DeepSeekOcr).operations().is_empty());
     }
 }

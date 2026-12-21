@@ -12,12 +12,13 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use login::Setup;
-use module::{ModFiles, ModelRule, valid_name};
+use module::{MOD_MANIFEST, Manifest, ModFiles, ModId};
+use module_models::ModelRule;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Span;
 use ratatui::widgets::{Block, BorderType, Clear};
-use serde_json::{Value, json};
+use serde_json::json;
 use topic::{ModName, ModelKey, RuleExample};
 use utils::name::is_file_component;
 
@@ -47,6 +48,7 @@ impl Field {
 }
 
 struct Preview {
+    title: String,
     body: String,
     scroll: usize,
     buttons: Option<Buttons<2>>,
@@ -56,6 +58,7 @@ struct Preview {
 impl Preview {
     fn new(body: String) -> Self {
         Self {
+            title: "Confirm changes".into(),
             body,
             scroll: 0,
             buttons: Some(Buttons::new(["Confirm", "Back"])),
@@ -74,19 +77,21 @@ pub(super) struct Management {
     error: Option<String>,
 }
 
-fn pretty(value: &Value) -> String {
+fn pretty(value: &impl serde::Serialize) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 
 fn new_mod(name: &str, enabled: bool) -> ModFiles {
-    let mut manifest = json!({"name": name, "version": 1});
-    if enabled {
-        manifest["default_enabled"] = json!(true);
-    }
+    let manifest = Manifest {
+        name: name.into(),
+        version: "1".into(),
+        default_enabled: enabled,
+        description: None,
+    };
     ModFiles {
-        name: name.to_owned(),
+        id: ModId::new(name.to_owned()).expect("validated Mod name"),
         revision: None,
-        files: [("mod.json".to_owned(), pretty(&manifest))].into(),
+        files: [(MOD_MANIFEST.to_owned(), pretty(&manifest))].into(),
     }
 }
 
@@ -132,7 +137,7 @@ impl Management {
         self.active = self
             .fields
             .iter()
-            .position(|f| f.path == "mod.json")
+            .position(|f| f.path == MOD_MANIFEST)
             .unwrap_or(0);
         self.target = Target::Files(files);
     }
@@ -143,9 +148,10 @@ impl Management {
         self.error = None;
         match result {
             Err(error) => self.error = Some(error),
-            Ok(EditReply::Spec(spec)) => {
+            Ok(EditReply::Help(page)) => {
                 self.preview = Some(Preview {
-                    body: pretty(&spec),
+                    title: page.title,
+                    body: pretty(&page.content),
                     scroll: 0,
                     buttons: None,
                     login_change: None,
@@ -154,10 +160,7 @@ impl Management {
             Ok(EditReply::Files(files)) => self.edit_files(files),
             Ok(EditReply::Rule(rule)) => {
                 self.fields = vec![
-                    Field::new(
-                        "Rule JSON",
-                        &pretty(rule.rule.as_ref().unwrap_or(&Value::Null)),
-                    ),
+                    Field::new("Rule JSON", &pretty(&rule.rule)),
                     Field::new(
                         "Sample request JSON",
                         &pretty(
@@ -177,22 +180,13 @@ impl Management {
             }
             Ok(EditReply::Preview(report)) => {
                 let mut body = format!(
-                    "{}  v{}\n\nChanged files\n{}\n\nModels       {}\nChat models  {}\n\nAffects all topics using this Mod.",
-                    report.info.name,
-                    report.info.version,
-                    report.files.join("\n"),
-                    report.models.len(),
-                    report.usable_llms.len()
+                    "{}  v{}\n\nChanged files\n{}\n\nAffects all topics using this Mod.",
+                    report.info.manifest.name,
+                    report.info.manifest.version,
+                    report.files.join("\n")
                 );
-                if catalog.removes_last_llm(&Resource::Mod(report.info.name.clone()))
-                    && !report.usable_llms.iter().any(|name| {
-                        catalog
-                            .snapshot
-                            .models
-                            .iter()
-                            .find(|m| m.id.source == report.info.name && &m.id.name == name)
-                            .is_none_or(|m| m.enabled)
-                    })
+                if report.files.iter().any(|path| path.starts_with("models/"))
+                    && catalog.removes_last_llm(&Resource::Mod(report.info.id.to_string()))
                 {
                     body.insert_str(0, "This topic will have no chat model.\n\n");
                 }
@@ -327,9 +321,9 @@ impl Management {
         match key.code {
             KeyCode::F(1) if self.filename.is_none() => {
                 let spec = if matches!(self.target, Target::Rule(_)) {
-                    EditRequest::RuleSpec
+                    EditRequest::Help(guide::RULE_GUIDE)
                 } else {
-                    EditRequest::ModSpec
+                    EditRequest::Help(guide::MOD_GUIDE)
                 };
                 return Some(self.submit(spec));
             }
@@ -349,7 +343,7 @@ impl Management {
                 if matches!(self.target, Target::Name) && (key.code == KeyCode::Enter || ctrl) =>
             {
                 let name = self.fields[0].input.value.trim();
-                if !valid_name(name) || !is_file_component(name) {
+                if ModId::new(name.to_owned()).is_err() || !is_file_component(name) {
                     self.error = Some("Invalid Mod name".into());
                 } else {
                     self.edit_files(new_mod(name, false));
@@ -429,14 +423,8 @@ impl Management {
                 34
             },
         );
-        let title = if self.preview.as_ref().is_some_and(|p| p.buttons.is_none()) {
-            if matches!(self.target, Target::Rule(_)) {
-                "Rule syntax".to_owned()
-            } else {
-                "Mod format".to_owned()
-            }
-        } else if self.preview.is_some() {
-            "Confirm changes".to_owned()
+        let title = if let Some(preview) = &self.preview {
+            preview.title.clone()
         } else if self.filename.is_some() {
             "Add file".into()
         } else {
@@ -444,7 +432,7 @@ impl Management {
                 Target::Loading => "Loading config".into(),
                 Target::Name => "New Mod".into(),
                 Target::Login(_) => "Add a model".into(),
-                Target::Files(files) => format!("Mod · {}", files.name),
+                Target::Files(files) => format!("Mod · {}", files.id),
                 Target::Rule(rule) => format!("Model rule · {}/{}", rule.source, rule.model),
                 Target::Disable(_) => return,
             }

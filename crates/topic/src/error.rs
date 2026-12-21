@@ -1,12 +1,12 @@
 use agent::context::ModelId;
 use agent::error::CoreError;
-use module::ModError;
+use module::Error as ModuleError;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
 pub enum TopicError {
     #[error(transparent)]
-    Mod(#[from] ModError),
+    Mod(#[from] ModuleError),
 
     #[error(transparent)]
     Agent(#[from] CoreError),

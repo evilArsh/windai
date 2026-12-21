@@ -3,24 +3,30 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::fmt;
 
-#[derive(Clone, Serialize, PartialEq)]
+/// Model settings available to request rewrite rules through $ctx
+#[derive(Clone, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct Model {
-    /// the source where this model from (.eg mod_a)
+    /// ID of the Mod that registered this model
     pub source: String,
-    /// Provider identifier shared by models across Mods.
+    /// Provider ID shared by models using the same service
     pub provider: String,
-    /// model's unique name
+    /// Local name used to address the model within its Mod
     pub name: String,
+    /// Help text shown to callers choosing a model
     pub description: String,
+    /// Protocol that determines the request body format
     pub adapter: AdapterType,
+    /// Service URL before the endpoint path is appended
     pub base_url: String,
     #[serde(skip)]
     pub api_key: String,
-    /// An absent or empty path selects the adapter's default endpoint
+    /// Path relative to the service URL. Null or an empty string selects the adapter default
     pub endpoint: Option<String>,
+    /// Advertised token capacity as text, or null for OCR and unspecified limits
     pub context_window: Option<String>,
+    /// Request settings available when building the rule context
     pub config: Option<Map<String, Value>>,
-    /// JSON array of operations that rewrite the request body
+    /// Serialized JSON array of rewrite operations, or null when no rule is configured
     pub rule_str: Option<String>,
 }
 

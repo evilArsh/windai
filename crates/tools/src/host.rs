@@ -26,6 +26,9 @@ pub struct ToolRequest {
 
 pub trait ToolHost: Send + Sync {
     fn source(&self) -> &str;
+    fn instructions(&self) -> Option<&str> {
+        None
+    }
     fn list_tools(&self) -> Vec<Tool>;
     fn get_tool(&self, request: &ToolRequest) -> Option<Tool> {
         self.list_tools()

@@ -1,7 +1,6 @@
 use crate::error::{CoreError, Result};
 use ai::{Body, Model};
 use rule::{EvalContext, RuleSet};
-use serde_json::Value;
 
 /// Build the `$ctx` context
 pub(crate) fn context_of(model: &Model) -> EvalContext {
@@ -25,21 +24,12 @@ pub(crate) fn apply_rules_to_body(
     Ok(())
 }
 
-pub(crate) fn compile_rules(rule_str: &str) -> Result<RuleSet> {
-    let value: Value = serde_json::from_str(rule_str)
-        .map_err(|error| CoreError::Denied(format!("rules are not valid JSON: {error}")))?;
-    if !value.is_array() {
-        return Err(CoreError::Denied("rules must be a JSON array".to_string()));
-    }
-    RuleSet::from_json(rule_str).map_err(denied)
-}
-
 pub(crate) fn rules_of(model: &Model) -> Result<Option<RuleSet>> {
     model
         .rule_str
         .as_deref()
         .map(str::trim)
-        .map(compile_rules)
+        .map(RuleSet::from_json)
         .transpose()
         .map_err(|error| {
             CoreError::Denied(format!(

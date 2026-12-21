@@ -1,6 +1,6 @@
 use super::{Result, TopicError, error::io};
 use agent::context::ModelId;
-use module::valid_name;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -137,7 +137,10 @@ impl TopicFile {
             source,
         })?;
         if file.version != TOPIC_VERSION
-            || file.enabled_mods.iter().any(|name| !valid_name(name))
+            || file
+                .enabled_mods
+                .iter()
+                .any(|name| module::ModId::new(name.clone()).is_err())
             || file.id != id
             || !file.work_directory.is_absolute()
         {

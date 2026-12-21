@@ -50,10 +50,14 @@ fn configure(root: &Path, label: &str) {
             .expect("install service");
     }
     let manifest = json!({
-        "name":"demo", "version":1, "default_enabled":true,
-        "mcp_servers":{"test":{"command":format!("./{file}"),"args":["--serve",label]}}
+        "name":"demo", "version":"1", "default_enabled":true
     });
     fs::write(root.join("mod.json"), manifest.to_string()).expect("manifest");
+    fs::create_dir_all(root.join("mcp")).expect("mcp directory");
+    let servers = json!({
+        "test":{"command":format!("./{file}"),"args":["--serve",label]}
+    });
+    fs::write(root.join("mcp/servers.json"), servers.to_string()).expect("servers");
 }
 
 async fn until(condition: impl Fn() -> bool) {

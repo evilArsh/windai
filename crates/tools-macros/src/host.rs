@@ -56,7 +56,7 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream> {
         )
     };
     let methods: [syn::ImplItemFn; 6] = [
-        parse_quote! {fn source(&self) -> &str { #source }},
+        parse_quote! {fn source(&self) -> &str { Self::SOURCE }},
         parse_quote! {fn list_tools(&self) -> ::std::vec::Vec<::tools::Tool> { #routes.list_all() }},
         parse_quote! {
             fn get_tool(&self, request: &::tools::ToolRequest) -> ::std::option::Option<::tools::Tool> {
@@ -88,5 +88,11 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream> {
             item.items.push(ImplItem::Fn(method));
         }
     }
-    Ok(quote!(#helper #item))
+    let (generics, _, where_clause) = item.generics.split_for_impl();
+    Ok(quote! {
+        impl #generics #ty #where_clause {
+            pub const SOURCE: &'static str = #source;
+        }
+        #helper #item
+    })
 }

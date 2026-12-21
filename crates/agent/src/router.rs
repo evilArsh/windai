@@ -49,6 +49,12 @@ struct DeclaredTool {
     capabilities: ToolCapabilities,
 }
 
+#[derive(Clone)]
+pub struct RouteView {
+    pub id: ToolId,
+    pub tool: Tool,
+}
+
 #[derive(Clone, Default)]
 pub struct Router {
     models: BTreeMap<ToolId, Arc<RegisteredModel>>,
@@ -58,12 +64,6 @@ pub struct Router {
 impl Router {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn with_defaults() -> Result<Self> {
-        let mut router = Self::new();
-        router.tool_hosts(tools::hosts())?;
-        Ok(router)
     }
 
     pub fn tool_hosts(
@@ -105,20 +105,78 @@ impl Router {
         if source == MODEL_SOURCE || self.tool_host.contains_key(&source) {
             return Err(CoreError::ToolNameConflict { name: source });
         }
+        let mut addresses = std::collections::BTreeSet::new();
+        for tool in host.list_tools() {
+            let id = ToolId::new(&source, &tool.source, &tool.server_name, &tool.tool_name);
+            if !addresses.insert(id.clone()) {
+                return Err(CoreError::ToolNameConflict {
+                    name: id.to_string(),
+                });
+            }
+        }
         self.tool_host.insert(source, host);
         Ok(self)
+    }
+
+    pub fn instructions(&self) -> impl Iterator<Item = &str> {
+        self.tool_host
+            .values()
+            .filter_map(|host| host.instructions())
     }
 
     pub fn tools(&self) -> Vec<Tools> {
         self.prepare_tools().declarations
     }
 
+    pub fn route_views(&self) -> Vec<RouteView> {
+        let mut names = ToolNames::default();
+        let mut routes = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut add = |id: ToolId, tool: Tool| {
+            let Some(name) = names.encode(&id) else {
+                return;
+            };
+            if !seen.insert(name.clone()) {
+                log::warn!("duplicate tool declaration {name}, skipped");
+                return;
+            }
+            routes.push(RouteView { id, tool });
+        };
+        for (id, model) in &self.models {
+            if !model.model().api_key.is_empty() {
+                add(id.clone(), tools::tool_of(model.model()));
+            }
+        }
+        for (host_source, host) in &self.tool_host {
+            let mut host_tools = host.list_tools();
+            host_tools.sort_by(|left, right| {
+                (&left.source, &left.server_name, &left.tool_name).cmp(&(
+                    &right.source,
+                    &right.server_name,
+                    &right.tool_name,
+                ))
+            });
+            for tool in host_tools {
+                let id = ToolId::new(
+                    host_source,
+                    &tool.source,
+                    &tool.server_name,
+                    &tool.tool_name,
+                );
+                add(id, tool);
+            }
+        }
+        routes
+    }
+
     pub(crate) fn prepare_tools(&self) -> RequestTools {
         let mut request = RequestTools::default();
         let mut names = ToolNames::default();
-        let mut declare = |id: ToolId, tool: Tool| {
+        for route in self.route_views() {
+            let id = route.id;
+            let tool = route.tool;
             let Some(name) = names.encode(&id) else {
-                return;
+                continue;
             };
             let declared = DeclaredTool {
                 id,
@@ -126,35 +184,10 @@ impl Router {
             };
             if request.entries.contains_key(&name) {
                 log::warn!("duplicate tool declaration {name}, skipped");
-                return;
+                continue;
             }
             request.entries.insert(name.clone(), declared);
             request.declarations.push(tools::declaration(name, &tool));
-        };
-        for (id, model) in &self.models {
-            if model.model().api_key.is_empty() {
-                continue;
-            }
-            declare(id.clone(), tools::tool_of(model.model()));
-        }
-        for (host_source, host) in &self.tool_host {
-            let mut tools = host.list_tools();
-            tools.sort_by(|left, right| {
-                (&left.source, &left.server_name, &left.tool_name).cmp(&(
-                    &right.source,
-                    &right.server_name,
-                    &right.tool_name,
-                ))
-            });
-            for tool in tools {
-                let id = ToolId::new(
-                    host_source,
-                    &tool.source,
-                    &tool.server_name,
-                    &tool.tool_name,
-                );
-                declare(id, tool);
-            }
         }
         request
     }
@@ -274,7 +307,7 @@ impl RequestTools {
 mod tests {
     use super::{
         CatalogQuery, Contexts, CoreError, Router, Spawn, Step, Tool, ToolCapabilities, ToolHost,
-        ToolId,
+        ToolId, ToolNames,
     };
     use crate::context::{Context, Kind, TurnId};
     use crate::handler::Command;
@@ -299,6 +332,43 @@ mod tests {
 
     fn model(name: &str, adapter: AdapterType) -> Model {
         Model::new("demo", "test_host", name, "", adapter, "", "test")
+    }
+
+    #[test]
+    fn route_views_include_available_models_and_host_tools() {
+        let mut router = Router::new();
+        let mut model = model("chat", AdapterType::OpenAICompletion);
+        model.api_key = "key".into();
+        router.model(model).unwrap();
+        router.tool_host(Arc::new(Host::new("local"))).unwrap();
+
+        let routes = router.route_views();
+        assert_eq!(routes.len(), 2);
+        assert!(routes.iter().any(|route| route.id.is_model()));
+        assert!(routes.iter().any(|route| !route.id.is_model()));
+
+        let declarations = router.tools();
+        let model_route = routes.iter().find(|route| route.id.is_model()).unwrap();
+        let model_name = ToolNames::default().encode(&model_route.id).unwrap();
+        let Tools::Function(declaration) = declarations
+            .iter()
+            .find(|declaration| matches!(declaration, Tools::Function(function) if function.name == model_name))
+            .unwrap();
+        let Tools::Function(expected) = crate::tools::declaration(model_name, &model_route.tool);
+        assert_eq!(declaration.parameters, expected.parameters);
+    }
+
+    #[test]
+    fn route_views_exclude_models_without_api_keys() {
+        let mut router = Router::new();
+        let mut model = model("missing-key", AdapterType::OpenAICompletion);
+        model.api_key.clear();
+        router.model(model).unwrap();
+        router.tool_host(Arc::new(Host::new("local"))).unwrap();
+
+        let routes = router.route_views();
+        assert_eq!(routes.len(), 1);
+        assert!(!routes[0].id.is_model());
     }
 
     struct Host {
@@ -359,6 +429,20 @@ mod tests {
                 }
             })
         }
+    }
+
+    #[test]
+    fn a_duplicate_route_rejects_the_host_without_reserving_the_source() {
+        let mut router = Router::new();
+        let host = Arc::new(Host::new("local"));
+        let tool = host.list_tools().pop().unwrap();
+        host.tools.lock().unwrap().push(tool);
+        assert!(matches!(
+            router.tool_host(host),
+            Err(crate::error::CoreError::ToolNameConflict { .. })
+        ));
+        router.tool_host(Arc::new(Host::new("local"))).unwrap();
+        assert_eq!(router.route_views().len(), 1);
     }
 
     #[test]

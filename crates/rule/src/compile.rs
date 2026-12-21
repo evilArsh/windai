@@ -1,13 +1,14 @@
 use super::{
     EvalContext,
-    cond::CompiledCond,
+    cond::{CompiledCond, Condition},
     error::{Error, Result},
     path,
 };
 use evalexpr::{self, ContextWithMutableVariables, HashMapContext, Node};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
 pub struct RuleSet {
@@ -15,44 +16,16 @@ pub struct RuleSet {
 }
 
 impl RuleSet {
-    fn parse(json_str: &str) -> Result<Vec<CompiledOp>> {
-        let raw: Value = serde_json::from_str(json_str)
-            .map_err(|e| Error::InvalidRule(format!("failed to parse rule JSON: {e}")))?;
-        let rules = match raw {
-            Value::Array(rules) => rules,
-            Value::Object(mut object) => match object.remove("rules") {
-                Some(Value::Array(rules)) => rules,
-                Some(_) => {
-                    return Err(Error::InvalidRule(
-                        "the `rules` field must be an array".into(),
-                    ));
-                }
-                None => {
-                    return Err(Error::InvalidRule(
-                        "rules must be an array or an object holding a `rules` array".into(),
-                    ));
-                }
-            },
-            _ => return Err(Error::InvalidRule("rules must be a JSON array".into())),
-        };
-        let mut ops = Vec::new();
-        for raw_op in rules {
-            let raw_op: RawOp = serde_json::from_value(raw_op)
-                .map_err(|e| Error::InvalidRule(format!("failed to parse rule: {e}")))?;
-            compile_op(raw_op, &mut ops)?;
-        }
-        Ok(ops)
-    }
     pub fn new() -> Self {
         Self { ops: vec![] }
     }
     pub fn from_json(json: &str) -> Result<Self> {
-        Ok(Self {
-            ops: Self::parse(json)?,
-        })
+        let rule: Rule =
+            serde_json::from_str(json).map_err(|e| Error::InvalidRule(e.to_string()))?;
+        rule.compile()
     }
     pub fn append_rule_str(&mut self, json: &str) -> Result<()> {
-        self.ops.append(&mut Self::parse(json)?);
+        self.ops.extend(Self::from_json(json)?.ops);
         Ok(())
     }
 
@@ -77,91 +50,91 @@ impl Default for RuleSet {
     }
 }
 
-/// # examples
-/// ```json
-/// [
-///   {"kind": "set", "path": "x", "value": 1},
-///   {"kind": "remove", "path": "x"},
-///   {
-///       "kind": "map_value",
-///       "path": "reasoning_effort",
-///       "mappings": {
-///           "medium": {"thinking": {"type": "enabled"}},
-///           "high": {"thinking": {"type": "enabled"}}
-///       },
-///       "default": {"thinking": {"type": "disabled"}},
-///       "remove_source": true
-///   },
-///   {"kind": "compute", "path": "max_tokens", "expr": "min($value, 4096)"},
-///   {
-///     "kind": "when",
-///     "cond": {
-///         "eq": ["$ctx.provider", "deepseek"]
-///     },
-///     "then": [
-///       {
-///         "kind": "map_value",
-///         "path": "reasoning_effort",
-///         "mappings": {
-///           "medium": { "thinking": { "type": "enabled" } },
-///           "high": { "thinking": { "type": "enabled" } }
-///         },
-///         "default": { "thinking": { "type": "disabled" } },
-///         "remove_source": true
-///       }
-///     ],
-///     "else": [{ "kind": "remove", "path": "reasoning_effort" }]
-///   },
-///   {
-///     "kind": "for_each",
-///     "path": "messages",
-///     "then": [
-///       { "kind": "when", "cond": { "eq": ["$value.role", "assistant"] },
-///         "then": [{ "kind": "remove", "path": "reasoning_content" }] }
-///     ]
-///   }
-///   {
-///     "__tips": "don't need 'path' if the value is an array object self",
-///     "kind": "for_each",
-///     "then": [
-///       { "kind": "when", "cond": { "eq": ["$value.role", "assistant"] },
-///         "then": [{ "kind": "remove", "path": "reasoning_content" }] }
-///     ]
-///   }
-/// ]
-///  ```
-#[derive(Deserialize, JsonSchema)]
+/// Rewrite a JSON value using dot-separated object keys. The path $ selects the current root
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Rule {
+    /// Apply a single operation directly
+    One(Operation),
+    /// Run operations in order, each using the result of the previous one
+    Many(Vec<Operation>),
+    /// Object form of an ordered sequence
+    Wrapped {
+        /// Operations to apply in order. An empty list leaves the input unchanged
+        rules: Vec<Operation>,
+    },
+}
+
+impl Rule {
+    pub fn operations(&self) -> &[Operation] {
+        match self {
+            Self::One(op) => std::slice::from_ref(op),
+            Self::Many(ops) | Self::Wrapped { rules: ops } => ops,
+        }
+    }
+
+    pub fn compile(&self) -> Result<RuleSet> {
+        let mut ops = Vec::new();
+        for operation in self.operations() {
+            compile_op(operation.clone(), &mut ops)?;
+        }
+        Ok(RuleSet { ops })
+    }
+}
+
+/// The kind tag selects how to transform the current JSON value
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum RawOp {
+pub enum Operation {
+    /// Assign a value, creating missing intermediate objects
     Set {
+        /// Destination key path or $ to replace the entire current value
         path: String,
+        /// Literal JSON to store. Strings beginning with $ are preserved
         value: Value,
     },
+    /// Delete a field if present
     Remove {
+        /// Key path under an existing object. Removing $ is invalid
         path: String,
     },
+    /// Select fields to merge into the current root object
     MapValue {
+        /// Source key path to look up before merging
         path: String,
-        mappings: Value,
-        #[serde(default)]
-        default: Option<Value>,
+        /// Map source values to objects. Keys are parsed as JSON when possible, otherwise as strings
+        mappings: BTreeMap<String, serde_json::Map<String, Value>>,
+        /// Object to merge if the source field is absent or unmatched. Omit to skip the merge
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default: Option<serde_json::Map<String, Value>>,
+        /// Delete the source field before merging, even without a match. Defaults to false
         #[serde(default)]
         remove_source: bool,
     },
+    /// Replace a value with the result of an expression
     Compute {
+        /// Read the old value here and write the result to the same path
         path: String,
+        /// An evalexpr expression using $value for the old value and $ctx.key for top-level context entries
         expr: String,
     },
+    /// Transform object elements of an array, skipping other elements
     ForEach {
+        /// Array path. Omit to iterate over the current root array
         #[serde(default = "root_path")]
         path: String,
-        then: Vec<RawOp>,
+        /// Operations to run with each object as the current root
+        then: Vec<Operation>,
     },
+    /// Choose one sequence of operations based on a condition
     When {
-        cond: Value,
-        then: Vec<RawOp>,
-        #[serde(rename = "else", default)]
-        else_: Option<Vec<RawOp>>,
+        /// Test the current value after all preceding operations
+        cond: Condition,
+        /// Operations to run when the test succeeds
+        then: Vec<Operation>,
+        /// Operations to run when the test fails. Omit to leave the value unchanged
+        #[serde(rename = "else", default, skip_serializing_if = "Option::is_none")]
+        else_: Option<Vec<Operation>>,
     },
 }
 
@@ -280,29 +253,31 @@ impl CompiledOp {
     }
 }
 
-fn compile_op(raw: RawOp, out: &mut Vec<CompiledOp>) -> Result<()> {
+fn compile_op(raw: Operation, out: &mut Vec<CompiledOp>) -> Result<()> {
     match raw {
-        RawOp::Set { path, value } => {
+        Operation::Set { path, value } => {
             let segs = path::segments(&path);
             out.push(CompiledOp::Set { segs, value });
         }
-        RawOp::Remove { path } => {
+        Operation::Remove { path } => {
             let segs = path::segments(&path);
             out.push(CompiledOp::Remove { segs });
         }
-        RawOp::MapValue {
+        Operation::MapValue {
             path,
             mappings,
             default,
             remove_source,
         } => {
             let segs = path::segments(&path);
-            let mappings = compile_mappings(&mappings)?;
-            if default.as_ref().is_some_and(|target| !target.is_object()) {
-                return Err(Error::InvalidRule(
-                    "map_value default must be an object".into(),
-                ));
-            }
+            let mappings = mappings
+                .into_iter()
+                .map(|(key, value)| {
+                    let source = serde_json::from_str(&key).unwrap_or(Value::String(key));
+                    (source, Value::Object(value))
+                })
+                .collect();
+            let default = default.map(Value::Object);
             out.push(CompiledOp::MapValue {
                 segs,
                 mappings,
@@ -310,12 +285,12 @@ fn compile_op(raw: RawOp, out: &mut Vec<CompiledOp>) -> Result<()> {
                 remove_source,
             });
         }
-        RawOp::Compute { path, expr } => {
+        Operation::Compute { path, expr } => {
             let segs = path::segments(&path);
             let op_tree = evalexpr::build_operator_tree(&expr)?;
             out.push(CompiledOp::Compute { segs, op_tree });
         }
-        RawOp::ForEach {
+        Operation::ForEach {
             path: raw_path,
             then,
         } => {
@@ -326,8 +301,8 @@ fn compile_op(raw: RawOp, out: &mut Vec<CompiledOp>) -> Result<()> {
             }
             out.push(CompiledOp::ForEach { segs, then: ops });
         }
-        RawOp::When { cond, then, else_ } => {
-            let cond = CompiledCond::compile(&cond)?;
+        Operation::When { cond, then, else_ } => {
+            let cond = cond.into();
             let mut then_ops = Vec::new();
             for t in then {
                 compile_op(t, &mut then_ops)?;
@@ -346,27 +321,6 @@ fn compile_op(raw: RawOp, out: &mut Vec<CompiledOp>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn compile_mappings(raw: &Value) -> Result<Vec<(Value, Value)>> {
-    let obj = raw.as_object().ok_or_else(|| {
-        Error::InvalidRule("mappings must be an object of source_value -> target_value".into())
-    })?;
-    let mut result = Vec::with_capacity(obj.len());
-    for (k, v) in obj {
-        if !v.is_object() {
-            return Err(Error::InvalidRule(
-                "map_value targets must be objects".into(),
-            ));
-        }
-        let key = if k == "null" {
-            Value::Null
-        } else {
-            serde_json::from_str(k).unwrap_or_else(|_| Value::String(k.clone()))
-        };
-        result.push((key, v.clone()));
-    }
-    Ok(result)
 }
 
 fn find_mapping<'a>(

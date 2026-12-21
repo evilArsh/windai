@@ -17,7 +17,7 @@ fn install(root: &Path, name: &str) {
     fs::create_dir_all(root).expect("install directory");
     fs::write(
         root.join("mod.json"),
-        json!({"name":name,"version":1}).to_string(),
+        json!({"name":name,"version":"1","default_enabled":false}).to_string(),
     )
     .expect("manifest");
 }
@@ -218,7 +218,7 @@ async fn module_updates_preserve_topic_selection_across_restarts() {
     let root = dirs.mod_root("alpha");
     install(&root, "alpha");
     app.load(&root).await.expect("load");
-    assert_eq!(app.list()[0].name, "alpha");
+    assert_eq!(app.list()[0].manifest.name, "alpha");
     let handle = topic.open_session("draft").await.expect("session");
     input(&handle, "first").await;
     let first = handle.snapshot().await.expect("initial");
@@ -374,10 +374,23 @@ async fn mod_snapshot_only_includes_visible_metadata_and_refreshes_after_rescan(
     fs::create_dir_all(root.join("skills").join("inspect")).unwrap();
     fs::create_dir_all(root.join("prompts")).unwrap();
     fs::create_dir_all(root.join("models")).unwrap();
-    fs::write(root.join("mod.json"), json!({
-        "name":"demo", "description":"A mod", "default_enabled":true, "version":2,
-        "mcp_servers": {"local":{"url":"http://127.0.0.1:1/PRIVATE-URL","description":"service"}}
-    }).to_string()).unwrap();
+    fs::write(
+        root.join("mod.json"),
+        json!({
+            "name":"demo", "description":"A mod", "default_enabled":true, "version":"2"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("mcp")).unwrap();
+    fs::write(
+        root.join("mcp/servers.json"),
+        json!({
+            "local":{"url":"http://127.0.0.1:1/PRIVATE-URL","description":"service"}
+        })
+        .to_string(),
+    )
+    .unwrap();
     fs::write(
         root.join("skills").join("inspect").join("SKILL.md"),
         "---\nname: inspect\ndescription: Inspect\n---\nPRIVATE-SKILL",
@@ -399,13 +412,13 @@ async fn mod_snapshot_only_includes_visible_metadata_and_refreshes_after_rescan(
     assert_eq!(snapshot.work_directory, tmp.path().canonicalize().unwrap());
     assert_eq!(snapshot.mods.len(), 1);
     let resources = &snapshot.mods[0];
-    assert_eq!(resources.version, 2);
-    assert_eq!(resources.description.as_deref(), Some("A mod"));
+    assert_eq!(resources.manifest.version, "2");
+    assert_eq!(resources.manifest.description.as_deref(), Some("A mod"));
     assert!(
         snapshot
             .resources
             .iter()
-            .any(|r| r.source == "demo" && r.name == "inspect")
+            .any(|r| r.key.mod_id.to_string() == "demo" && r.name == "inspect")
     );
     assert!(snapshot.resources.iter().any(|r| r.name == "one.md"));
     assert!(
@@ -414,7 +427,7 @@ async fn mod_snapshot_only_includes_visible_metadata_and_refreshes_after_rescan(
             .iter()
             .any(|r| r.description.as_deref() == Some("service"))
     );
-    assert_eq!(snapshot.models[0].id.source, resources.name);
+    assert_eq!(snapshot.models[0].id.source, resources.manifest.name);
     assert!(
         !serde_json::to_string(&snapshot)
             .unwrap()
@@ -429,7 +442,7 @@ async fn mod_snapshot_only_includes_visible_metadata_and_refreshes_after_rescan(
             .unwrap()
             .resources
             .iter()
-            .filter(|r| r.kind == module::ResourceKind::Prompt)
+            .filter(|r| r.key.resource_type.as_str() == "prompts")
             .count(),
         2
     );

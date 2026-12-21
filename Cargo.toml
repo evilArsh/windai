@@ -2,8 +2,14 @@
 members = [
     "crates/agent",
     "crates/ai",
+    "crates/guide",
     "crates/mcp",
     "crates/module",
+    "crates/module/builtin",
+    "crates/module/mcp",
+    "crates/module/models",
+    "crates/module/prompts",
+    "crates/module/skills",
     "crates/rule",
     "crates/topic",
     "crates/tui",
@@ -14,7 +20,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.4.3"
+version = "0.5.0"
 edition = "2024"
 repository = "https://github.com/evilArsh/windai"
 authors = ["arsh <arshdebian@163.com>"]
@@ -23,8 +29,14 @@ license = "Apache-2.0"
 [workspace.dependencies]
 agent = { path = "crates/agent" }
 ai = { path = "crates/ai" }
+guide = { path = "crates/guide" }
 mcp = { path = "crates/mcp" }
 module = { path = "crates/module" }
+module-builtin = { path = "crates/module/builtin" }
+module-mcp = { path = "crates/module/mcp" }
+module-models = { path = "crates/module/models" }
+module-prompts = { path = "crates/module/prompts" }
+module-skills = { path = "crates/module/skills" }
 rule = { path = "crates/rule" }
 tools = { path = "crates/tools" }
 tools-macros = { path = "crates/tools-macros" }

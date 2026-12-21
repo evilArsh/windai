@@ -1,10 +1,11 @@
-use module::{ModFiles, ModInfo, ModPreview, ModelRule, RulePreview};
+use guide::GuideView;
+use module::{ModFiles, ModInfo, ModPreview};
+use module_models::{ModelRule, RulePreview};
 use topic::{ModName, ModelKey, Modules, Result, RuleExample, TopicHandle};
 
 #[derive(Debug, PartialEq)]
 pub enum EditRequest {
-    ModSpec,
-    RuleSpec,
+    Help(&'static str),
     PreviewLogin(ModFiles),
     SaveLogin(ModFiles),
     Read(ModName),
@@ -16,7 +17,7 @@ pub enum EditRequest {
 }
 
 pub enum EditReply {
-    Spec(serde_json::Value),
+    Help(guide::GuidePage),
     Files(ModFiles),
     Rule(ModelRule),
     Preview(ModPreview),
@@ -27,23 +28,31 @@ pub enum EditReply {
 }
 
 impl EditRequest {
-    pub async fn run(self, modules: Modules, topic: &TopicHandle) -> Result<EditReply> {
+    pub async fn run(
+        self,
+        modules: Modules,
+        topic: &TopicHandle,
+        guides: &GuideView,
+    ) -> Result<EditReply> {
         Ok(match self {
-            Self::ModSpec => EditReply::Spec(modules.mod_spec()?),
-            Self::RuleSpec => EditReply::Spec(modules.rule_spec()?),
+            Self::Help(id) => EditReply::Help(guides.read(id)?.clone()),
             Self::PreviewLogin(mut files) => {
-                if modules.list_mods()?.iter().any(|m| m.name == files.name) {
+                if modules
+                    .list_mods()?
+                    .iter()
+                    .any(|m| m.manifest.name == files.id.to_string())
+                {
                     let current = modules
                         .read_mod(ModName {
-                            name: files.name.clone(),
+                            name: files.id.to_string(),
                         })
                         .await?;
                     files.revision = current.revision;
-                    files.files.remove("mod.json");
+                    files.files.remove(module::MOD_MANIFEST);
                     if let Some((mut path, provider)) = files.files.pop_first() {
                         let mut index = 2;
                         while current.files.keys().any(|p| p.eq_ignore_ascii_case(&path)) {
-                            path = format!("models/provider-{index}.json");
+                            path = module_models::provider_path(index);
                             index += 1;
                         }
                         files.files.insert(path, provider);
@@ -58,7 +67,7 @@ impl EditRequest {
             Self::PreviewRule(args) => EditReply::PreviewRule(modules.preview_rule(args).await?),
             Self::SaveLogin(files) => {
                 let info = save(&modules, files).await?;
-                match topic.enable_mod(info.name).await {
+                match topic.enable_mod(info.id.to_string()).await {
                     Ok(()) => EditReply::Saved,
                     Err(error) => EditReply::EnableFailed(error.to_string()),
                 }

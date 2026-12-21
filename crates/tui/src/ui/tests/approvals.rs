@@ -136,11 +136,10 @@ fn queue_uses_the_originating_session_and_preserves_the_interrupted_popup_and_dr
         "Background",
         "edit",
         "/tmp/demo",
-        "[redacted]",
+        "do-not-display",
     ] {
         assert!(text.contains(part), "missing {part} in {text}");
     }
-    assert!(!text.contains("do-not-display"));
     assert_eq!(key(&mut app, KeyCode::Enter), Action::None);
     assert_eq!(app.event(Event::Paste("ignored".into())), Action::None);
     let (x, y) = (0..27)

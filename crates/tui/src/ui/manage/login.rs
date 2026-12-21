@@ -10,10 +10,11 @@ use ai::AdapterType::{self, DeepSeekOcr, OpenAICompletion, OpenAIResponses};
 use ai::{PROVIDERS, Provider};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use module::ModFiles;
+use module_models::{ProviderFile, ProviderModel, provider_path};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Span;
-use serde_json::json;
+use serde_json::{Map, Value};
 use strum::VariantArray;
 use unicode_width::UnicodeWidthStr;
 use utils::client;
@@ -89,32 +90,39 @@ impl Setup {
         } else {
             model_id
         };
-        if !ToolId::model(NAME, name).valid() {
+        if !utils::name::is_model_name(name) || !ToolId::model(NAME, name).valid() {
             return Err("Invalid model name".into());
         }
         let key = self.api_key.value.trim();
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("Invalid API key".into());
         }
-        let mut model = json!({"name":name});
-        if adapter.is_llm() {
-            model["config"] = json!({"stream":true});
+        let config = adapter.is_llm().then(|| {
+            let mut config = Map::new();
+            config.insert("stream".into(), Value::Bool(true));
             if name != model_id {
-                model["config"]["model"] = json!(model_id);
+                config.insert("model".into(), Value::String(model_id.into()));
             }
-            model["rule"] = rules::rules(self.provider, adapter);
-        }
-        let provider = json!({
-            "provider": self.provider.as_ref(),
-            "adapter":adapter,
-            "base_url":base_url,
-            "api_key":key,
-            "models":[model]
+            config
         });
+        let provider = ProviderFile {
+            provider: self.provider.as_ref().into(),
+            adapter,
+            base_url: base_url.into(),
+            api_key: key.into(),
+            endpoint: None,
+            models: vec![ProviderModel {
+                name: name.into(),
+                config,
+                description: None,
+                context_window: None,
+                rule: adapter
+                    .is_llm()
+                    .then(|| rules::rules(self.provider, adapter)),
+            }],
+        };
         let mut files = new_mod(NAME, true);
-        files
-            .files
-            .insert("models/provider.json".into(), pretty(&provider));
+        files.files.insert(provider_path(1), pretty(&provider));
         Ok(files)
     }
 
@@ -318,7 +326,8 @@ mod tests {
     #[tokio::test]
     async fn siliconflow_preserves_the_full_model_id_in_the_request() {
         let dir = TempDir::new().unwrap();
-        let store = ModuleStore::open(AppDirs::under(dir.path())).unwrap();
+        let store =
+            ModuleStore::open(AppDirs::under(dir.path()), module_builtin::registry()).unwrap();
         let mut form = Setup::new(Provider::SiliconFlow);
         form.api_key.insert("example-key");
         let model_id = "Pro/deepseek-ai/DeepSeek-V4-Flash";
@@ -326,7 +335,9 @@ mod tests {
         assert!(form.summary().contains(model_id));
         store.install(form.files().unwrap()).unwrap();
         let snapshot = store.snapshot();
-        let model = snapshot.models().next().unwrap();
+        let selected = snapshot.modules().map(|(id, _)| id.clone()).collect();
+        let active = snapshot.active(&selected);
+        let model = module_models::iter(&active).next().unwrap();
         assert_eq!(model.name, "DeepSeek-V4-Flash");
         assert_eq!(model.provider, Provider::SiliconFlow.as_ref());
         assert_eq!(model.adapter, OpenAICompletion);
@@ -340,7 +351,8 @@ mod tests {
     #[test]
     fn every_preset_and_adapter_passes_the_installation_preview() {
         let dir = TempDir::new().unwrap();
-        let store = ModuleStore::open(AppDirs::under(dir.path())).unwrap();
+        let store =
+            ModuleStore::open(AppDirs::under(dir.path()), module_builtin::registry()).unwrap();
         for &provider in PROVIDERS {
             let preset = provider.preset();
             let mut form = Setup::new(provider);
@@ -374,13 +386,16 @@ mod tests {
                 }
                 assert!(data["models"][0].get("context_window").is_none());
                 let preview = store.preview_mod(&files).unwrap();
-                assert_eq!(preview.models, ["example-model"], "{}", preset.name);
+                assert_eq!(
+                    preview.files,
+                    ["mod.json", "models/provider.json"],
+                    "{}",
+                    preset.name
+                );
                 if adapter.is_llm() {
-                    assert_eq!(preview.usable_llms, ["example-model"]);
                     assert_eq!(data["models"][0]["config"]["stream"], true);
                     assert_eq!(data["models"][0]["rule"][0]["path"], "reason");
                 } else {
-                    assert!(preview.usable_llms.is_empty());
                     assert!(data["models"][0].get("rule").is_none());
                     assert!(data["models"][0].get("config").is_none());
                     assert!(form.summary().contains("OCR"));

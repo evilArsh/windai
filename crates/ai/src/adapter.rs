@@ -19,6 +19,7 @@ use std::fmt::Display;
 use std::sync::Arc;
 use utils::client;
 
+/// Select the request and response format supported by the provider
 #[derive(
     Debug,
     Clone,
@@ -34,14 +35,17 @@ use utils::client;
     schemars::JsonSchema,
 )]
 pub enum AdapterType {
+    /// Send chat messages through the OpenAI Chat Completions API
     #[serde(rename = "openai_completion")]
     #[strum(serialize = "openai_completion")]
     OpenAICompletion,
 
+    /// Send input items through the OpenAI Responses API
     #[serde(rename = "openai_responses")]
     #[strum(serialize = "openai_responses")]
     OpenAIResponses,
 
+    /// Extract text or layout from a document using DeepSeek OCR
     #[serde(rename = "deepseek_ocr")]
     #[strum(serialize = "deepseek_ocr")]
     DeepSeekOcr,

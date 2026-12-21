@@ -6,11 +6,17 @@ use tempfile::TempDir;
 use topic::{Allocator, Modules, TopicHandle};
 use utils::dirs::AppDirs;
 
+async fn guides(topic: &TopicHandle) -> guide::GuideView {
+    let registry =
+        std::sync::Arc::new(guide::GuideRegistry::builtin(module_builtin::registry()).unwrap());
+    registry.view(&topic.runtime().await.unwrap().resources)
+}
+
 async fn apply(app: &mut App, modules: &Modules, topic: &TopicHandle, action: Action) {
     let Action::Request(Request::Edit(edit)) = action else {
         panic!("expected edit, got {action:?}")
     };
-    let result = edit.run(modules.clone(), topic).await;
+    let result = edit.run(modules.clone(), topic, &guides(topic).await).await;
     if let Err(error) = &result {
         panic!("edit failed: {error}");
     }
@@ -28,7 +34,7 @@ async fn expect_edit_error(
         panic!("expected edit, got {action:?}")
     };
     let error = edit
-        .run(modules.clone(), topic)
+        .run(modules.clone(), topic, &guides(topic).await)
         .await
         .err()
         .unwrap()
@@ -40,7 +46,11 @@ async fn expect_edit_error(
 
 async fn refresh(app: &mut App, topic: &TopicHandle) {
     let snapshot = topic.snapshot().await.unwrap();
-    let installed = snapshot.installed.iter().map(|m| m.name.clone()).collect();
+    let installed = snapshot
+        .installed
+        .iter()
+        .map(|m| m.id.to_string())
+        .collect();
     app.update(Update::Resources(
         Catalog {
             installed,
@@ -349,7 +359,7 @@ async fn login_protects_existing_models_and_rechecks_the_revision_on_confirm() {
     let dir = dirs.mod_root("quickstart");
     let models = dir.join("models");
     fs::create_dir_all(&models).unwrap();
-    let manifest = r#"{"name":"quickstart","version":3,"default_enabled":false}"#;
+    let manifest = r#"{"name":"quickstart","version":"3","default_enabled":false}"#;
     fs::write(dir.join("mod.json"), manifest).unwrap();
     let existing = r#"{"provider":"test_host","adapter":"openai_completion","base_url":"https://example.invalid","api_key":"old-key","models":[{"name":"existing"}]}"#;
     fs::write(models.join("provider.json"), existing).unwrap();
@@ -367,7 +377,14 @@ async fn login_protects_existing_models_and_rechecks_the_revision_on_confirm() {
     key(&mut app, KeyCode::Tab);
     app.event(Event::Paste("new-key".into()));
     let action = ctrl(&mut app, 's');
-    expect_edit_error(&mut app, &modules, &topic, action, "duplicate model").await;
+    expect_edit_error(
+        &mut app,
+        &modules,
+        &topic,
+        action,
+        "resource provider rejected candidate",
+    )
+    .await;
     assert_eq!(
         fs::read_to_string(models.join("provider.json")).unwrap(),
         existing

@@ -1,13 +1,14 @@
+use super::allocator::TopicHostFactory;
 use super::source::{Source, TopicSnapshot};
 use super::storage::TopicFile;
 use super::{Modules, Result, RuntimeInfo, TopicError, TopicHandle};
 use agent::context::ModelId;
+#[cfg(test)]
 use agent::router::Router;
 use mcp::{McpOptions, RegistryHandle, ServerId};
-use module::{ModuleStore, View};
+use module::{ModId, ModuleSnapshot, ModuleStore, ResourceRegistry};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ptr;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tokio::task::spawn_blocking;
@@ -34,16 +35,36 @@ struct State {
 pub(crate) struct Coordinator {
     pub store: ModuleStore,
     pub registry: RegistryHandle,
-    hosts: Router,
+    topic_host_factory: TopicHostFactory,
     state: Mutex<State>,
     pub changes: watch::Sender<u64>,
 }
 
 impl Coordinator {
-    pub fn open(dirs: AppDirs, options: McpOptions, hosts: Router) -> Result<Self> {
+    #[cfg(test)]
+    pub fn open_with_registry(
+        dirs: AppDirs,
+        options: McpOptions,
+        resource_registry: ResourceRegistry,
+        hosts: Router,
+    ) -> Result<Self> {
+        Self::new(
+            dirs,
+            options,
+            resource_registry,
+            Arc::new(move |_| Ok(hosts.clone())),
+        )
+    }
+
+    pub fn new(
+        dirs: AppDirs,
+        options: McpOptions,
+        resource_registry: ResourceRegistry,
+        topic_host_factory: TopicHostFactory,
+    ) -> Result<Self> {
         Ok(Self {
-            hosts,
-            store: ModuleStore::open(dirs)?,
+            topic_host_factory,
+            store: ModuleStore::open(dirs, resource_registry)?,
             registry: mcp::init(options),
             state: Mutex::default(),
             changes: watch::Sender::new(0),
@@ -61,21 +82,13 @@ impl Coordinator {
         let result = change(&self.store)?;
         let view = self.store.snapshot();
         for topic in state.topics.values() {
-            let enabled = &topic.file.enabled_mods;
-            if enabled
-                .iter()
-                .any(|name| old.get(name).map(ptr::from_ref) != view.get(name).map(ptr::from_ref))
-            {
-                topic.source.update(view.selected(enabled), &topic.file);
+            let enabled = mod_ids(&topic.file.enabled_mods);
+            if selected_changed(&old, &view, &enabled) {
+                topic.source.update(view.active(&enabled), &topic.file);
             }
         }
         self.reconcile(&mut state, &view, retry_failed);
-        if diagnostics != self.store.diagnostics()
-            || old.modules().count() != view.modules().count()
-            || old
-                .modules()
-                .any(|(name, item)| view.get(name).is_none_or(|next| !ptr::eq(item, next)))
-        {
+        if diagnostics != self.store.diagnostics() || snapshots_changed(&old, &view) {
             self.changes
                 .send_modify(|revision| *revision = revision.wrapping_add(1));
         }
@@ -89,16 +102,18 @@ impl Coordinator {
             return Err(TopicError::AlreadyOpen(file.id));
         }
         let view = self.store.snapshot();
-        let visible = view.selected(&file.enabled_mods);
+        let enabled = mod_ids(&file.enabled_mods);
+        let visible = view.active(&enabled);
         let info = RuntimeInfo::new(self.store.dirs(), &file);
+        let modules = Modules::new(self);
         let source = Arc::new(Source::new(
             visible,
-            self.hosts.clone(),
+            modules,
             &self.registry,
             &file,
             handle,
-            Modules::new(self),
             info,
+            &self.topic_host_factory,
         )?);
         state.topics.insert(
             file.id.clone(),
@@ -136,25 +151,27 @@ impl Coordinator {
                 if next.config == topic.file.config {
                     return Ok(());
                 }
-                view.selected(&next.enabled_mods)
+                view.active(&mod_ids(&next.enabled_mods))
             }
             Selection::Mod(name, enable) => {
                 if next.enabled_mods.contains(&name) == enable {
                     return Ok(());
                 }
                 if enable {
-                    if view.get(&name).is_none() {
+                    let id = ModId::new(name.clone())
+                        .map_err(|_| TopicError::UnknownMod(name.clone()))?;
+                    if view.modules().all(|(candidate, _)| candidate != &id) {
                         return Err(TopicError::UnknownMod(name));
                     }
                     next.enabled_mods.insert(name);
                 } else {
                     next.enabled_mods.remove(&name);
                 }
-                view.selected(&next.enabled_mods)
+                view.active(&mod_ids(&next.enabled_mods))
             }
             Selection::Model(model, enabled) => {
-                let visible = view.selected(&next.enabled_mods);
-                if !visible.models().any(|m| ModelId::from(m) == model) {
+                let visible = view.active(&mod_ids(&next.enabled_mods));
+                if !module_models::iter(&visible).any(|m| ModelId::from(m) == model) {
                     return Err(TopicError::UnknownModel(model));
                 }
                 let changed = if enabled {
@@ -168,8 +185,8 @@ impl Coordinator {
                 visible
             }
             Selection::Models(models) => {
-                let visible = view.selected(&next.enabled_mods);
-                let ids: BTreeSet<_> = visible.models().map(ModelId::from).collect();
+                let visible = view.active(&mod_ids(&next.enabled_mods));
+                let ids: BTreeSet<_> = module_models::iter(&visible).map(ModelId::from).collect();
                 if let Some(id) = models.difference(&ids).next() {
                     return Err(TopicError::UnknownModel(id.clone()));
                 }
@@ -199,14 +216,15 @@ impl Coordinator {
         self.reconcile(&mut state, &self.store.snapshot(), false);
     }
 
-    fn reconcile(&self, state: &mut State, view: &View, retry_failed: bool) {
+    fn reconcile(&self, state: &mut State, snapshot: &ModuleSnapshot, retry_failed: bool) {
         let mut services = BTreeSet::new();
         let enabled: BTreeSet<_> = state
             .topics
             .values()
-            .flat_map(|topic| &topic.file.enabled_mods)
+            .flat_map(|topic| mod_ids(&topic.file.enabled_mods))
             .collect();
-        for definition in view.mcp().filter(|def| enabled.contains(&def.source)) {
+        let active = snapshot.active(&enabled);
+        for definition in module_mcp::definitions(&active) {
             let server = ServerId::new(&definition.source, &definition.name);
             if retry_failed || !self.registry.matches(&server, &definition.config) {
                 self.registry.acquire(definition.clone());
@@ -220,9 +238,69 @@ impl Coordinator {
     }
 }
 
+fn mod_ids(names: &BTreeSet<String>) -> BTreeSet<ModId> {
+    names
+        .iter()
+        .filter_map(|name| ModId::new(name.clone()).ok())
+        .collect()
+}
+
+fn selected_changed(
+    old: &ModuleSnapshot,
+    next: &ModuleSnapshot,
+    selected: &BTreeSet<ModId>,
+) -> bool {
+    selected.iter().any(|id| {
+        let before = old
+            .modules()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, module)| module);
+        let after = next
+            .modules()
+            .find(|(candidate, _)| *candidate == id)
+            .map(|(_, module)| module);
+        match (before, after) {
+            (Some(before), Some(after)) => module_changed(before, after),
+            (None, None) => false,
+            _ => true,
+        }
+    })
+}
+
+fn snapshots_changed(old: &ModuleSnapshot, next: &ModuleSnapshot) -> bool {
+    old.modules().count() != next.modules().count()
+        || old.modules().any(|(id, before)| {
+            next.modules()
+                .find(|(candidate, _)| *candidate == id)
+                .is_none_or(|(_, after)| module_changed(before, after))
+        })
+}
+
+fn module_changed(old: &module::ModSnapshot, next: &module::ModSnapshot) -> bool {
+    if old.info() != next.info() {
+        return true;
+    }
+    let before: Vec<_> = old.resources().collect();
+    let after: Vec<_> = next.resources().collect();
+    before.len() != after.len()
+        || before
+            .iter()
+            .zip(after)
+            .any(|((before_type, before), (after_type, after))| {
+                before_type != &after_type
+                    || before.status() != after.status()
+                    || before.revision() != after.revision()
+                    || before.descriptors() != after.descriptors()
+                    || before.diagnostics() != after.diagnostics()
+            })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Arc, Coordinator, TopicError, TopicFile, TopicHandle};
+    use super::{Arc, Coordinator, Selection, TopicError, TopicFile, TopicHandle};
+    use mcp::{McpConfig, ServerId, ServiceState};
+    use module::ResourceRegistry;
+    use std::fs;
     use tempfile::TempDir;
     use utils::dirs::AppDirs;
 
@@ -231,8 +309,15 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dirs = AppDirs::under(tmp.path());
         let file = TopicFile::create(&dirs, "work".into(), tmp.path(), Default::default()).unwrap();
-        let resources =
-            Arc::new(Coordinator::open(dirs, Default::default(), Default::default()).unwrap());
+        let resources = Arc::new(
+            Coordinator::open_with_registry(
+                dirs,
+                Default::default(),
+                module_builtin::registry(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
         let (handle, _commands) = TopicHandle::channel(file.id.clone(), Default::default());
         let first = resources.attach(file.clone(), &handle).unwrap();
         assert!(matches!(
@@ -242,5 +327,156 @@ mod tests {
         resources.detach("work");
         drop(first);
         assert!(resources.attach(file, &handle).is_ok());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mcp_services_follow_the_active_mod_view() {
+        let tmp = TempDir::new().unwrap();
+        let dirs = AppDirs::under(tmp.path());
+        let mod_root = tmp.path().join("mods/demo/mcp");
+        fs::create_dir_all(&mod_root).unwrap();
+        fs::write(
+            mod_root.parent().unwrap().join("mod.json"),
+            r#"{"name":"demo","version":"1","default_enabled":true}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_root.join("servers.json"),
+            r#"{"remote":{"command":"windai-command-that-does-not-exist"}}"#,
+        )
+        .unwrap();
+        let mut registry = ResourceRegistry::new();
+        registry.register(module_mcp::provider()).unwrap();
+        let resources = Arc::new(
+            Coordinator::open_with_registry(
+                dirs.clone(),
+                Default::default(),
+                registry,
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let file = TopicFile::create(
+            &dirs,
+            "work".into(),
+            tmp.path(),
+            ["demo".to_owned()].into_iter().collect(),
+        )
+        .unwrap();
+        let (handle, _commands) = TopicHandle::channel(file.id.clone(), Default::default());
+        resources.attach(file, &handle).unwrap();
+        let server = ServerId::new("demo", "remote");
+        let config = McpConfig::Stdio {
+            command: "windai-command-that-does-not-exist".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            cwd: mod_root.parent().unwrap().to_path_buf(),
+        };
+        assert!(resources.registry.matches(&server, &config));
+        assert!(
+            resources
+                .state
+                .lock()
+                .unwrap()
+                .services
+                .contains(&ServerId::new("demo", "remote"))
+        );
+        resources
+            .select("work", Selection::Mod("demo".into(), false))
+            .await
+            .unwrap();
+        assert!(resources.state.lock().unwrap().services.is_empty());
+        assert!(!resources.registry.matches(&server, &config));
+        assert!(
+            resources
+                .registry
+                .services()
+                .iter()
+                .all(|event| event.source != "demo")
+        );
+        resources.detach("work");
+        resources.registry.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mcp_retry_restarts_a_failed_service_for_an_active_mod() {
+        let tmp = TempDir::new().unwrap();
+        let dirs = AppDirs::under(tmp.path());
+        let mod_root = tmp.path().join("mods/demo/mcp");
+        fs::create_dir_all(&mod_root).unwrap();
+        fs::write(
+            mod_root.parent().unwrap().join("mod.json"),
+            r#"{"name":"demo","version":"1","default_enabled":true}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_root.join("servers.json"),
+            r#"{"bad":{"command":"windai-command-that-does-not-exist"}}"#,
+        )
+        .unwrap();
+        let mut registry = ResourceRegistry::new();
+        registry.register(module_mcp::provider()).unwrap();
+        let resources = Arc::new(
+            Coordinator::open_with_registry(
+                dirs.clone(),
+                Default::default(),
+                registry,
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let file = TopicFile::create(
+            &dirs,
+            "work".into(),
+            tmp.path(),
+            ["demo".to_owned()].into_iter().collect(),
+        )
+        .unwrap();
+        let (handle, _commands) = TopicHandle::channel(file.id.clone(), Default::default());
+        resources.attach(file, &handle).unwrap();
+
+        let server = ServerId::new("demo", "bad");
+        let mut failed = false;
+        for _ in 0..100 {
+            if resources.registry.services().iter().any(|event| {
+                event.source == "demo"
+                    && event.server == "bad"
+                    && matches!(event.state, ServiceState::Failed { .. })
+            }) {
+                failed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(failed, "invalid MCP command should reach Failed state");
+
+        let mut events = resources.registry.subscribe();
+        resources
+            .update(true, |_store| Ok::<(), module::Error>(()))
+            .unwrap();
+        let mut retried = false;
+        for _ in 0..20 {
+            if let Ok(Ok(event)) =
+                tokio::time::timeout(std::time::Duration::from_millis(50), events.recv()).await
+                && event.source == "demo"
+                && event.server == "bad"
+                && matches!(event.state, ServiceState::Starting)
+            {
+                retried = true;
+                break;
+            }
+        }
+        assert!(retried, "retry_failed should schedule a new MCP start");
+        assert!(resources.registry.matches(
+            &server,
+            &McpConfig::Stdio {
+                command: "windai-command-that-does-not-exist".into(),
+                args: Vec::new(),
+                env: Default::default(),
+                cwd: mod_root.parent().unwrap().to_path_buf(),
+            }
+        ));
+        resources.detach("work");
+        resources.registry.shutdown().await;
     }
 }

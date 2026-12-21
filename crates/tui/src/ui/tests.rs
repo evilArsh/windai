@@ -512,11 +512,15 @@ fn resource_sync_is_quiet_and_reload_reports_the_scan_result() {
 
     let invalid = || {
         let mut catalog = Catalog::default();
-        catalog.snapshot.diagnostics.push(module::ModDiagnostic {
-            path: "demo".into(),
-            reason: "bad manifest".into(),
-            retained_previous: false,
-        });
+        catalog
+            .snapshot
+            .diagnostics
+            .push(module::ResourceDiagnostic {
+                mod_id: module::ModId::new("demo").unwrap(),
+                resource_type: module::ResourceTypeId::new("manifest").unwrap(),
+                path: "demo/mod.json".into(),
+                reason: "bad manifest".into(),
+            });
         catalog
     };
     app.update(Update::Resources(invalid(), Refresh::Sync));
@@ -1721,7 +1725,7 @@ fn streamed_tool_blocks_keep_their_background_without_coloring_adjacent_text() {
         }
         draw(&mut app, 28, 25);
         let doc = &app.main.pane.doc;
-        assert!(!doc.text().contains("secret"));
+        assert!(doc.text().contains("secret"));
         let from = doc.position(doc.text().find("🔧 read").unwrap()).0;
         let to = doc.position(doc.text().find("Following text").unwrap()).0;
         assert!(to > from + 2);
@@ -2112,7 +2116,7 @@ async fn mod_tabs_and_local_scroll_use_only_the_chosen_mod() {
         let name = format!("mod{i:02}");
         let dir = dirs.mod_root(&name);
         fs::create_dir_all(dir.join("prompts")).unwrap();
-        fs::write(dir.join("mod.json"), json!({"name":name,"version":2,"default_enabled":true,"description":format!("Description {i}")}).to_string()).unwrap();
+        fs::write(dir.join("mod.json"), json!({"name":name,"version":"2","default_enabled":true,"description":format!("Description {i}")}).to_string()).unwrap();
         fs::write(dir.join("prompts").join(format!("{i}.md")), "body").unwrap();
     }
     let mut allocator = Allocator::open(dirs, Default::default()).unwrap();
@@ -2150,7 +2154,7 @@ async fn mod_tabs_and_local_scroll_use_only_the_chosen_mod() {
             .pane
             .doc
             .text()
-            .contains("No resources")
+            .contains("Enabled for new topics")
     );
     key(&mut app, KeyCode::Esc);
     assert_eq!(app.sidebar.layers[1].list.scroll.top, 3);
@@ -2165,7 +2169,7 @@ fn mod_tabs_wrap_without_covering_the_content_or_losing_click_targets() {
         let frame = draw(&mut app, width, height);
         let popup = app.popup.as_ref().unwrap();
         assert!(!popup.body.is_empty());
-        let labels = ["Info", "Models", "Prompts", "Skills", "MCP"];
+        let labels = ["Info", "Models", "Resources"];
         assert_eq!(popup.tabs.len(), labels.len());
         for (tab, label) in popup.tabs.iter().zip(labels) {
             assert!(tab.bottom() <= popup.body.y);

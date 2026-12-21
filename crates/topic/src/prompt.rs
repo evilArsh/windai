@@ -1,14 +1,13 @@
 use super::runtime::RuntimeInfo;
 use agent::context::{Contexts, Kind, PromptChanges, PromptSources};
 use agent::handler::PreparedPrompt;
-use module::{Loaded, View};
+use module::{ActiveView, ModId};
 use quick_xml::Writer;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::io::{self, Write};
-use std::ptr;
 use std::sync::Arc;
 
 #[derive(Serialize)]
@@ -25,7 +24,7 @@ struct Skill<'a> {
     id: &'a str,
     name: &'a str,
     description: &'a str,
-    path: &'a str,
+    path: String,
 }
 
 #[derive(Serialize)]
@@ -39,25 +38,27 @@ struct Fragment {
 }
 
 impl Fragment {
-    fn new(data: &Loaded) -> Result<Self, quick_xml::SeError> {
+    fn new(view: &ActiveView, source: &ModId) -> Result<Self, quick_xml::SeError> {
         let mut writer = Writer::new(Vec::new());
-        for prompt in &data.prompts {
+        for prompt in module_prompts::iter(view).filter(|prompt| &prompt.key.mod_id == source) {
             let instruction = Instruction {
-                id: &prompt.id,
+                id: &prompt.key.local_id,
                 text: &prompt.content,
             };
             writer.write_serializable("instructions", &instruction)?;
         }
-        if !data.skills.is_empty() {
+        let skills: Vec<_> = module_skills::iter(view)
+            .filter(|skill| &skill.key.mod_id == source)
+            .collect();
+        if !skills.is_empty() {
             let skills = Skills {
-                skill: data
-                    .skills
+                skill: skills
                     .iter()
                     .map(|s| Skill {
-                        id: &s.name,
-                        name: &s.name,
+                        id: &s.key.local_id,
+                        name: &s.key.local_id,
                         description: &s.description,
-                        path: &s.path,
+                        path: s.path.to_string_lossy().into_owned(),
                     })
                     .collect(),
             };
@@ -115,34 +116,29 @@ pub struct Resources {
 }
 
 impl Resources {
-    pub fn new(
-        view: &View,
+    pub fn new<'a>(
+        view: &ActiveView,
         runtime: &RuntimeInfo,
-        previous: Option<(&View, &Self)>,
+        instructions: impl Iterator<Item = &'a str>,
     ) -> Option<Self> {
         let mut fragments = BTreeMap::new();
         let mut sources = PromptSources::new();
-        for (source, data) in view.modules() {
-            let cached = previous.and_then(|(old, resources)| {
-                if ptr::eq(old.get(source)?, data) {
-                    resources.fragments.get(source).cloned()
-                } else {
-                    None
-                }
-            });
-            let fragment = match cached {
-                Some(fragment) => fragment,
-                None => Arc::new(Fragment::new(data).map_err(xml_error).ok()?),
-            };
-            sources.insert(source.to_owned(), fragment.digest);
-            fragments.insert(source.to_owned(), fragment);
+        for (source, _data) in view.modules() {
+            let fragment = Arc::new(Fragment::new(view, source).map_err(xml_error).ok()?);
+            sources.insert(source.to_string(), fragment.digest);
+            fragments.insert(source.to_string(), fragment);
         }
         let text = document("resources", |writer| {
             writer
                 .write_serializable("Runtime", runtime)
                 .map_err(io::Error::other)?;
+            for text in instructions {
+                writer
+                    .write_serializable("instructions", &text)
+                    .map_err(io::Error::other)?;
+            }
             for (source, fragment) in &fragments {
-                write_module(writer, source, None, Some(fragment))?;
+                write_module(writer, source.as_str(), None, Some(fragment))?;
             }
             Ok(())
         })?;

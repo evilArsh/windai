@@ -58,7 +58,7 @@ impl Role {
     }
 }
 
-/// A message content block; the `kind` tag selects the variant.
+/// The kind tag selects how the receiving model interprets this content block
 #[derive(
     Debug, Clone, PartialEq, Serialize, Deserialize, strum::AsRefStr, schemars::JsonSchema,
 )]
@@ -73,35 +73,35 @@ pub enum Content {
         /// Provider-issued reasoning signature; omitted when absent.
         signature: Option<String>,
     },
-    /// Plain text data.
+    /// Send instructions or other text to the model
     Text {
-        /// Plain text.
+        /// Delegated calls join multiple text blocks with a blank line between them
         content: String,
     },
-    /// Image content; base64 data only, no local path or URL.
+    /// Attach an inline image
     Image {
-        /// Base64-encoded image data.
+        /// Base64 image data. Paths and URLs are unsupported
         content: String,
     },
-    /// File content; `content` for base64 data, `source` for an absolute local path or an HTTP(S) URL.
+    /// Attach a document using source or content. OCR requires source
     File {
-        /// Absolute local path or HTTP(S) URL. At most 100 MiB per file.
+        /// Absolute local path, or an HTTP(S) URL for OCR. Maximum file size is 100 MiB
         source: Option<String>,
-        /// Inline base64-encoded file data.
+        /// Inline base64 file data for models that accept attachments
         content: Option<String>,
-        /// Extra properties placed directly on this object, not nested under an `extra` field.
+        /// Place additional file properties directly on this block
         #[serde(flatten)]
         extra: Option<Map<String, Value>>,
     },
-    /// Audio content; base64 data only, no local path or URL.
+    /// Attach an inline audio recording
     Audio {
-        /// Base64-encoded audio data without the data header.
+        /// Base64 audio data without a data URL header
         content: String,
-        /// Audio format, such as wav or mp3.
+        /// Encoding of the audio bytes, such as wav or mp3
         format: Option<String>,
-        /// Transcript of the audio.
+        /// Optional text transcription of the recording
         transcript: Option<String>,
-        /// Extra properties placed directly on this object, not nested under an `extra` field.
+        /// Place additional audio properties directly on this block
         #[serde(flatten)]
         extra: Option<Map<String, Value>>,
     },

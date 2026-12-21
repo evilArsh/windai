@@ -1,7 +1,7 @@
 use super::{Backend, Refresh, Update};
 use crate::ui::Reason;
 use agent::context::ModelId;
-use module::{ModInfo, ResourceInfo, ResourceKind};
+use module::{ModInfo, ResourceDescriptor};
 use topic::{Result, TopicSnapshot};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -18,9 +18,9 @@ pub struct Catalog {
 
 pub struct ModResources<'a> {
     pub info: &'a ModInfo,
-    pub prompts: Vec<&'a str>,
-    pub skills: Vec<&'a ResourceInfo>,
-    pub mcp: Vec<&'a ResourceInfo>,
+    /// All descriptors contributed by this Mod. The TUI keeps this collection
+    /// generic so newly registered resource types remain visible automatically.
+    pub resources: Vec<&'a ResourceDescriptor>,
 }
 
 impl Catalog {
@@ -29,20 +29,21 @@ impl Catalog {
     }
 
     pub fn module(&self, name: &str) -> Option<ModResources<'_>> {
-        let info = self.snapshot.mods.iter().find(|m| m.name == name)?;
+        let info = self
+            .snapshot
+            .mods
+            .iter()
+            .find(|m| m.id.to_string() == name)?;
         let mut resources = ModResources {
             info,
-            prompts: Vec::new(),
-            skills: Vec::new(),
-            mcp: Vec::new(),
+            resources: Vec::new(),
         };
-        for item in self.snapshot.resources.iter().filter(|r| r.source == name) {
-            match item.kind {
-                ResourceKind::Prompt => resources.prompts.push(&item.name),
-                ResourceKind::Skill => resources.skills.push(item),
-                ResourceKind::Mcp => resources.mcp.push(item),
-            }
-        }
+        resources.resources.extend(
+            self.snapshot
+                .resources
+                .iter()
+                .filter(|r| r.key.mod_id.as_str() == name),
+        );
         Some(resources)
     }
 
@@ -90,7 +91,11 @@ impl Catalog {
 impl Backend {
     pub(super) async fn catalog(&self, change: Refresh) -> Result<Update> {
         let snapshot = self.topic.snapshot().await?;
-        let installed = snapshot.installed.iter().map(|m| m.name.clone()).collect();
+        let installed = snapshot
+            .installed
+            .iter()
+            .map(|m| m.id.to_string())
+            .collect();
         let catalog = Catalog {
             snapshot,
             installed,
@@ -146,7 +151,7 @@ mod tests {
             fs::write(
                 dir.join("mod.json"),
                 json!({
-                    "name":source, "version":1, "default_enabled":true
+                    "name":source, "version":"1", "default_enabled":true
                 })
                 .to_string(),
             )
@@ -207,7 +212,7 @@ mod tests {
         let root = dirs.mod_root("demo");
         fs::create_dir_all(&root).unwrap();
         let manifest = root.join("mod.json");
-        let content = json!({"name":"demo","version":1,"default_enabled":true}).to_string();
+        let content = json!({"name":"demo","version":"1","default_enabled":true}).to_string();
         fs::write(&manifest, &content).unwrap();
         let open = || Backend::open(dirs.clone(), tmp.path(), NonZeroUsize::MIN);
         let mut app = open().await.unwrap();
@@ -310,10 +315,10 @@ mod tests {
         };
         modules
             .install(ModFiles {
-                name: name().name,
+                id: module::ModId::new(name().name).unwrap(),
                 revision: None,
                 files: [
-                    ("mod.json".into(), json!({"name":"demo","version":1}).to_string()),
+                    ("mod.json".into(), json!({"name":"demo","version":"1","default_enabled":true}).to_string()),
                     ("models/example.json".into(), json!({
                         "provider":"test_host","adapter":"openai_completion","base_url":"https://example.invalid","api_key":"",
                         "models":[{"name":"chat"}]

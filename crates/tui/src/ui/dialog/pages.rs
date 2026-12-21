@@ -4,26 +4,18 @@ use crate::ui::command::Command;
 use crate::ui::text::Document;
 use crate::ui::theme::{MINT, MUTED, REASON_COLORS, RED, SKY, TEXT, fg};
 use crate::ui::usage::{NET_ICON, TOTAL_ICON};
-use module::ResourceInfo;
 use ratatui::text::{Line, Span};
 
-pub const TABS: [&str; 5] = ["Info", "Models", "Prompts", "Skills", "MCP"];
+pub const TABS: [&str; 3] = ["Info", "Models", "Resources"];
 
 pub fn diagnostics(doc: &mut Document, catalog: &Catalog) {
     if catalog.snapshot.diagnostics.is_empty() {
         doc.raw("No scan errors", fg(MINT));
     }
     for issue in &catalog.snapshot.diagnostics {
-        doc.raw(&issue.path, fg(SKY).bold());
+        doc.raw(&issue.path.to_string_lossy(), fg(SKY).bold());
         doc.raw(&issue.reason, fg(RED));
-        doc.raw(
-            if issue.retained_previous {
-                "Using previous version"
-            } else {
-                "Not loaded"
-            },
-            fg(MUTED),
-        );
+        doc.raw("Not loaded", fg(MUTED));
         doc.push("");
     }
 }
@@ -37,45 +29,44 @@ pub fn module(doc: &mut Document, name: &str, catalog: &Catalog, tab: usize) {
     let models = snapshot.models.iter().filter(|m| m.id.source == name);
     match tab {
         0 => {
-            doc.raw(&format!("v{}", module.info.version), fg(MINT).bold());
-            if let Some(description) = &module.info.description {
+            doc.raw(
+                &format!("v{}", module.info.manifest.version),
+                fg(MINT).bold(),
+            );
+            if let Some(description) = &module.info.manifest.description {
                 doc.raw(description, fg(TEXT));
                 doc.push("");
             }
-            let enabled = if module.info.default_enabled {
+            let enabled = if module.info.manifest.default_enabled {
                 "Yes"
             } else {
                 "No"
             };
             doc.raw(&format!("Enabled for new topics  {enabled}"), fg(MUTED));
-            for (title, count) in TABS[1..].iter().zip([
-                models.count(),
-                module.prompts.len(),
-                module.skills.len(),
-                module.mcp.len(),
-            ]) {
+            for (title, count) in TABS[1..]
+                .iter()
+                .zip([models.count(), module.resources.len()])
+            {
                 doc.push(Line::from(vec![
                     Span::styled(format!("{count:>3}  "), fg(SKY).bold()),
                     Span::styled(*title, fg(TEXT)),
                 ]));
             }
         }
-        2 => {
-            for prompt in &module.prompts {
-                doc.raw(&format!("▤ {prompt}"), fg(TEXT));
-            }
-        }
-        3 => resources(doc, &module.skills),
-        _ => resources(doc, &module.mcp),
+        2 => resources(doc, &module.resources),
+        _ => unreachable!("module tab index is bounded by TABS"),
     }
     if doc.len() == 0 {
         doc.raw("No resources", fg(MUTED));
     }
 }
 
-fn resources(doc: &mut Document, items: &[&ResourceInfo]) {
+fn resources(doc: &mut Document, items: &[&module::ResourceDescriptor]) {
     for item in items {
-        doc.raw(&item.name, fg(SKY).bold());
+        doc.raw(
+            &format!("{}  {}", item.key.resource_type, item.name),
+            fg(SKY).bold(),
+        );
         if let Some(desc) = &item.description {
             doc.raw(desc, fg(TEXT));
         }

@@ -1,10 +1,11 @@
+use super::TopicContext;
 use super::coordinator::Coordinator;
 use super::storage::TopicFile;
-use super::tools::base_router;
 use super::topic::Topic;
 use super::{Modules, Result, TopicError, TopicHandle};
+use agent::router::Router;
 use mcp::McpOptions;
-use module::{ModInfo, ModuleStore};
+use module::{ModId, ModInfo, ModuleStore, ResourceRegistry};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,21 +21,43 @@ pub struct Allocator {
     topics: BTreeMap<String, (TopicHandle, JoinHandle<()>)>,
 }
 
+pub type TopicHostFactory = Arc<dyn Fn(&TopicContext) -> Result<Router> + Send + Sync>;
+
 impl Allocator {
     pub fn open(dirs: AppDirs, options: McpOptions) -> Result<Self> {
-        Self::open_with_hosts(dirs, options, [])
+        Self::open_with_registry(dirs, options, module_builtin::registry(), [])
     }
 
-    /// Share application tool hosts across this allocator's topics and sessions.
-    /// Hosts are never persisted and their sources must not shadow built-ins.
-    pub fn open_with_hosts(
+    pub fn open_with_registry(
         dirs: AppDirs,
         options: McpOptions,
+        resource_registry: ResourceRegistry,
         hosts: impl IntoIterator<Item = Arc<dyn ToolHost>>,
     ) -> Result<Self> {
-        let hosts = base_router(hosts)?;
+        let mut router = Router::new();
+        router.tool_hosts(hosts)?;
+        Self::open_with_factory(
+            dirs,
+            options,
+            resource_registry,
+            Arc::new(move |_| Ok(router.clone())),
+        )
+    }
+
+    /// Each Topic builds one router shared by its sessions
+    pub fn open_with_factory(
+        dirs: AppDirs,
+        options: McpOptions,
+        resource_registry: ResourceRegistry,
+        topic_host_factory: TopicHostFactory,
+    ) -> Result<Self> {
         Ok(Self {
-            resources: Arc::new(Coordinator::open(dirs, options, hosts)?),
+            resources: Arc::new(Coordinator::new(
+                dirs,
+                options,
+                resource_registry,
+                topic_host_factory,
+            )?),
             cancel: CancellationToken::new(),
             topics: BTreeMap::new(),
         })
@@ -66,8 +89,8 @@ impl Allocator {
     }
 
     pub async fn unload(&mut self, name: &str) -> Result<()> {
-        let name = name.to_owned();
-        self.update(false, move |store| store.unload(&name)).await
+        let id = ModId::new(name.to_owned()).map_err(TopicError::from)?;
+        self.update(false, move |store| store.unload(&id)).await
     }
 
     pub async fn rescan(&mut self) -> Result<()> {
@@ -109,8 +132,8 @@ impl Allocator {
                     .store
                     .snapshot()
                     .modules()
-                    .filter(|(_, loaded)| loaded.default_enabled())
-                    .map(|(name, _)| name.to_owned())
+                    .filter(|(_, loaded)| loaded.info().manifest.default_enabled)
+                    .map(|(name, _)| name.to_string())
                     .collect();
                 TopicFile::create(dirs, key, &directory, enabled)?
             } else {
@@ -149,6 +172,8 @@ impl Allocator {
 mod tests {
     use super::Allocator;
     use ai::{Content, Message, Role};
+    use module::ResourceRegistry;
+    use std::fs;
     use std::sync::mpsc;
     use std::time::Duration;
     use tempfile::TempDir;
@@ -184,6 +209,231 @@ mod tests {
         };
         let (result, ()) = tokio::join!(update, turn);
         result.unwrap();
+        app.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn custom_registry_without_resource_providers_starts_with_empty_typed_view() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = Allocator::open_with_registry(
+            AppDirs::under(tmp.path()),
+            Default::default(),
+            ResourceRegistry::new(),
+            [],
+        )
+        .unwrap();
+        let topic = app.create_topic("work", tmp.path()).await.unwrap();
+        let snapshot = topic.snapshot().await.unwrap();
+        assert!(snapshot.models.is_empty());
+        assert!(snapshot.resources.is_empty());
+        app.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn new_topic_selects_manifest_default_enabled_mods() {
+        let tmp = TempDir::new().unwrap();
+        let mod_root = tmp.path().join("mods/demo");
+        fs::create_dir_all(&mod_root).unwrap();
+        fs::write(
+            mod_root.join("mod.json"),
+            r#"{"name":"demo","version":"1","default_enabled":true}"#,
+        )
+        .unwrap();
+        let mut app = Allocator::open(AppDirs::under(tmp.path()), Default::default()).unwrap();
+        let topic = app.create_topic("work", tmp.path()).await.unwrap();
+        assert!(
+            topic
+                .snapshot()
+                .await
+                .unwrap()
+                .enabled_mods
+                .contains("demo")
+        );
+        app.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_model_resource_keeps_diagnostics_and_empty_model_route() {
+        let tmp = TempDir::new().unwrap();
+        let mod_root = tmp.path().join("mods/demo");
+        fs::create_dir_all(mod_root.join("models")).unwrap();
+        fs::write(
+            mod_root.join("mod.json"),
+            r#"{"name":"demo","version":"1","default_enabled":true}"#,
+        )
+        .unwrap();
+        fs::write(mod_root.join("models/provider.json"), "{ malformed").unwrap();
+        let mut registry = ResourceRegistry::new();
+        registry.register(module_models::provider()).unwrap();
+        let mut app = Allocator::open_with_registry(
+            AppDirs::under(tmp.path()),
+            Default::default(),
+            registry,
+            [],
+        )
+        .unwrap();
+        let topic = app.create_topic("work", tmp.path()).await.unwrap();
+        let snapshot = topic.snapshot().await.unwrap();
+        assert!(snapshot.models.is_empty());
+        assert!(
+            snapshot
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.resource_type.to_string() == "models")
+        );
+        app.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn custom_registry_without_mcp_keeps_models_and_prompts_available() {
+        let tmp = TempDir::new().unwrap();
+        let mod_root = tmp.path().join("mods/demo");
+        fs::create_dir_all(mod_root.join("models")).unwrap();
+        fs::create_dir_all(mod_root.join("prompts")).unwrap();
+        fs::write(
+            mod_root.join("mod.json"),
+            r#"{"name":"demo","version":"1","default_enabled":true}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_root.join("models/provider.json"),
+            r#"{"provider":"demo","adapter":"openai_completion","base_url":"https://example.invalid","api_key":"key","models":[{"name":"chat"}]}"#,
+        )
+        .unwrap();
+        fs::write(mod_root.join("prompts/system.md"), "system prompt").unwrap();
+        fs::create_dir_all(mod_root.join("mcp")).unwrap();
+        fs::write(
+            mod_root.join("mcp/servers.json"),
+            r#"{"remote":{"url":"https://example.invalid/mcp"}}"#,
+        )
+        .unwrap();
+        let mut registry = ResourceRegistry::new();
+        registry.register(module_models::provider()).unwrap();
+        registry.register(module_prompts::provider()).unwrap();
+        let mut app = Allocator::open_with_registry(
+            AppDirs::under(tmp.path()),
+            Default::default(),
+            registry,
+            [],
+        )
+        .unwrap();
+        let topic = app.create_topic("work", tmp.path()).await.unwrap();
+        let snapshot = topic.snapshot().await.unwrap();
+        assert_eq!(snapshot.models.len(), 1);
+        assert!(
+            snapshot
+                .resources
+                .iter()
+                .any(|item| item.key.resource_type.as_str() == "prompts")
+        );
+        assert!(
+            !snapshot
+                .resources
+                .iter()
+                .any(|item| item.key.resource_type.as_str() == "mcp")
+        );
+        app.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn custom_registry_without_models_or_skills_keeps_other_resources_typed() {
+        let tmp = TempDir::new().unwrap();
+        let mod_root = tmp.path().join("mods/demo");
+        fs::create_dir_all(mod_root.join("mcp")).unwrap();
+        fs::create_dir_all(mod_root.join("models")).unwrap();
+        fs::create_dir_all(mod_root.join("skills/example")).unwrap();
+        fs::write(
+            mod_root.join("mod.json"),
+            r#"{"name":"demo","version":"1","default_enabled":true}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_root.join("mcp/servers.json"),
+            r#"{"remote":{"url":"https://example.invalid/mcp"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_root.join("models/provider.json"),
+            r#"{"provider":"demo","adapter":"openai_completion","base_url":"https://example.invalid","api_key":"key","models":[{"name":"chat"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_root.join("skills/example/SKILL.md"),
+            "---\nname: example\ndescription: example skill\n---\nbody",
+        )
+        .unwrap();
+        let mut registry = ResourceRegistry::new();
+        registry.register(module_prompts::provider()).unwrap();
+        registry.register(module_mcp::provider()).unwrap();
+        let mut app = Allocator::open_with_registry(
+            AppDirs::under(tmp.path()),
+            Default::default(),
+            registry,
+            [],
+        )
+        .unwrap();
+        let topic = app.create_topic("work", tmp.path()).await.unwrap();
+        let snapshot = topic.snapshot().await.unwrap();
+        assert!(snapshot.models.is_empty());
+        assert!(
+            !snapshot
+                .resources
+                .iter()
+                .any(|item| item.key.resource_type.as_str() == "skills")
+        );
+        assert!(
+            snapshot
+                .resources
+                .iter()
+                .any(|item| item.key.resource_type.as_str() == "mcp")
+        );
+        app.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_prompt_and_mcp_resources_keep_diagnostics_visible() {
+        let tmp = TempDir::new().unwrap();
+        let mod_root = tmp.path().join("mods/demo");
+        fs::create_dir_all(mod_root.join("prompts")).unwrap();
+        fs::create_dir_all(mod_root.join("mcp")).unwrap();
+        fs::write(
+            mod_root.join("mod.json"),
+            r#"{"name":"demo","version":"1","default_enabled":true}"#,
+        )
+        .unwrap();
+        fs::write(mod_root.join("prompts/bad.md"), [0xff, 0xfe]).unwrap();
+        fs::write(mod_root.join("mcp/servers.json"), "{ malformed").unwrap();
+        let mut registry = ResourceRegistry::new();
+        registry.register(module_prompts::provider()).unwrap();
+        registry.register(module_mcp::provider()).unwrap();
+        let mut app = Allocator::open_with_registry(
+            AppDirs::under(tmp.path()),
+            Default::default(),
+            registry,
+            [],
+        )
+        .unwrap();
+        let topic = app.create_topic("work", tmp.path()).await.unwrap();
+        let diagnostics = topic.snapshot().await.unwrap().diagnostics;
+        assert!(
+            diagnostics
+                .iter()
+                .any(|item| item.resource_type.as_str() == "prompts")
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|item| item.resource_type.as_str() == "mcp")
+        );
+        assert!(
+            !topic
+                .snapshot()
+                .await
+                .unwrap()
+                .resources
+                .iter()
+                .any(|item| matches!(item.key.resource_type.as_str(), "prompts" | "mcp"))
+        );
         app.shutdown().await;
     }
 }

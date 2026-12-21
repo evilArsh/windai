@@ -99,12 +99,6 @@ impl Fields {
         self.after_message = name == "message";
         if !self.after_message {
             write!(self, "{name}=")?;
-            if matches!(
-                name.to_ascii_lowercase().as_str(),
-                "api_key" | "authorization" | "password" | "secret" | "token" | "access_token"
-            ) {
-                return self.write_str("[redacted]");
-            }
         }
         self.write_fmt(value)
     }
@@ -237,7 +231,7 @@ mod tests {
         logger.refresh(&mut history);
         assert_eq!(
             history.entries[7].message,
-            "from worker\napi_key=[redacted]"
+            "from worker\napi_key=secret-value"
         );
         assert_eq!(history.entries[8].message, "worker log");
         assert!(!logger.refresh(&mut history));

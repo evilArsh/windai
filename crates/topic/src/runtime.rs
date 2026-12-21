@@ -6,7 +6,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use tools::{tool, tool_router};
 use utils::dirs::AppDirs;
 
 #[derive(Serialize)]
@@ -16,15 +15,13 @@ pub struct RuntimeInfo {
     pub os_version: String,
     pub architecture: &'static str,
     pub windai_version: &'static str,
-    pub current_work_directory: String,
+    pub current_work_directory: PathBuf,
     pub data_root: PathBuf,
     pub mods_root: PathBuf,
     pub sessions_root: PathBuf,
     pub topic_id: String,
     pub topic_directory: PathBuf,
     pub topic_metadata: PathBuf,
-    pub directory_guide: &'static str,
-    pub tools: &'static str,
 }
 
 fn os_version() -> String {
@@ -55,33 +52,33 @@ impl RuntimeInfo {
             os_version: os_version(),
             architecture: ARCH,
             windai_version: env!("CARGO_PKG_VERSION"),
-            current_work_directory: file.work_directory.to_string_lossy().into_owned(),
+            current_work_directory: file.work_directory.clone(),
             data_root: dirs.root().to_owned(),
             mods_root: dirs.mods_root(),
             sessions_root: dirs.sessions_root(),
             topic_id: file.id.clone(),
             topic_directory: dirs.topic_dir(&file.id),
             topic_metadata: dirs.topic_meta(&file.id),
-            directory_guide: "DataRoot stores Windai data. ModsRoot contains shared Mod directories. SessionsRoot contains one directory per topic. TopicDirectory holds session logs and TopicMetadata records enabled Mods and model choices.",
-            tools: "Use the declared runtime, topic and session tools for this topic. Consult mod_spec and rule_spec before editing a Mod. Validate and preview first. A Mod file update affects every topic using it. Disabling a Mod affects this topic only.",
         }
     }
 }
 
 #[derive(Clone)]
 pub struct Runtime {
+    pub resources: crate::Reader,
     pub(crate) info: Arc<RuntimeInfo>,
     pub(crate) registry: RegistryHandle,
 }
 
-#[tool_router(host, source = "runtime")]
 impl Runtime {
-    #[tool(description = "Show the Windai version, system details and data paths.")]
+    pub fn registry(&self) -> &RegistryHandle {
+        &self.registry
+    }
+
     pub fn environment(&self) -> &RuntimeInfo {
         &self.info
     }
 
-    #[tool(description = "List this topic's MCP services, connection status and tools.")]
     pub fn services(&self) -> Vec<McpEvent> {
         self.registry.services()
     }

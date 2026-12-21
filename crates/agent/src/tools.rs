@@ -1,15 +1,15 @@
-pub mod nodes;
+mod caller;
 mod options;
-pub use nodes::{AgentCaller, AgentTools};
+pub use caller::AgentCaller;
 
-use ::tools::{Tool, ToolCapabilities, ToolHost};
+use ::tools::{Tool, ToolCapabilities};
 use ai::{Content, FunctionTool, Model, Tools};
 pub use options::{CallOptions, Mode, ToolArg};
 use schemars::Schema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use utils::name::is_name;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -18,16 +18,20 @@ pub struct SessionIdentity {
     pub session_id: String,
 }
 
-pub fn hosts() -> Vec<Arc<dyn ToolHost>> {
-    vec![Arc::new(AgentTools)]
-}
-
-pub(crate) const MODEL_SOURCE: &str = "agent";
+pub const MODEL_SOURCE: &str = "agent";
 pub(crate) const MODEL_SERVER: &str = "model";
 
 pub(crate) const NAME_MAX: usize = 64;
 
-static INPUT_SCHEMA: LazyLock<Schema> = LazyLock::new(Content::input_schema);
+static INPUT_SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
+    let mut input = Content::input_schema();
+    input.insert("minItems".into(), Value::from(1));
+    input.insert(
+        "description".into(),
+        "Supply one or more content blocks for the delegated model's input message".into(),
+    );
+    input
+});
 
 pub const SEPARATOR: &str = "_m_";
 
@@ -118,14 +122,12 @@ impl ToolId {
 }
 
 pub(crate) fn tool_of(model: &Model) -> Tool {
-    let mut input = INPUT_SCHEMA.clone();
-    input.insert("minItems".into(), Value::from(1));
     Tool {
         source: model.source.clone(),
         server_name: MODEL_SERVER.into(),
         tool_name: model.name.clone(),
         description: model.description.clone(),
-        input: Some(input),
+        input: Some(INPUT_SCHEMA.clone()),
         capabilities: ToolCapabilities::MODEL,
     }
 }

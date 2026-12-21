@@ -1,0 +1,13 @@
+[package]
+name = "module-builtin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+module = { workspace = true }
+module-mcp = { workspace = true }
+module-models = { workspace = true }
+module-prompts = { workspace = true }
+module-skills = { workspace = true }

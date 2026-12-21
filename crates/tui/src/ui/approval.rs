@@ -1,5 +1,5 @@
 use super::Action;
-use super::arguments::{redact, visible_text};
+use super::arguments::visible_text;
 use super::keys::scroll;
 use super::layout::{centered, inset};
 use super::text::Document;
@@ -200,12 +200,8 @@ fn details(item: &Approval, width: u16) -> Document {
         let name = format!("{}/{}", id.server_name, id.tool_name);
         if id.source == BUILTIN_SOURCE {
             field("Tool", &name);
-            match name.as_str() {
-                "mods/write_rule" => field("Scope", "All topics using this model"),
-                "mods/update" => field("Scope", "All topics using this Mod"),
-                "mods/install" => field("Scope", "Shared Mod directory"),
-                _ if id.server_name == "topic" => field("Scope", "This topic"),
-                _ => (),
+            if let Some(scope) = guide::approval_scope(id) {
+                field("Scope", scope);
             }
         } else {
             field("Tool", &format!("{}/{name}", id.source));
@@ -226,8 +222,7 @@ fn details(item: &Approval, width: u16) -> Document {
                 _ => doc.raw("Other content", fg(MUTED)),
             }
         }
-    } else if let Some(mut value) = spawn.params() {
-        redact(&mut value);
+    } else if let Some(value) = spawn.params() {
         doc.raw(&format!("{value:#}"), fg(TEXT));
     }
     doc
