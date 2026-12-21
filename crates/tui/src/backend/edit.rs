@@ -1,17 +1,19 @@
+use agent::context::ModelId;
 use guide::GuideView;
 use module::{ModFiles, ModInfo, ModPreview};
-use module_models::{ModelRule, RulePreview};
-use topic::{ModName, ModelKey, Modules, Result, RuleExample, TopicHandle};
+use module_models::{ModelKey, ModelRule, RulePreview};
+use serde_json::Value;
+use topic::{Modules, Result, TopicHandle};
 
 #[derive(Debug, PartialEq)]
 pub enum EditRequest {
     Help(&'static str),
     PreviewLogin(ModFiles),
     SaveLogin(ModFiles),
-    Read(ModName),
-    Rule(ModelKey),
+    Read(String),
+    Rule(ModelId),
     Preview(ModFiles),
-    PreviewRule(RuleExample),
+    PreviewRule(ModelRule, Value),
     Save(ModFiles),
     SaveRule(ModelRule),
 }
@@ -37,16 +39,8 @@ impl EditRequest {
         Ok(match self {
             Self::Help(id) => EditReply::Help(guides.read(id)?.clone()),
             Self::PreviewLogin(mut files) => {
-                if modules
-                    .list_mods()?
-                    .iter()
-                    .any(|m| m.manifest.name == files.id.to_string())
-                {
-                    let current = modules
-                        .read_mod(ModName {
-                            name: files.id.to_string(),
-                        })
-                        .await?;
+                if modules.list_mods()?.iter().any(|m| m.id == files.id) {
+                    let current = modules.read_mod(files.id.clone()).await?;
                     files.revision = current.revision;
                     files.files.remove(module::MOD_MANIFEST);
                     if let Some((mut path, provider)) = files.files.pop_first() {
@@ -61,13 +55,22 @@ impl EditRequest {
                 modules.preview_mod(files.clone()).await?;
                 EditReply::LoginPreview(files)
             }
-            Self::Read(args) => EditReply::Files(modules.read_mod(args).await?),
-            Self::Rule(args) => EditReply::Rule(modules.read_rule(args).await?),
+            Self::Read(id) => EditReply::Files(modules.read_mod(id).await?),
+            Self::Rule(id) => EditReply::Rule(
+                modules
+                    .read_rule(ModelKey {
+                        source: id.source,
+                        model: id.name,
+                    })
+                    .await?,
+            ),
             Self::Preview(files) => EditReply::Preview(modules.preview_mod(files).await?),
-            Self::PreviewRule(args) => EditReply::PreviewRule(modules.preview_rule(args).await?),
+            Self::PreviewRule(change, body) => {
+                EditReply::PreviewRule(modules.preview_rule(change, body).await?)
+            }
             Self::SaveLogin(files) => {
                 let info = save(&modules, files).await?;
-                match topic.enable_mod(info.id.to_string()).await {
+                match topic.set_mod_enabled(info.id, true).await {
                     Ok(()) => EditReply::Saved,
                     Err(error) => EditReply::EnableFailed(error.to_string()),
                 }

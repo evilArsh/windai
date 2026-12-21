@@ -9,6 +9,7 @@ repository.workspace = true
 agent = { workspace = true }
 ai = { workspace = true }
 async-stream = { workspace = true }
+encoding_rs = { workspace = true }
 futures = { workspace = true }
 mcp = { workspace = true }
 module = { workspace = true }
@@ -16,15 +17,19 @@ module-mcp = { workspace = true }
 module-models = { workspace = true }
 module-prompts = { workspace = true }
 module-skills = { workspace = true }
+process-wrap = { workspace = true }
 rule = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true }
 tools = { workspace = true }
 topic = { workspace = true }
 utils = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
 [dev-dependencies]
 module-builtin = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true }

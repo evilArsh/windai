@@ -1,4 +1,4 @@
-use super::coordinator::{Coordinator, Selection};
+use super::coordinator::{Coordinator, TopicChange};
 use super::events::forward_session;
 use super::source::{Source, TopicSnapshot};
 use super::storage::{self, SessionInfo, TopicFile};
@@ -10,7 +10,7 @@ use mcp::McpEvent;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio_util::sync::CancellationToken;
@@ -20,7 +20,7 @@ type Reply<T> = oneshot::Sender<Result<T>>;
 pub(crate) enum Command {
     Subscribe(Reply<broadcast::Receiver<TopicEvent>>),
     Snapshot(Reply<TopicSnapshot>),
-    Select(Selection, Reply<()>),
+    Update(TopicChange, Reply<()>),
     ListSessions(Reply<Vec<SessionInfo>>),
     Open(String, Reply<AgentHandle>),
     Close(String, Reply<()>),
@@ -32,19 +32,7 @@ pub(crate) enum Command {
     History(String, Reply<Vec<Node>>),
 }
 
-#[derive(Clone)]
-pub struct TopicHandle(Arc<Endpoint>);
-
-#[derive(Clone)]
-pub struct WeakTopic(Weak<Endpoint>);
-
-impl WeakTopic {
-    pub fn upgrade(&self) -> Result<TopicHandle> {
-        self.0.upgrade().map(TopicHandle).ok_or(TopicError::Closed)
-    }
-}
-
-struct Endpoint {
+pub struct TopicHandle {
     id: String,
     tx: mpsc::Sender<Command>,
     cancel: CancellationToken,
@@ -54,17 +42,13 @@ impl TopicHandle {
     pub(crate) fn channel(
         id: String,
         cancel: CancellationToken,
-    ) -> (Self, mpsc::Receiver<Command>) {
+    ) -> (Arc<Self>, mpsc::Receiver<Command>) {
         let (tx, commands) = mpsc::channel(64);
-        (Self(Arc::new(Endpoint { id, tx, cancel })), commands)
-    }
-
-    pub fn downgrade(&self) -> WeakTopic {
-        WeakTopic(Arc::downgrade(&self.0))
+        (Arc::new(Self { id, tx, cancel }), commands)
     }
 
     pub fn id(&self) -> &str {
-        &self.0.id
+        &self.id
     }
 
     pub async fn session_history(&self, id: &str) -> Result<Vec<Node>> {
@@ -89,22 +73,29 @@ impl TopicHandle {
 
     /// Persist top-level request overrides shared by the topic's sessions.
     pub async fn update_config(&self, config: Map<String, Value>) -> Result<()> {
-        self.request(|tx| Command::Select(Selection::Config(config), tx))
+        self.request(|tx| Command::Update(TopicChange::UpdateConfig(config), tx))
             .await
+    }
+
+    pub async fn set_mod_enabled(&self, name: impl Into<String>, enabled: bool) -> Result<()> {
+        let change = TopicChange::SetModEnabled {
+            name: name.into(),
+            enabled,
+        };
+        self.request(|tx| Command::Update(change, tx)).await
     }
 
     pub async fn set_model_enabled(&self, id: ModelId, enabled: bool) -> Result<()> {
-        self.request(|tx| Command::Select(Selection::Model(id, enabled), tx))
-            .await
+        let change = TopicChange::SetModelEnabled { id, enabled };
+        self.request(|tx| Command::Update(change, tx)).await
     }
 
     async fn request<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T> {
-        if self.0.cancel.is_cancelled() {
+        if self.cancel.is_cancelled() {
             return Err(TopicError::Closed);
         }
         let (tx, rx) = oneshot::channel();
-        self.0
-            .tx
+        self.tx
             .send(command(tx))
             .await
             .map_err(|_| TopicError::Closed)?;
@@ -123,17 +114,7 @@ impl TopicHandle {
     /// Enable exactly these models among the currently visible ones.
     /// An empty set disables all visible models. Newly added models default to enabled.
     pub async fn set_models(&self, models: BTreeSet<ModelId>) -> Result<()> {
-        self.request(|tx| Command::Select(Selection::Models(models), tx))
-            .await
-    }
-
-    pub async fn enable_mod(&self, name: impl Into<String>) -> Result<()> {
-        self.request(|tx| Command::Select(Selection::Mod(name.into(), true), tx))
-            .await
-    }
-
-    pub async fn disable_mod(&self, name: impl Into<String>) -> Result<()> {
-        self.request(|tx| Command::Select(Selection::Mod(name.into(), false), tx))
+        self.request(|tx| Command::Update(TopicChange::SetModels(models), tx))
             .await
     }
 
@@ -158,11 +139,11 @@ impl TopicHandle {
     }
 
     pub(crate) fn shutdown(&self) {
-        self.0.cancel.cancel();
+        self.cancel.cancel();
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
-        self.0.cancel.is_cancelled() || self.0.tx.is_closed()
+        self.cancel.is_cancelled() || self.tx.is_closed()
     }
 }
 
@@ -202,7 +183,7 @@ impl Topic {
         resources: Arc<Coordinator>,
         file: TopicFile,
         cancel: CancellationToken,
-    ) -> Result<(Self, TopicHandle)> {
+    ) -> Result<(Self, Arc<TopicHandle>)> {
         let id = file.id.clone();
         let mcp = resources.registry.subscribe();
         let (handle, commands) = TopicHandle::channel(id.clone(), cancel.clone());
@@ -249,8 +230,8 @@ impl Topic {
                     let result = spawn_blocking(move || resources.snapshot(&id)).await;
                     let _ = reply.send(result.map_err(TopicError::from).and_then(|result| result));
                 }
-                Command::Select(selection, reply) => {
-                    let _ = reply.send(self.resources.select(&self.id, selection).await);
+                Command::Update(change, reply) => {
+                    let _ = reply.send(self.resources.update_topic(&self.id, change).await);
                 }
                 Command::ListSessions(reply) => {
                     let dir = self.resources.store.dirs().topic_dir(&self.id);

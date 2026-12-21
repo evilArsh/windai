@@ -4,32 +4,26 @@ pub use catalog::{Prompt, PromptCatalog};
 
 use module::{
     ActiveView, ModPackage, ResourceDescriptor, ResourceDiagnostic, ResourceKey, ResourceProvider,
-    ResourceSnapshot, ResourceTypeId,
+    ResourceSnapshot,
 };
 use sha2::{Digest, Sha256};
-use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const ROOT: &str = "prompts";
+pub const RESOURCE_TYPE: &str = "prompts";
+const ROOT: &str = RESOURCE_TYPE;
 pub const EXTENSIONS: [&str; 3] = ["md", "txt", "html"];
-
-pub fn resource_type() -> ResourceTypeId {
-    ResourceTypeId::new(ROOT).expect("the built-in prompts resource type is valid")
-}
 
 pub fn provider() -> Arc<dyn ResourceProvider> {
     Arc::new(PromptsProvider)
 }
 
 pub fn iter(view: &ActiveView) -> impl Iterator<Item = &Prompt> {
-    view.modules().flat_map(|(mod_id, _)| {
-        view.catalog::<PromptCatalog>(mod_id, &resource_type())
-            .into_iter()
-            .flat_map(PromptCatalog::iter)
-    })
+    view.modules()
+        .filter_map(|(id, _)| view.catalog::<PromptCatalog>(id, RESOURCE_TYPE))
+        .flat_map(PromptCatalog::iter)
 }
 
 pub fn get<'a>(view: &'a ActiveView, key: &ResourceKey) -> Option<&'a Prompt> {
@@ -40,8 +34,8 @@ pub fn get<'a>(view: &'a ActiveView, key: &ResourceKey) -> Option<&'a Prompt> {
 struct PromptsProvider;
 
 impl ResourceProvider for PromptsProvider {
-    fn resource_type(&self) -> ResourceTypeId {
-        resource_type()
+    fn resource_type(&self) -> &str {
+        RESOURCE_TYPE
     }
 
     fn default_root(&self) -> &'static str {
@@ -85,11 +79,7 @@ fn loaded(catalog: PromptCatalog, revision: String) -> ResourceSnapshot {
             ResourceDescriptor::new(prompt.key.clone(), prompt.key.local_id.clone(), None)
         })
         .collect();
-    ResourceSnapshot::loaded(
-        Some(revision),
-        descriptors,
-        Some(Arc::new(catalog) as Arc<dyn Any + Send + Sync>),
-    )
+    ResourceSnapshot::loaded(Some(revision), descriptors, Some(Arc::new(catalog)))
 }
 
 fn diagnostic(
@@ -97,7 +87,7 @@ fn diagnostic(
     path: impl Into<PathBuf>,
     reason: impl Into<String>,
 ) -> ResourceDiagnostic {
-    ResourceDiagnostic::new(package.id().clone(), resource_type(), path, reason)
+    ResourceDiagnostic::new(package.id(), RESOURCE_TYPE, path, reason)
 }
 
 struct ScanError {
@@ -146,12 +136,12 @@ fn scan_root(
         })?;
         update_digest(&mut digest, &path, package.root(), &content);
         let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-        let key = ResourceKey::new(package.id().clone(), resource_type(), id.clone()).map_err(
-            |error| ScanError {
+        let key = ResourceKey::new(package.id(), RESOURCE_TYPE, id.clone()).map_err(|error| {
+            ScanError {
                 path: path.clone(),
                 reason: error.to_string(),
-            },
-        )?;
+            }
+        })?;
         prompts.insert(
             id.clone(),
             Prompt {

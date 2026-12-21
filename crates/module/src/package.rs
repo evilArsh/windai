@@ -1,4 +1,4 @@
-use crate::{Error, Manifest, ModId, ModInfo, Result};
+use crate::{Error, Manifest, ModInfo, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 pub struct ModPackage {
     root: PathBuf,
     manifest: Manifest,
-    id: ModId,
 }
 impl ModPackage {
     pub fn open(path: &Path) -> Result<Option<Self>> {
@@ -23,21 +22,20 @@ impl ModPackage {
         }
         let text = fs::read_to_string(&file).map_err(|source| Error::Io { path: file, source })?;
         let manifest = Manifest::parse(&text)?;
-        let id = manifest.id()?;
-        Ok(Some(Self { root, manifest, id }))
+        Ok(Some(Self { root, manifest }))
     }
     pub fn root(&self) -> &Path {
         &self.root
     }
-    pub fn id(&self) -> &ModId {
-        &self.id
+    pub fn id(&self) -> &str {
+        &self.manifest.name
     }
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }
     pub fn info(&self) -> ModInfo {
         ModInfo {
-            id: self.id.clone(),
+            id: self.id().to_owned(),
             manifest: self.manifest.clone(),
             root: self.root.clone(),
         }

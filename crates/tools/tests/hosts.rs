@@ -83,3 +83,29 @@ async fn methods_describe_and_dispatch_the_same_tools() {
     assert!(call("repeat", json!({})).await.is_err());
     assert!(call("echo", json!({})).await.is_err());
 }
+
+#[test]
+fn scalar_parameter_docs_belong_to_the_input_schema() {
+    struct Pages;
+
+    #[tool_router(host, source = "pages")]
+    impl Pages {
+        /// Read a page
+        #[tool]
+        fn read(
+            &self,
+            /// Page ID from the index
+            id: String,
+            #[context] _ctx: CallCtx,
+        ) -> String {
+            id
+        }
+    }
+
+    let tools = Pages.list_tools();
+    let tool = &tools[0];
+    assert_eq!(tool.description, "Read a page");
+    let schema = tool.input.as_ref().unwrap().as_value();
+    assert_eq!(schema["type"], "string");
+    assert_eq!(schema["description"], "Page ID from the index");
+}

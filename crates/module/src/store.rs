@@ -1,12 +1,15 @@
 use crate::{
-    Error, MOD_MANIFEST, ModId, ModInfo, ModPackage, ModSnapshot, ModuleSnapshot,
-    ResourceDiagnostic, ResourceRegistry, ResourceTypeId, Result,
+    Error, MOD_MANIFEST, ModInfo, ModPackage, ModSnapshot, ModuleSnapshot, ResourceDiagnostic,
+    ResourceRegistry, Result,
 };
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use utils::dirs::AppDirs;
+use utils::name::is_name;
+
+const MANIFEST_TYPE: &str = "manifest";
 
 /// Rescans publish a new snapshot without invalidating existing readers
 pub struct ModuleStore {
@@ -91,7 +94,7 @@ impl ModuleStore {
     }
 
     /// Unloading an unknown ID succeeds
-    pub fn unload(&self, id: &crate::ModId) -> Result<()> {
+    pub fn unload(&self, id: &str) -> Result<()> {
         let _guard = self.lock_writer();
         let mut modules = self
             .snapshot()
@@ -103,7 +106,7 @@ impl ModuleStore {
             .snapshot()
             .diagnostics()
             .iter()
-            .filter(|diagnostic| diagnostic.mod_id != *id)
+            .filter(|diagnostic| diagnostic.mod_id != id)
             .cloned()
             .collect();
         self.publish(modules, diagnostics);
@@ -112,7 +115,7 @@ impl ModuleStore {
 
     pub(crate) fn discover_modules(
         &self,
-    ) -> Result<(BTreeMap<ModId, ModSnapshot>, Vec<ResourceDiagnostic>)> {
+    ) -> Result<(BTreeMap<String, ModSnapshot>, Vec<ResourceDiagnostic>)> {
         let root = self.dirs.mods_root();
         let entries = match fs::read_dir(&root) {
             Ok(entries) => entries,
@@ -155,13 +158,13 @@ impl ModuleStore {
             let Some(package) = package else {
                 continue;
             };
-            let id = package.id().clone();
+            let id = package.id().to_owned();
             if modules.contains_key(&id) {
                 diagnostics.push(ResourceDiagnostic::new(
                     id,
-                    ResourceTypeId::new("manifest").expect("manifest is a valid resource type"),
+                    MANIFEST_TYPE,
                     path.join(MOD_MANIFEST),
-                    "duplicate ModId, retaining the first package",
+                    "duplicate Mod name, retaining the first package",
                 ));
                 continue;
             }
@@ -175,11 +178,11 @@ impl ModuleStore {
         let mod_id = path
             .file_name()
             .and_then(|name| name.to_str())
-            .and_then(|name| ModId::new(name).ok())
-            .unwrap_or_else(|| ModId::new("manifest").expect("manifest is a valid ModId"));
+            .filter(|name| is_name(name))
+            .unwrap_or("manifest");
         ResourceDiagnostic::new(
             mod_id,
-            ResourceTypeId::new("manifest").expect("manifest is a valid resource type"),
+            MANIFEST_TYPE,
             path.join(MOD_MANIFEST),
             format!("invalid manifest: {error}"),
         )
@@ -195,7 +198,7 @@ impl ModuleStore {
             .registry
             .iter()
             .map(|provider| {
-                let resource_type = provider.resource_type();
+                let resource_type = provider.resource_type().to_owned();
                 (resource_type, provider.load(&package))
             })
             .collect();
@@ -204,7 +207,7 @@ impl ModuleStore {
 
     pub(crate) fn publish(
         &self,
-        modules: BTreeMap<crate::ModId, ModSnapshot>,
+        modules: BTreeMap<String, ModSnapshot>,
         diagnostics: Vec<ResourceDiagnostic>,
     ) {
         let next = Arc::new(ModuleSnapshot::new(modules, diagnostics));

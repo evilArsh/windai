@@ -1,7 +1,7 @@
 use module::{
-    Manifest, ModId, ModInfo, ModPackage, ModSnapshot, ModuleSnapshot, ResourceDescriptor,
+    Manifest, ModInfo, ModPackage, ModSnapshot, ModuleSnapshot, ResourceDescriptor,
     ResourceDiagnostic, ResourceKey, ResourceProvider, ResourceRegistry, ResourceSnapshot,
-    ResourceStatus, ResourceTypeId,
+    ResourceStatus,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -10,14 +10,14 @@ use tempfile::tempdir;
 use utils::dirs::AppDirs;
 
 struct TestProvider {
-    kind: ResourceTypeId,
+    kind: &'static str,
     root: &'static str,
     load: ResourceSnapshot,
 }
 
 impl ResourceProvider for TestProvider {
-    fn resource_type(&self) -> ResourceTypeId {
-        self.kind.clone()
+    fn resource_type(&self) -> &str {
+        self.kind
     }
 
     fn default_root(&self) -> &'static str {
@@ -35,7 +35,7 @@ fn manifest_public_fields() {
     )
     .unwrap();
     assert!(m.default_enabled);
-    assert_eq!(m.id().unwrap(), ModId::new("demo").unwrap());
+    assert_eq!(m.name, "demo");
 }
 #[test]
 fn unknown_field_rejected() {
@@ -59,6 +59,7 @@ fn package_and_safe_root() {
     .unwrap();
     let p = ModPackage::open(d.path()).unwrap().unwrap();
     let root = d.path().canonicalize().unwrap();
+    assert_eq!(p.id(), &p.manifest().name);
     assert_eq!(p.resource_dir("models"), root.join("models"));
     assert_eq!(p.resource_dir("../outside"), root);
     assert_eq!(p.resource_dir("/outside"), root);
@@ -69,33 +70,44 @@ fn invalid_name_rejected() {
     for name in ["bad/name", ".", "..", ""] {
         let manifest = format!(r#"{{"name":"{name}","version":"1","default_enabled":true}}"#);
         assert!(
-            Manifest::parse(&manifest).is_err(),
+            serde_json::from_str::<Manifest>(&manifest).is_err(),
             "{name} must be rejected"
         );
     }
 }
 
 #[test]
-fn registry_rejects_duplicate_type_and_root() {
+fn registry_rejects_invalid_types_and_duplicate_types_or_roots() {
     let mut registry = ResourceRegistry::new();
+    let invalid = Arc::new(TestProvider {
+        kind: "bad/type",
+        root: "skills",
+        load: ResourceSnapshot::absent(),
+    });
+    assert!(matches!(
+        registry.register(invalid),
+        Err(module::Error::InvalidResourceType(_))
+    ));
     let first = Arc::new(TestProvider {
-        kind: ResourceTypeId::new("skills").unwrap(),
+        kind: "skills",
         root: "skills",
         load: ResourceSnapshot::absent(),
     });
     registry.register(first).unwrap();
     let duplicate_type = Arc::new(TestProvider {
-        kind: ResourceTypeId::new("skills").unwrap(),
+        kind: "skills",
         root: "other",
         load: ResourceSnapshot::absent(),
     });
     assert!(registry.register(duplicate_type).is_err());
     let duplicate_root = Arc::new(TestProvider {
-        kind: ResourceTypeId::new("other").unwrap(),
+        kind: "other",
         root: "skills",
         load: ResourceSnapshot::absent(),
     });
     assert!(registry.register(duplicate_root).is_err());
+    assert_eq!(registry.iter().count(), 1);
+    assert_eq!(registry.get("skills").unwrap().default_root(), "skills");
 }
 
 #[test]
@@ -103,14 +115,14 @@ fn registry_exposes_registered_resource_conventions() {
     let mut registry = ResourceRegistry::new();
     registry
         .register(Arc::new(TestProvider {
-            kind: ResourceTypeId::new("models").unwrap(),
+            kind: "models",
             root: "models",
             load: ResourceSnapshot::absent(),
         }))
         .unwrap();
     registry
         .register(Arc::new(TestProvider {
-            kind: ResourceTypeId::new("assets").unwrap(),
+            kind: "assets",
             root: "assets",
             load: ResourceSnapshot::absent(),
         }))
@@ -119,21 +131,25 @@ fn registry_exposes_registered_resource_conventions() {
     assert_eq!(
         registry
             .iter()
-            .map(|p| (p.resource_type().to_string(), p.default_root()))
+            .map(|p| (p.resource_type(), p.default_root()))
             .collect::<Vec<_>>(),
-        [("models".into(), "models"), ("assets".into(), "assets")]
+        [("models", "models"), ("assets", "assets")]
     );
 }
 
+struct TestCatalog;
+
+impl module::ResourceCatalog for TestCatalog {}
+
 #[test]
 fn active_view_filters_slots_and_downcasts_catalogs() {
-    let mod_id = ModId::new("demo").unwrap();
-    let kind = ResourceTypeId::new("skills").unwrap();
-    let key = ResourceKey::new(mod_id.clone(), kind.clone(), "one").unwrap();
+    let mod_id = "demo".to_owned();
+    let kind = "skills";
+    let key = ResourceKey::new(mod_id.clone(), kind, "one").unwrap();
     let descriptor = ResourceDescriptor::new(key, "One", None);
     let diagnostic = ResourceDiagnostic::new(
         mod_id.clone(),
-        ResourceTypeId::new("models").unwrap(),
+        "models",
         "models/catalog.json",
         "invalid catalog",
     );
@@ -145,19 +161,19 @@ fn active_view_filters_slots_and_downcasts_catalogs() {
     };
     let mut resources = BTreeMap::new();
     resources.insert(
-        kind.clone(),
+        kind.to_owned(),
         ResourceSnapshot::loaded(
             Some("revision".into()),
             vec![descriptor],
-            Some(Arc::new("catalog".to_owned())),
+            Some(Arc::new(TestCatalog)),
         ),
     );
     resources.insert(
-        ResourceTypeId::new("models").unwrap(),
+        "models".into(),
         ResourceSnapshot::failed(vec![diagnostic.clone()]),
     );
-    let absent_kind = ResourceTypeId::new("prompts").unwrap();
-    resources.insert(absent_kind.clone(), ResourceSnapshot::absent());
+    let absent_kind = "prompts";
+    resources.insert(absent_kind.to_owned(), ResourceSnapshot::absent());
     let mut modules = BTreeMap::new();
     modules.insert(mod_id.clone(), ModSnapshot::new(info, resources));
     let snapshot = ModuleSnapshot::new(modules, vec![diagnostic]);
@@ -165,37 +181,41 @@ fn active_view_filters_slots_and_downcasts_catalogs() {
     let mut selected = BTreeSet::new();
     selected.insert(mod_id.clone());
     let active = snapshot.active(&selected);
+    assert!(std::ptr::eq(
+        snapshot.module(&mod_id).unwrap(),
+        active.module(&mod_id).unwrap()
+    ));
+    assert!(active.catalog::<TestCatalog>(&mod_id, kind).is_some());
+    assert!(active.catalog::<String>(&mod_id, kind).is_none());
     assert_eq!(
-        active.catalog::<String>(&mod_id, &kind),
-        Some(&"catalog".to_owned())
-    );
-    assert_eq!(
-        active.status(&mod_id, &ResourceTypeId::new("models").unwrap()),
+        active.status(&mod_id, "models"),
         Some(ResourceStatus::Failed)
     );
+    assert!(active.catalog::<TestCatalog>(&mod_id, "models").is_none());
     assert!(
         active
-            .catalog::<String>(&mod_id, &ResourceTypeId::new("models").unwrap())
+            .catalog::<TestCatalog>(&mod_id, absent_kind)
             .is_none()
     );
-    assert!(active.catalog::<String>(&mod_id, &absent_kind).is_none());
     assert_eq!(active.descriptors().count(), 1);
     assert_eq!(snapshot.diagnostics().len(), 1);
 
     selected.clear();
     let empty = snapshot.active(&selected);
-    assert!(empty.catalog::<String>(&mod_id, &kind).is_none());
+    assert!(empty.module(&mod_id).is_none());
+    assert!(active.module(&mod_id).is_some());
+    assert!(empty.catalog::<TestCatalog>(&mod_id, kind).is_none());
     assert_eq!(snapshot.modules().count(), 1);
 }
 
 struct DirectoryProvider {
-    kind: ResourceTypeId,
+    kind: &'static str,
     root: &'static str,
 }
 
 impl ResourceProvider for DirectoryProvider {
-    fn resource_type(&self) -> ResourceTypeId {
-        self.kind.clone()
+    fn resource_type(&self) -> &str {
+        self.kind
     }
 
     fn default_root(&self) -> &'static str {
@@ -209,8 +229,8 @@ impl ResourceProvider for DirectoryProvider {
         }
         if root.join("invalid").exists() {
             return ResourceSnapshot::failed(vec![ResourceDiagnostic::new(
-                package.id().clone(),
-                self.kind.clone(),
+                package.id(),
+                self.kind,
                 root.join("invalid"),
                 "invalid resource",
             )]);
@@ -220,7 +240,7 @@ impl ResourceProvider for DirectoryProvider {
                 .ok()
                 .map(|entries| entries.count().to_string()),
             Vec::new(),
-            Some(Arc::new(self.root.to_owned())),
+            None,
         )
     }
 }
@@ -241,39 +261,40 @@ fn store_isolates_provider_failures_and_publishes_immutable_rescans() {
     let mut registry = ResourceRegistry::new();
     registry
         .register(Arc::new(DirectoryProvider {
-            kind: ResourceTypeId::new("models").unwrap(),
+            kind: "models",
             root: "models",
         }))
         .unwrap();
     registry
         .register(Arc::new(DirectoryProvider {
-            kind: ResourceTypeId::new("skills").unwrap(),
+            kind: "skills",
             root: "skills",
         }))
         .unwrap();
 
     let store = module::ModuleStore::open(AppDirs::under(temp.path()), registry).unwrap();
-    let id = ModId::new("demo").unwrap();
-    let models = ResourceTypeId::new("models").unwrap();
-    let skills = ResourceTypeId::new("skills").unwrap();
+    let id = "demo".to_owned();
+    let models = "models";
+    let skills = "skills";
     let old = store.snapshot();
-    assert_eq!(old.status(&id, &models), Some(ResourceStatus::Loaded));
-    assert_eq!(old.status(&id, &skills), Some(ResourceStatus::Failed));
+    assert_eq!(old.status(&id, models), Some(ResourceStatus::Loaded));
+    assert_eq!(old.status(&id, skills), Some(ResourceStatus::Failed));
     assert_eq!(store.list().len(), 1);
     assert_eq!(store.diagnostics().len(), 1);
+    store.rescan().unwrap();
+    assert!(store.snapshot().changed_modules(&old).is_empty());
 
     fs::remove_file(mod_root.join("skills").join("invalid")).unwrap();
     store.rescan().unwrap();
-    assert_eq!(old.status(&id, &skills), Some(ResourceStatus::Failed));
-    assert_eq!(
-        store.snapshot().status(&id, &skills),
-        Some(ResourceStatus::Loaded)
-    );
+    assert_eq!(old.status(&id, skills), Some(ResourceStatus::Failed));
+    let repaired = store.snapshot();
+    assert_eq!(repaired.status(&id, skills), Some(ResourceStatus::Loaded));
+    assert_eq!(repaired.changed_modules(&old), [id.clone()].into());
 
     fs::remove_dir_all(mod_root.join("models")).unwrap();
     store.rescan().unwrap();
     assert_eq!(
-        store.snapshot().status(&id, &models),
+        store.snapshot().status(&id, models),
         Some(ResourceStatus::Absent)
     );
 
@@ -284,10 +305,14 @@ fn store_isolates_provider_failures_and_publishes_immutable_rescans() {
         r#"{"name":"external","version":"1","default_enabled":false}"#,
     )
     .unwrap();
+    let before = store.snapshot();
     let loaded = store.load(&external).unwrap();
-    assert_eq!(loaded.id, ModId::new("external").unwrap());
+    let after = store.snapshot();
+    assert_eq!(loaded.id, "external");
+    assert_eq!(after.changed_modules(&before), [loaded.id.clone()].into());
     assert_eq!(store.list().len(), 2);
     store.unload(&loaded.id).unwrap();
+    assert_eq!(store.snapshot().changed_modules(&after), [loaded.id].into());
     assert_eq!(store.list().len(), 1);
 }
 
@@ -299,7 +324,7 @@ fn store_skips_invalid_manifest_and_continues_discovery() {
     let valid = mods.join("valid");
     fs::create_dir_all(&broken).unwrap();
     fs::create_dir_all(&valid).unwrap();
-    fs::write(broken.join("mod.json"), "{ invalid").unwrap();
+    fs::write(broken.join(module::MOD_MANIFEST), "{ invalid").unwrap();
     fs::write(
         valid.join("mod.json"),
         r#"{"name":"valid","version":"1","default_enabled":true}"#,
@@ -309,13 +334,21 @@ fn store_skips_invalid_manifest_and_continues_discovery() {
     let store =
         module::ModuleStore::open(AppDirs::under(temp.path()), ResourceRegistry::new()).unwrap();
     assert_eq!(store.list().len(), 1);
-    assert_eq!(store.list()[0].id, ModId::new("valid").unwrap());
+    assert_eq!(store.list()[0].id, "valid");
     assert_eq!(store.diagnostics().len(), 1);
-    assert_eq!(
-        store.diagnostics()[0].resource_type,
-        ResourceTypeId::new("manifest").unwrap()
-    );
+    assert_eq!(store.diagnostics()[0].resource_type, "manifest");
     assert!(store.diagnostics()[0].reason.contains("invalid manifest"));
+
+    fs::write(
+        broken.join(module::MOD_MANIFEST),
+        r#"{"name":"private/input","version":"1","default_enabled":false}"#,
+    )
+    .unwrap();
+    store.rescan().unwrap();
+    let diagnostics = store.diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    assert!(diagnostics[0].reason.contains("invalid mod name"));
+    assert!(!diagnostics[0].reason.contains("private/input"));
 }
 
 #[test]
@@ -339,10 +372,10 @@ fn store_retains_first_duplicate_mod_id_and_reports_the_other() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].root, first.canonicalize().unwrap());
     assert_eq!(store.diagnostics().len(), 1);
-    assert_eq!(store.diagnostics()[0].mod_id, ModId::new("same").unwrap());
+    assert_eq!(store.diagnostics()[0].mod_id, "same");
     assert_eq!(
         store.diagnostics()[0].path,
         duplicate.canonicalize().unwrap().join("mod.json")
     );
-    assert!(store.diagnostics()[0].reason.contains("duplicate ModId"));
+    assert!(store.diagnostics()[0].reason.contains("duplicate Mod name"));
 }

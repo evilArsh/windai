@@ -1,12 +1,12 @@
 use guide::{GuideContributor, GuideRegistry, MOD_GUIDE, RULE_GUIDE};
-use module::{ModPackage, ResourceProvider, ResourceRegistry, ResourceSnapshot, ResourceTypeId};
+use module::{ModPackage, ResourceProvider, ResourceRegistry, ResourceSnapshot};
 use std::sync::Arc;
 
 struct AssetsProvider;
 
 impl ResourceProvider for AssetsProvider {
-    fn resource_type(&self) -> ResourceTypeId {
-        ResourceTypeId::new("assets").unwrap()
+    fn resource_type(&self) -> &str {
+        "assets"
     }
 
     fn default_root(&self) -> &'static str {

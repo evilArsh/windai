@@ -8,20 +8,15 @@ fn registers_all_official_resource_conventions() {
     assert_eq!(providers.len(), 4);
     let conventions: Vec<_> = providers
         .iter()
-        .map(|provider| {
-            (
-                provider.resource_type().to_string(),
-                provider.default_root(),
-            )
-        })
+        .map(|provider| (provider.resource_type(), provider.default_root()))
         .collect();
     assert_eq!(
         conventions,
         vec![
-            ("models".to_owned(), "models"),
-            ("skills".to_owned(), "skills"),
-            ("prompts".to_owned(), "prompts"),
-            ("mcp".to_owned(), "mcp"),
+            ("models", "models"),
+            ("skills", "skills"),
+            ("prompts", "prompts"),
+            ("mcp", "mcp"),
         ]
     );
 }

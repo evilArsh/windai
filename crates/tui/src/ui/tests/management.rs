@@ -46,18 +46,7 @@ async fn expect_edit_error(
 
 async fn refresh(app: &mut App, topic: &TopicHandle) {
     let snapshot = topic.snapshot().await.unwrap();
-    let installed = snapshot
-        .installed
-        .iter()
-        .map(|m| m.id.to_string())
-        .collect();
-    app.update(Update::Resources(
-        Catalog {
-            installed,
-            snapshot,
-        },
-        Refresh::Sync,
-    ));
+    app.update(Update::Resources(Catalog { snapshot }, Refresh::Sync));
     draw(app, 100, 36);
 }
 
@@ -139,7 +128,7 @@ async fn edit_mod_and_rule_preview_then_confirm_or_keep_the_original() {
     let action = confirm(&mut app);
     apply(&mut app, &modules, &topic, action).await;
     assert_eq!(fs::read_to_string(&file).unwrap(), "Second revision");
-    topic.enable_mod("demo").await.unwrap();
+    topic.set_mod_enabled("demo", true).await.unwrap();
     refresh(&mut app, &topic).await;
     key(&mut app, KeyCode::Tab);
     contains_text(&mut app, "demo/chat");
@@ -325,7 +314,7 @@ async fn login_adds_models_to_one_mod_without_leaking_or_overwriting_credentials
     apply(&mut app, &modules, &topic, action).await;
     refresh(&mut app, &topic).await;
     assert_eq!(app.catalog.usable_llms(), 2);
-    assert_eq!(app.catalog.installed, ["quickstart"]);
+    assert!(matches!(app.catalog.snapshot.installed.as_slice(), [info] if info.id == "quickstart"));
     assert_eq!(fs::read(&provider).unwrap(), bytes);
     let second = fs::read_dir(dir.join("models"))
         .unwrap()

@@ -1,6 +1,5 @@
 use super::{Result, TopicError, error::io};
 use agent::context::ModelId;
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -9,7 +8,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use utils::dirs::{AppDirs, atomic_write, canonical_directory};
-use utils::name::is_file_component;
+use utils::name::{is_file_component, is_name};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -136,19 +135,18 @@ impl TopicFile {
             path: path.clone(),
             source,
         })?;
-        if file.version != TOPIC_VERSION
-            || file
-                .enabled_mods
-                .iter()
-                .any(|name| module::ModId::new(name.clone()).is_err())
-            || file.id != id
-            || !file.work_directory.is_absolute()
-        {
+        if file.version != TOPIC_VERSION || file.id != id || !file.work_directory.is_absolute() {
             return Err(TopicError::TopicFile {
                 path,
                 reason: format!(
-                    "expected version {TOPIC_VERSION}, valid mod names, matching id and absolute work directory"
+                    "expected version {TOPIC_VERSION}, matching id and absolute work directory"
                 ),
+            });
+        }
+        if file.enabled_mods.iter().any(|name| !is_name(name)) {
+            return Err(TopicError::TopicFile {
+                path,
+                reason: "invalid Mod name".into(),
             });
         }
         if canonical_directory(&file.work_directory).map_err(|e| io(&file.work_directory, e))?

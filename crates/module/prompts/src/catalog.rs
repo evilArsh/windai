@@ -1,4 +1,6 @@
-use module::ResourceKey;
+use module::{ResourceCatalog, ResourceKey};
+use quick_xml::{SeError, Writer};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -33,5 +35,26 @@ impl PromptCatalog {
 
     pub fn len(&self) -> usize {
         self.prompts.len()
+    }
+}
+
+#[derive(Serialize)]
+struct Instruction<'a> {
+    #[serde(rename = "@id")]
+    id: &'a str,
+    #[serde(rename = "$text")]
+    text: &'a str,
+}
+
+impl ResourceCatalog for PromptCatalog {
+    fn write_prompt(&self, writer: &mut Writer<Vec<u8>>) -> Result<(), SeError> {
+        for prompt in self.iter() {
+            let instruction = Instruction {
+                id: &prompt.key.local_id,
+                text: &prompt.content,
+            };
+            writer.write_serializable("instructions", &instruction)?;
+        }
+        Ok(())
     }
 }

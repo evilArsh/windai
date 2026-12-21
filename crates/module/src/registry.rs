@@ -1,7 +1,7 @@
-use crate::{Error, ResourceProvider, ResourceTypeId, Result};
+use crate::{Error, ResourceProvider, Result};
 use std::path::Path;
 use std::sync::Arc;
-use utils::name::is_file_component;
+use utils::name::{is_file_component, is_name};
 
 #[derive(Default, Clone)]
 pub struct ResourceRegistry {
@@ -15,12 +15,11 @@ impl ResourceRegistry {
 
     pub fn register(&mut self, provider: Arc<dyn ResourceProvider>) -> Result<()> {
         let resource_type = provider.resource_type();
-        if self
-            .providers
-            .iter()
-            .any(|registered| registered.resource_type() == resource_type)
-        {
-            return Err(Error::DuplicateResourceType(resource_type));
+        if !is_name(resource_type) {
+            return Err(Error::InvalidResourceType(resource_type.to_owned()));
+        }
+        if self.get(resource_type).is_some() {
+            return Err(Error::DuplicateResourceType(resource_type.to_owned()));
         }
         let root = provider.default_root();
         if !is_file_component(root) || root.eq_ignore_ascii_case(crate::MOD_MANIFEST) {
@@ -48,9 +47,9 @@ impl ResourceRegistry {
                 .any(|p| path.starts_with(p.default_root()) && p.owns(path))
     }
 
-    pub fn get(&self, resource_type: &ResourceTypeId) -> Option<&Arc<dyn ResourceProvider>> {
+    pub fn get(&self, resource_type: &str) -> Option<&Arc<dyn ResourceProvider>> {
         self.providers
             .iter()
-            .find(|provider| &provider.resource_type() == resource_type)
+            .find(|provider| provider.resource_type() == resource_type)
     }
 }

@@ -13,13 +13,10 @@ pub enum Resource {
 #[derive(Default)]
 pub struct Catalog {
     pub snapshot: TopicSnapshot,
-    pub installed: Vec<String>,
 }
 
 pub struct ModResources<'a> {
     pub info: &'a ModInfo,
-    /// All descriptors contributed by this Mod. The TUI keeps this collection
-    /// generic so newly registered resource types remain visible automatically.
     pub resources: Vec<&'a ResourceDescriptor>,
 }
 
@@ -28,23 +25,15 @@ impl Catalog {
         Reason::selected(&self.snapshot.config).unwrap_or_default()
     }
 
-    pub fn module(&self, name: &str) -> Option<ModResources<'_>> {
-        let info = self
+    pub fn module(&self, id: &str) -> Option<ModResources<'_>> {
+        let info = self.snapshot.mods.iter().find(|m| m.id == id)?;
+        let resources = self
             .snapshot
-            .mods
+            .resources
             .iter()
-            .find(|m| m.id.to_string() == name)?;
-        let mut resources = ModResources {
-            info,
-            resources: Vec::new(),
-        };
-        resources.resources.extend(
-            self.snapshot
-                .resources
-                .iter()
-                .filter(|r| r.key.mod_id.as_str() == name),
-        );
-        Some(resources)
+            .filter(|r| r.key.mod_id == id)
+            .collect();
+        Some(ModResources { info, resources })
     }
 
     pub fn usable_llms(&self) -> usize {
@@ -71,14 +60,14 @@ impl Catalog {
                 .iter()
                 .filter(|m| m.adapter.is_llm() && m.enabled && m.available)
                 .all(|m| match item {
-                    Resource::Mod(name) => &m.id.source == name,
+                    Resource::Mod(id) => m.id.source == id.as_str(),
                     Resource::Model(id) => &m.id == id,
                 })
     }
 
     pub fn selected(&self, item: &Resource) -> bool {
         match item {
-            Resource::Mod(name) => self.snapshot.enabled_mods.contains(name),
+            Resource::Mod(id) => self.snapshot.enabled_mods.contains(id),
             Resource::Model(id) => self
                 .snapshot
                 .models
@@ -91,17 +80,9 @@ impl Catalog {
 impl Backend {
     pub(super) async fn catalog(&self, change: Refresh) -> Result<Update> {
         let snapshot = self.topic.snapshot().await?;
-        let installed = snapshot
-            .installed
-            .iter()
-            .map(|m| m.id.to_string())
-            .collect();
-        let catalog = Catalog {
-            snapshot,
-            installed,
-        };
+        let catalog = Catalog { snapshot };
         tracing::debug!(
-            installed = catalog.installed.len(),
+            installed = catalog.snapshot.installed.len(),
             enabled = catalog.snapshot.mods.len(),
             usable_models = catalog.usable_models(),
             "Mod catalog refreshed"
@@ -171,7 +152,7 @@ mod tests {
         let catalog = toggle(&mut app, model("one"), false).await;
         assert_eq!(catalog.usable_models(), 1);
         assert!(catalog.selected(&model("two")));
-        let catalog = toggle(&mut app, Resource::Mod("one".into()), false).await;
+        let catalog = toggle(&mut app, Resource::Mod("one".to_owned()), false).await;
         assert_eq!(catalog.snapshot.models.len(), 1);
         assert_eq!(
             toggle(&mut app, model("two"), false).await.usable_models(),
@@ -183,7 +164,7 @@ mod tests {
             panic!("expected an unknown model error")
         };
         assert_eq!(Resource::Model(id), model("one"));
-        let catalog = toggle(&mut app, Resource::Mod("one".into()), true).await;
+        let catalog = toggle(&mut app, Resource::Mod("one".to_owned()), true).await;
         assert_eq!(catalog.snapshot.models.len(), 2);
         assert_eq!(catalog.usable_models(), 0);
         toggle(&mut app, model("one"), true).await;
@@ -221,7 +202,7 @@ mod tests {
             .create_topic("other", tmp.path())
             .await
             .unwrap();
-        let item = || Resource::Mod("demo".into());
+        let item = || Resource::Mod("demo".to_owned());
         toggle(&mut app, item(), false).await;
         let Update::Resources(catalog, Refresh::Reload) =
             app.request(Request::Reload).await.unwrap()
@@ -285,7 +266,6 @@ mod tests {
     async fn idle_ui_receives_external_install_update_and_topic_selection_changes() {
         use std::time::Duration;
         use tokio::sync::mpsc;
-        use topic::ModName;
         async fn wait(rx: &mut mpsc::Receiver<Update>, predicate: impl Fn(&Catalog) -> bool) {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -309,13 +289,11 @@ mod tests {
         let (tx, requests) = mpsc::channel(4);
         let (updates, mut rx) = mpsc::channel(8);
         let task = tokio::spawn(backend.run(requests, updates));
-        wait(&mut rx, |c| c.installed.is_empty()).await;
-        let name = || ModName {
-            name: "demo".into(),
-        };
+        wait(&mut rx, |c| c.snapshot.installed.is_empty()).await;
+        let id = "demo".to_owned();
         modules
             .install(ModFiles {
-                id: module::ModId::new(name().name).unwrap(),
+                id: id.clone(),
                 revision: None,
                 files: [
                     ("mod.json".into(), json!({"name":"demo","version":"1","default_enabled":true}).to_string()),
@@ -328,30 +306,31 @@ mod tests {
             .await
             .unwrap();
         wait(&mut rx, |c| {
-            c.installed == ["demo"] && c.snapshot.mods.is_empty()
+            matches!(c.snapshot.installed.as_slice(), [info] if info.id == id)
+                && c.snapshot.mods.is_empty()
         })
         .await;
-        topic.enable_mod("demo").await.unwrap();
+        topic.set_mod_enabled(id.clone(), true).await.unwrap();
         wait(&mut rx, |c| {
             c.selected(&model("demo")) && c.usable_llms() == 0
         })
         .await;
-        let mut draft = modules.read_mod(name()).await.unwrap();
+        let mut draft = modules.read_mod(id.clone()).await.unwrap();
         let file = "models/example.json";
         let mut provider: serde_json::Value = serde_json::from_str(&draft.files[file]).unwrap();
         provider["api_key"] = json!("sample");
         draft.files = [(file.to_owned(), provider.to_string())].into();
         modules.update(draft).await.unwrap();
         wait(&mut rx, |c| c.usable_llms() == 1).await;
-        let Resource::Model(id) = model("demo") else {
+        let Resource::Model(model_id) = model("demo") else {
             unreachable!()
         };
-        topic.set_model_enabled(id, false).await.unwrap();
+        topic.set_model_enabled(model_id, false).await.unwrap();
         wait(&mut rx, |c| {
             !c.selected(&model("demo")) && c.snapshot.mods.len() == 1
         })
         .await;
-        topic.disable_mod("demo").await.unwrap();
+        topic.set_mod_enabled(id, false).await.unwrap();
         wait(&mut rx, |c| c.snapshot.mods.is_empty()).await;
         fs::write(dirs.mod_root("demo").join("mod.json"), "{").unwrap();
         modules.rescan().await.unwrap();

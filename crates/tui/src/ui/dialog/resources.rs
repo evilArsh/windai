@@ -56,17 +56,18 @@ fn checkbox(width: u16, name: &str, checked: bool, available: bool, detail: &str
 impl Popup {
     pub(super) fn draw_mods(&mut self, frame: &mut Frame, catalog: &Catalog) {
         let area = self.body;
-        if catalog.installed.is_empty() {
+        let installed = &catalog.snapshot.installed;
+        if installed.is_empty() {
             self.list.update(0, area.height);
             frame.render_widget(Span::styled("No Mods", fg(GOLD)), area);
             return;
         }
-        draw_list(frame, area, &mut self.list, catalog.installed.len(), |i| {
-            let name = &catalog.installed[i];
+        draw_list(frame, area, &mut self.list, installed.len(), |i| {
+            let id = &installed[i].id;
             checkbox(
                 area.width,
-                name,
-                catalog.snapshot.enabled_mods.contains(name),
+                id.as_str(),
+                catalog.snapshot.enabled_mods.contains(id),
                 true,
                 "",
             )
@@ -175,7 +176,7 @@ impl Popup {
         self.visible = models
             .iter()
             .enumerate()
-            .filter(|(_, model)| source.is_none_or(|name| name == &model.id.source))
+            .filter(|(_, model)| source.is_none_or(|id| id.as_str() == model.id.source))
             .map(|(i, _)| Row::item(i))
             .collect();
         if self.visible.is_empty() {

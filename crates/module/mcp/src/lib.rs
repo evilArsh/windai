@@ -1,7 +1,7 @@
 use mcp::{McpConfig, McpDefinition, ServerId};
 use module::{
     ActiveView, ModPackage, ResourceDescriptor, ResourceDiagnostic, ResourceKey, ResourceProvider,
-    ResourceSnapshot, ResourceTypeId,
+    ResourceSnapshot,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -12,13 +12,16 @@ use std::sync::Arc;
 use url::Url;
 use utils::name::is_file_component;
 
-const ROOT: &str = "mcp";
+pub const RESOURCE_TYPE: &str = "mcp";
+const ROOT: &str = RESOURCE_TYPE;
 pub const SERVERS_FILE: &str = "servers.json";
 
 #[derive(Clone, Debug, Default)]
 pub struct McpCatalog {
     definitions: BTreeMap<String, McpDefinition>,
 }
+
+impl module::ResourceCatalog for McpCatalog {}
 
 impl McpCatalog {
     pub fn get(&self, name: &str) -> Option<&McpDefinition> {
@@ -40,22 +43,17 @@ impl McpCatalog {
 
 pub fn definitions(view: &ActiveView) -> impl Iterator<Item = &McpDefinition> {
     view.modules()
-        .filter_map(|(id, _)| view.catalog::<McpCatalog>(id, &resource_type()))
+        .filter_map(|(id, _)| view.catalog::<McpCatalog>(id, RESOURCE_TYPE))
         .flat_map(McpCatalog::iter)
 }
 
 pub fn server<'a>(view: &'a ActiveView, id: &ServerId) -> Option<&'a McpDefinition> {
-    let mod_id = module::ModId::new(id.source.clone()).ok()?;
-    view.catalog::<McpCatalog>(&mod_id, &resource_type())?
+    view.catalog::<McpCatalog>(&id.source, RESOURCE_TYPE)?
         .get(&id.name)
 }
 
 pub fn provider() -> Arc<dyn ResourceProvider> {
     Arc::new(McpProvider)
-}
-
-pub fn resource_type() -> ResourceTypeId {
-    ResourceTypeId::new(ROOT).expect("mcp is a valid resource type")
 }
 
 /// Map each MCP server name to its connection settings. Names must be valid single directory names
@@ -86,8 +84,8 @@ pub struct ServerSpec {
 struct McpProvider;
 
 impl ResourceProvider for McpProvider {
-    fn resource_type(&self) -> ResourceTypeId {
-        resource_type()
+    fn resource_type(&self) -> &str {
+        RESOURCE_TYPE
     }
 
     fn default_root(&self) -> &'static str {
@@ -164,12 +162,8 @@ fn loaded_catalog(
     let descriptors = catalog
         .iter()
         .map(|definition| {
-            let key = ResourceKey::new(
-                package.id().clone(),
-                resource_type(),
-                definition.name.clone(),
-            )
-            .expect("MCP server names are non-empty");
+            let key = ResourceKey::new(package.id(), RESOURCE_TYPE, definition.name.clone())
+                .expect("MCP server names are non-empty");
             ResourceDescriptor::new(key, definition.name.clone(), definition.description.clone())
         })
         .collect();
@@ -186,7 +180,7 @@ fn diagnostic(
     path: PathBuf,
     reason: impl Into<String>,
 ) -> ResourceDiagnostic {
-    ResourceDiagnostic::new(package.id().clone(), resource_type(), path, reason)
+    ResourceDiagnostic::new(package.id(), RESOURCE_TYPE, path, reason)
 }
 
 fn parse_definition(
@@ -370,7 +364,7 @@ mod tests {
         let (_tmp, store) = setup(r#"{"bad":{"command":"node","url":"https://example.com"}}"#);
         let info = store.list().into_iter().next().unwrap();
         assert_eq!(
-            store.snapshot().status(&info.id, &resource_type()),
+            store.snapshot().status(&info.id, RESOURCE_TYPE),
             Some(ResourceStatus::Failed)
         );
         assert!(!store.diagnostics().is_empty());
@@ -410,7 +404,7 @@ mod tests {
                 .next()
                 .unwrap()
                 .1
-                .resource(&resource_type())
+                .resource(RESOURCE_TYPE)
                 .unwrap()
                 .status(),
             ResourceStatus::Failed
@@ -422,7 +416,7 @@ mod tests {
         let (_tmp, store) = setup(r#"{"bad":{"url":"https://example.com/mcp","args":["x"]}}"#);
         let info = store.list().into_iter().next().unwrap();
         assert_eq!(
-            store.snapshot().status(&info.id, &resource_type()),
+            store.snapshot().status(&info.id, RESOURCE_TYPE),
             Some(ResourceStatus::Failed)
         );
     }
@@ -452,7 +446,7 @@ mod tests {
         let store = ModuleStore::open(AppDirs::under(tmp.path()), registry).unwrap();
         let info = store.list().into_iter().next().unwrap();
         assert_eq!(
-            store.snapshot().status(&info.id, &resource_type()),
+            store.snapshot().status(&info.id, RESOURCE_TYPE),
             Some(ResourceStatus::Failed)
         );
     }

@@ -1,6 +1,5 @@
 use module::{
-    AppDirs, Error, ModFiles, ModId, ModPackage, ResourceProvider, ResourceRegistry,
-    ResourceSnapshot, ResourceTypeId,
+    AppDirs, Error, ModFiles, ModPackage, ResourceProvider, ResourceRegistry, ResourceSnapshot,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,8 +9,8 @@ use tempfile::tempdir;
 
 struct TestProvider;
 impl ResourceProvider for TestProvider {
-    fn resource_type(&self) -> ResourceTypeId {
-        ResourceTypeId::new("test").unwrap()
+    fn resource_type(&self) -> &str {
+        "test"
     }
     fn default_root(&self) -> &'static str {
         "reject"
@@ -24,7 +23,7 @@ impl ResourceProvider for TestProvider {
         if root.join("reject.txt").exists() {
             return ResourceSnapshot::failed(vec![]);
         }
-        ResourceSnapshot::loaded(None, vec![], Some(Arc::new(())))
+        ResourceSnapshot::loaded(None, vec![], None)
     }
     fn owns(&self, relative: &Path) -> bool {
         relative.starts_with("reject")
@@ -56,10 +55,26 @@ fn files(id: &str, body: &str, revision: Option<String>) -> ModFiles {
     );
     map.insert("reject/value.txt".into(), body.into());
     ModFiles {
-        id: ModId::new(id).unwrap(),
+        id: id.to_owned(),
         files: map,
         revision,
     }
+}
+
+#[test]
+fn invalid_mod_names_are_rejected_before_staging_a_direct_edit() {
+    let temp = tempdir().unwrap();
+    let store = store(temp.path());
+    for name in ["../outside", "", "/absolute", "a.b"] {
+        let draft = files(name, "modified", None);
+        assert!(matches!(
+            store.preview_mod(&draft),
+            Err(Error::InvalidModName)
+        ));
+        assert!(matches!(store.install(draft), Err(Error::InvalidModName)));
+    }
+    assert!(store.list().is_empty());
+    assert!(!temp.path().join("outside").exists());
 }
 
 #[test]
@@ -67,8 +82,7 @@ fn read_and_update_preserves_raw_text_and_uses_revision() {
     let temp = tempdir().unwrap();
     write_mod(temp.path(), "demo", "original");
     let store = store(temp.path());
-    let id = ModId::new("demo").unwrap();
-    let current = store.read_mod(&id).unwrap();
+    let current = store.read_mod("demo").unwrap();
     assert_eq!(current.files["reject/value.txt"], "original");
     assert!(current.revision.is_some());
     let mut changed = current.clone();
@@ -87,7 +101,7 @@ fn partial_update_preserves_unedited_files() {
     let temp = tempdir().unwrap();
     write_mod(temp.path(), "demo", "original");
     let store = store(temp.path());
-    let current = store.read_mod(&ModId::new("demo").unwrap()).unwrap();
+    let current = store.read_mod("demo").unwrap();
     let mut partial = BTreeMap::new();
     partial.insert("reject/value.txt".into(), "changed".into());
     store
@@ -103,7 +117,7 @@ fn partial_update_preserves_unedited_files() {
         "changed"
     );
 
-    let current = store.read_mod(&ModId::new("demo").unwrap()).unwrap();
+    let current = store.read_mod("demo").unwrap();
     store.update(current.clone()).unwrap();
     assert_eq!(
         fs::read_to_string(temp.path().join("mods/demo/reject/value.txt")).unwrap(),
@@ -133,12 +147,12 @@ fn rejects_stale_revision_and_empty_edit() {
     let temp = tempdir().unwrap();
     write_mod(temp.path(), "demo", "old");
     let store = store(temp.path());
-    let current = store.read_mod(&ModId::new("demo").unwrap()).unwrap();
+    let current = store.read_mod("demo").unwrap();
     let mut stale = current.clone();
     stale.revision = Some("stale".into());
     assert!(store.update(stale).is_err());
     let empty = ModFiles {
-        id: ModId::new("demo").unwrap(),
+        id: "demo".to_owned(),
         files: BTreeMap::new(),
         revision: current.revision,
     };
@@ -151,7 +165,7 @@ fn installs_a_new_mod_and_publishes_it() {
     let store = store(temp.path());
     let candidate = files("new", "value", None);
     let info = store.install(candidate).unwrap();
-    assert_eq!(info.id, ModId::new("new").unwrap());
+    assert_eq!(info.id, "new");
     assert!(temp.path().join("mods/new/mod.json").is_file());
     assert_eq!(store.list().len(), 1);
 }
@@ -161,7 +175,7 @@ fn preview_and_rejected_candidate_do_not_publish_or_modify_target() {
     let temp = tempdir().unwrap();
     write_mod(temp.path(), "demo", "old");
     let store = store(temp.path());
-    let current = store.read_mod(&ModId::new("demo").unwrap()).unwrap();
+    let current = store.read_mod("demo").unwrap();
     let mut candidate = current.clone();
     candidate
         .files
@@ -172,7 +186,7 @@ fn preview_and_rejected_candidate_do_not_publish_or_modify_target() {
         "old"
     );
     assert_eq!(
-        store.read_mod(&ModId::new("demo").unwrap()).unwrap().files["reject/value.txt"],
+        store.read_mod("demo").unwrap().files["reject/value.txt"],
         "old"
     );
 }
@@ -187,7 +201,7 @@ fn rejects_symlink_in_existing_mod() {
     fs::write(&outside, "outside").unwrap();
     symlink(&outside, temp.path().join("mods/demo/link.txt")).unwrap();
     let store = store(temp.path());
-    let result = store.read_mod(&ModId::new("demo").unwrap());
+    let result = store.read_mod("demo");
     assert!(matches!(result, Err(Error::UnsafePath(_))));
 }
 
@@ -218,7 +232,7 @@ fn reads_only_owned_text_and_preserves_unregistered_binary_files() {
     let root = tmp.path().join("mods/demo");
     fs::write(root.join("other.bin"), [255, 0]).unwrap();
     store.rescan().unwrap();
-    let mut draft = store.read_mod(&ModId::new("demo").unwrap()).unwrap();
+    let mut draft = store.read_mod("demo").unwrap();
     assert!(!draft.files.contains_key("other.bin"));
     assert!(store.preview_mod(&draft).unwrap().files.is_empty());
     draft.files.insert("reject/value.txt".into(), "new".into());
@@ -234,7 +248,7 @@ fn partial_updates_cannot_shadow_existing_files_by_case() {
     let tmp = tempdir().unwrap();
     write_mod(tmp.path(), "demo", "original");
     let store = store(tmp.path());
-    let mut edit = store.read_mod(&ModId::new("demo").unwrap()).unwrap();
+    let mut edit = store.read_mod("demo").unwrap();
     edit.files = [("reject/VALUE.txt".to_owned(), "wrong".to_owned())].into();
     assert!(store.preview_mod(&edit).is_err());
     assert!(store.update(edit).is_err());

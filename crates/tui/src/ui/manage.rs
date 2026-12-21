@@ -12,15 +12,14 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use login::Setup;
-use module::{MOD_MANIFEST, Manifest, ModFiles, ModId};
+use module::{MOD_MANIFEST, Manifest, ModFiles};
 use module_models::ModelRule;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Span;
 use ratatui::widgets::{Block, BorderType, Clear};
 use serde_json::json;
-use topic::{ModName, ModelKey, RuleExample};
-use utils::name::is_file_component;
+use utils::name::{is_file_component, is_name};
 
 enum Target {
     Loading,
@@ -81,15 +80,15 @@ fn pretty(value: &impl serde::Serialize) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 
-fn new_mod(name: &str, enabled: bool) -> ModFiles {
+fn new_mod(id: String, enabled: bool) -> ModFiles {
     let manifest = Manifest {
-        name: name.into(),
+        name: id.clone(),
         version: "1".into(),
         default_enabled: enabled,
         description: None,
     };
     ModFiles {
-        id: ModId::new(name.to_owned()).expect("validated Mod name"),
+        id,
         revision: None,
         files: [(MOD_MANIFEST.to_owned(), pretty(&manifest))].into(),
     }
@@ -118,7 +117,7 @@ impl Management {
 
     pub(super) fn disable(item: Resource) -> Self {
         let name = match &item {
-            Resource::Mod(name) => name.clone(),
+            Resource::Mod(id) => id.clone(),
             Resource::Model(id) => format!("{}/{}", id.source, id.name),
         };
         let body = format!("Disabling {name} leaves this topic without a chat model.");
@@ -164,7 +163,7 @@ impl Management {
                     Field::new(
                         "Sample request JSON",
                         &pretty(
-                            &json!({"model":rule.model, "messages":[], (Reason::KEY):catalog.reason().label(), "stream":true}),
+                            &json!({"model":rule.target.model, "messages":[], (Reason::KEY):catalog.reason().label(), "stream":true}),
                         ),
                     ),
                 ];
@@ -186,7 +185,7 @@ impl Management {
                     report.files.join("\n")
                 );
                 if report.files.iter().any(|path| path.starts_with("models/"))
-                    && catalog.removes_last_llm(&Resource::Mod(report.info.id.to_string()))
+                    && catalog.removes_last_llm(&Resource::Mod(report.info.id.clone()))
                 {
                     body.insert_str(0, "This topic will have no chat model.\n\n");
                 }
@@ -252,7 +251,7 @@ impl Management {
                 }
                 let body =
                     serde_json::from_str(&self.fields[1].input.value).map_err(|e| invalid(1, e))?;
-                Ok(EditRequest::PreviewRule(RuleExample { change, body }))
+                Ok(EditRequest::PreviewRule(change, body))
             }
             Target::Loading => Err("Loading…".into()),
             Target::Disable(_) => Err("Confirmation required".into()),
@@ -343,10 +342,10 @@ impl Management {
                 if matches!(self.target, Target::Name) && (key.code == KeyCode::Enter || ctrl) =>
             {
                 let name = self.fields[0].input.value.trim();
-                if ModId::new(name.to_owned()).is_err() || !is_file_component(name) {
-                    self.error = Some("Invalid Mod name".into());
+                if is_name(name) && is_file_component(name) {
+                    self.edit_files(new_mod(name.to_owned(), false));
                 } else {
-                    self.edit_files(new_mod(name, false));
+                    self.error = Some("Invalid Mod name".into());
                 }
             }
             KeyCode::Char('s') if ctrl && self.filename.is_none() => {
@@ -433,7 +432,9 @@ impl Management {
                 Target::Name => "New Mod".into(),
                 Target::Login(_) => "Add a model".into(),
                 Target::Files(files) => format!("Mod · {}", files.id),
-                Target::Rule(rule) => format!("Model rule · {}/{}", rule.source, rule.model),
+                Target::Rule(rule) => {
+                    format!("Model rule · {}/{}", rule.target.source, rule.target.model)
+                }
                 Target::Disable(_) => return,
             }
         };
@@ -531,11 +532,8 @@ impl App {
                 _ => return Action::None,
             };
             editor.submit(match selected {
-                Resource::Mod(name) => EditRequest::Read(ModName { name }),
-                Resource::Model(id) => EditRequest::Rule(ModelKey {
-                    source: id.source,
-                    model: id.name,
-                }),
+                Resource::Mod(id) => EditRequest::Read(id),
+                Resource::Model(id) => EditRequest::Rule(id),
             })
         };
         self.management = Some(editor);

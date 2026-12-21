@@ -9,12 +9,10 @@ mod skills;
 mod spec;
 
 pub use agent::error::{CoreError as GuideError, Result};
-pub use host::{GuideTools, PageQuery, approval_scope};
+pub use host::{GuideTools, approval_scope};
 pub use nodes::AgentTools;
 pub use registry::{GuideContributor, GuidePage, GuideRegistry, GuideView};
-pub use scope::{
-    ModelSelection, SessionKey, SessionMessage, SessionPage, SessionReport, TopicTools,
-};
+pub use scope::{SessionMessage, SessionPage, SessionReport, TopicTools};
 pub use spec::{MOD_GUIDE, RULE_GUIDE};
 
 use module::ResourceRegistry;
@@ -33,13 +31,13 @@ impl GuideRegistry {
             Arc::new(runtime::RuntimeTools(context.runtime.clone()))
         })?;
         registry.register_source(fs::FsTools::SOURCE, |_, context| {
-            Arc::new(fs::FsTools(topic::fs::Fs(
+            Arc::new(fs::FsTools(
                 context.runtime.environment().current_work_directory.clone(),
-            )))
+            ))
         })?;
         if registry
             .resources()
-            .get(&module_skills::resource_type())
+            .get(module_skills::RESOURCE_TYPE)
             .is_some()
         {
             registry.register_source(skills::Skills::SOURCE, |_, context| {
@@ -48,7 +46,7 @@ impl GuideRegistry {
         }
         if registry
             .resources()
-            .get(&module_mcp::resource_type())
+            .get(module_mcp::RESOURCE_TYPE)
             .is_some()
         {
             registry.register_source(mcp::Mcp::SOURCE, |_, context| {

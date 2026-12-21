@@ -110,7 +110,7 @@ async fn main() {
     let owner = app.create_topic("owner", tmp.path()).await.expect("owner");
     until(|| server.join("old").exists()).await;
     let other = app.create_topic("other", tmp.path()).await.expect("other");
-    owner.disable_mod("demo").await.expect("disable");
+    owner.set_mod_enabled("demo", false).await.expect("disable");
     let mut disabled = owner.subscribe().await.expect("disabled topic");
     let mut enabled = other.subscribe().await.expect("enabled topic");
     app.rescan().await.expect("unchanged");
@@ -124,9 +124,12 @@ async fn main() {
     );
     wait_ready(&mut enabled).await;
     assert!(matches!(disabled.try_recv(), Err(TryRecvError::Empty)));
-    other.disable_mod("demo").await.expect("last owner");
+    other
+        .set_mod_enabled("demo", false)
+        .await
+        .expect("last owner");
     until(|| stopped(&server, "new")).await;
-    owner.enable_mod("demo").await.expect("enable");
+    owner.set_mod_enabled("demo", true).await.expect("enable");
     until(|| fs::read_to_string(server.join("new")).is_ok_and(|s| s == "start\nstart\n")).await;
     wait_ready(&mut disabled).await;
     app.shutdown().await;

@@ -1,43 +1,13 @@
 use super::coordinator::Coordinator;
 use super::{Result, TopicError};
-use module::{ModFiles, ModId, ModInfo, ModPreview, ModuleStore};
-use module_models::{ModelEditor, ModelRule, RulePreview};
-use schemars::JsonSchema;
-use serde::Deserialize;
+use module::{ModFiles, ModInfo, ModPreview, ModuleStore};
+use module_models::{ModelEditor, ModelKey, ModelRule, RulePreview};
 use serde_json::Value;
 use std::sync::{Arc, Weak};
 use tokio::task::spawn_blocking;
 
 #[derive(Clone)]
 pub struct Modules(Weak<Coordinator>);
-
-/// An installed Mod
-#[derive(Deserialize, JsonSchema, Debug, PartialEq, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct ModName {
-    /// Mod name from its manifest
-    pub name: String,
-}
-
-/// A model provided by an installed Mod
-#[derive(Deserialize, JsonSchema, Debug, PartialEq, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct ModelKey {
-    /// Name of the Mod that provides the model
-    pub source: String,
-    /// Model name within the Mod
-    pub model: String,
-}
-
-/// A proposed rewrite rule and a sample request
-#[derive(Deserialize, JsonSchema, Debug, PartialEq, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct RuleExample {
-    /// Model rule to apply to the sample
-    pub change: ModelRule,
-    /// Sample JSON request body before rewriting
-    pub body: Value,
-}
 
 impl Modules {
     pub(crate) fn new(coordinator: &Arc<Coordinator>) -> Self {
@@ -64,9 +34,7 @@ impl Modules {
         let coordinator = self.coordinator()?;
         spawn_blocking(move || coordinator.update(retry, f)).await?
     }
-}
 
-impl Modules {
     pub fn list_mods(&self) -> Result<Vec<ModInfo>> {
         Ok(self.coordinator()?.store.list())
     }
@@ -75,21 +43,20 @@ impl Modules {
         Ok(self.coordinator()?.store.diagnostics())
     }
 
-    pub async fn read_mod(&self, args: ModName) -> Result<ModFiles> {
-        let id = ModId::new(args.name).map_err(TopicError::from)?;
+    pub async fn read_mod(&self, id: String) -> Result<ModFiles> {
         self.read(move |s| s.read_mod(&id)).await
     }
 
-    pub async fn preview_mod(&self, args: ModFiles) -> Result<ModPreview> {
-        self.read(move |s| s.preview_mod(&args)).await
+    pub async fn preview_mod(&self, files: ModFiles) -> Result<ModPreview> {
+        self.read(move |s| s.preview_mod(&files)).await
     }
 
-    pub async fn install(&self, args: ModFiles) -> Result<ModInfo> {
-        self.change(false, move |s| s.install(args)).await
+    pub async fn install(&self, files: ModFiles) -> Result<ModInfo> {
+        self.change(false, move |s| s.install(files)).await
     }
 
-    pub async fn update(&self, args: ModFiles) -> Result<ModInfo> {
-        self.change(false, move |s| s.update(args)).await
+    pub async fn update(&self, files: ModFiles) -> Result<ModInfo> {
+        self.change(false, move |s| s.update(files)).await
     }
 
     pub async fn rescan(&self) -> Result<Vec<ModInfo>> {
@@ -100,25 +67,23 @@ impl Modules {
         .await
     }
 
-    pub async fn read_rule(&self, args: ModelKey) -> Result<ModelRule> {
-        let source = ModId::new(args.source).map_err(TopicError::from)?;
-        let model = args.model;
-        self.read(move |s| ModelEditor::new(s).read_rule(&source, &model))
+    pub async fn read_rule(&self, target: ModelKey) -> Result<ModelRule> {
+        self.read(move |s| ModelEditor::new(s).read_rule(target))
             .await
     }
 
-    pub async fn validate_rule(&self, args: ModelRule) -> Result<()> {
-        self.read(move |s| ModelEditor::new(s).validate_rule(&args))
+    pub async fn validate_rule(&self, change: ModelRule) -> Result<()> {
+        self.read(move |s| ModelEditor::new(s).validate_rule(&change))
             .await
     }
 
-    pub async fn preview_rule(&self, args: RuleExample) -> Result<RulePreview> {
-        self.read(move |s| ModelEditor::new(s).preview_rule(&args.change, args.body))
+    pub async fn preview_rule(&self, change: ModelRule, body: Value) -> Result<RulePreview> {
+        self.read(move |s| ModelEditor::new(s).preview_rule(&change, body))
             .await
     }
 
-    pub async fn write_rule(&self, args: ModelRule) -> Result<ModInfo> {
-        self.change(false, move |s| ModelEditor::new(s).write_rule(args))
+    pub async fn write_rule(&self, change: ModelRule) -> Result<ModInfo> {
+        self.change(false, move |s| ModelEditor::new(s).write_rule(change))
             .await
     }
 }

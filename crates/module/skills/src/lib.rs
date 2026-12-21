@@ -4,35 +4,29 @@ pub use catalog::{Skill, SkillCatalog};
 
 use module::{
     ActiveView, ModPackage, ResourceDescriptor, ResourceDiagnostic, ResourceKey, ResourceProvider,
-    ResourceSnapshot, ResourceTypeId,
+    ResourceSnapshot,
 };
 use sha2::{Digest, Sha256};
-use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use yaml_rust2::{Yaml, YamlLoader};
 
-const ROOT: &str = "skills";
+pub const RESOURCE_TYPE: &str = "skills";
+const ROOT: &str = RESOURCE_TYPE;
 pub const SKILL_FILE: &str = "SKILL.md";
 const NAME_MAX: usize = 64;
 const DESCRIPTION_MAX: usize = 1024;
-
-pub fn resource_type() -> ResourceTypeId {
-    ResourceTypeId::new(ROOT).expect("the built-in skills resource type is valid")
-}
 
 pub fn provider() -> Arc<dyn ResourceProvider> {
     Arc::new(SkillsProvider)
 }
 
 pub fn iter(view: &ActiveView) -> impl Iterator<Item = &Skill> {
-    view.modules().flat_map(|(mod_id, _)| {
-        view.catalog::<SkillCatalog>(mod_id, &resource_type())
-            .into_iter()
-            .flat_map(SkillCatalog::iter)
-    })
+    view.modules()
+        .filter_map(|(id, _)| view.catalog::<SkillCatalog>(id, RESOURCE_TYPE))
+        .flat_map(SkillCatalog::iter)
 }
 
 pub fn get<'a>(view: &'a ActiveView, key: &ResourceKey) -> Option<&'a Skill> {
@@ -43,8 +37,8 @@ pub fn get<'a>(view: &'a ActiveView, key: &ResourceKey) -> Option<&'a Skill> {
 struct SkillsProvider;
 
 impl ResourceProvider for SkillsProvider {
-    fn resource_type(&self) -> ResourceTypeId {
-        resource_type()
+    fn resource_type(&self) -> &str {
+        RESOURCE_TYPE
     }
 
     fn default_root(&self) -> &'static str {
@@ -100,11 +94,7 @@ fn loaded(catalog: SkillCatalog, revision: String) -> ResourceSnapshot {
             )
         })
         .collect();
-    ResourceSnapshot::loaded(
-        Some(revision),
-        descriptors,
-        Some(Arc::new(catalog) as Arc<dyn Any + Send + Sync>),
-    )
+    ResourceSnapshot::loaded(Some(revision), descriptors, Some(Arc::new(catalog)))
 }
 
 fn diagnostic(
@@ -112,7 +102,7 @@ fn diagnostic(
     path: impl Into<PathBuf>,
     reason: impl Into<String>,
 ) -> ResourceDiagnostic {
-    ResourceDiagnostic::new(package.id().clone(), resource_type(), path, reason)
+    ResourceDiagnostic::new(package.id(), RESOURCE_TYPE, path, reason)
 }
 
 struct ScanError {
@@ -159,10 +149,12 @@ fn walk(
                 .strip_prefix(root)
                 .unwrap_or(&skill_file)
                 .to_path_buf();
-            let key = ResourceKey::new(package.id().clone(), resource_type(), name.clone())
-                .map_err(|error| ScanError {
-                    path: skill_file.clone(),
-                    reason: error.to_string(),
+            let key =
+                ResourceKey::new(package.id(), RESOURCE_TYPE, name.clone()).map_err(|error| {
+                    ScanError {
+                        path: skill_file.clone(),
+                        reason: error.to_string(),
+                    }
                 })?;
             skills.insert(
                 name.clone(),

@@ -121,7 +121,7 @@ impl Setup {
                     .then(|| rules::rules(self.provider, adapter)),
             }],
         };
-        let mut files = new_mod(NAME, true);
+        let mut files = new_mod(NAME.to_owned(), true);
         files.files.insert(provider_path(1), pretty(&provider));
         Ok(files)
     }

@@ -58,6 +58,8 @@ unicode-segmentation = "1.12"
 base64 = { version = "0.22" }
 bytes = "1"
 encoding_rs = "0.8"
+process-wrap = { version = "11.1", features = ["tokio1"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 dotenvy = "0.15"
 thiserror = "2"
 async-stream = "0.3"

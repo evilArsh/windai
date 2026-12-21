@@ -144,7 +144,7 @@ impl Popup {
                 items.get(self.visible.get(i)?.index)?.id.clone(),
             )),
             Dialog::Manage => {
-                let item = Resource::Mod(catalog.installed.get(i)?.clone());
+                let item = Resource::Mod(catalog.snapshot.installed.get(i)?.id.clone());
                 let enabled = !catalog.selected(&item);
                 Some(Request::SetEnabled(item, enabled))
             }
@@ -225,7 +225,7 @@ impl Popup {
                 let count = if self.models() {
                     catalog.snapshot.models.len()
                 } else {
-                    catalog.installed.len()
+                    catalog.snapshot.installed.len()
                 };
                 (78, list_height(count) + 5)
             }

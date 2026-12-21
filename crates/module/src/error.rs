@@ -10,8 +10,8 @@ pub enum Error {
     },
     #[error("invalid JSON: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("invalid mod name: {0}")]
-    InvalidModName(String),
+    #[error("invalid mod name")]
+    InvalidModName,
     #[error("invalid resource type: {0}")]
     InvalidResourceType(String),
     #[error("invalid resource identifier: {0}")]
@@ -23,7 +23,7 @@ pub enum Error {
     #[error("manifest validation failed: {0}")]
     Manifest(String),
     #[error("resource type is already registered: {0}")]
-    DuplicateResourceType(crate::ResourceTypeId),
+    DuplicateResourceType(String),
     #[error("resource root is already registered: {0}")]
     DuplicateResourceRoot(String),
     #[error("mod edit is invalid: {0}")]
@@ -31,6 +31,6 @@ pub enum Error {
     #[error("mod revision changed: expected {expected}, got {actual}")]
     StaleRevision { expected: String, actual: String },
     #[error("resource provider rejected candidate: {0}")]
-    ResourceRejected(crate::ResourceTypeId),
+    ResourceRejected(String),
 }
 pub type Result<T> = std::result::Result<T, Error>;

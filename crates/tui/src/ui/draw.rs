@@ -103,7 +103,7 @@ impl App {
             let (status, color) = if ready > 0 {
                 let noun = if ready == 1 { "model" } else { "models" };
                 (format!("{ready} {noun} ready"), SKY)
-            } else if self.catalog.installed.is_empty() {
+            } else if self.catalog.snapshot.installed.is_empty() {
                 ("No Mods installed".into(), GOLD)
             } else {
                 ("No chat models".into(), GOLD)

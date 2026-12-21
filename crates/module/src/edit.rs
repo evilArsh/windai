@@ -1,6 +1,5 @@
 use crate::{
-    Error, MOD_MANIFEST, ModId, ModInfo, ModPackage, ModuleStore, ResourceRegistry, ResourceStatus,
-    Result,
+    Error, MOD_MANIFEST, ModInfo, ModPackage, ModuleStore, ResourceRegistry, ResourceStatus, Result,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -10,14 +9,15 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use utils::name::is_file_component;
+use utils::name::{is_file_component, is_name};
 
 /// Supply all required files for installation or only changed files for an update
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModFiles {
     /// Must match the name in the manifest
-    pub id: ModId,
+    #[serde(deserialize_with = "crate::deserialize_mod_name")]
+    pub id: String,
     /// UTF-8 text keyed by slash-separated paths relative to the Mod root
     pub files: BTreeMap<String, String>,
     /// Supply the revision returned by read_mod for updates. Omit it for installation
@@ -53,13 +53,13 @@ struct Staged {
 }
 
 impl ModuleStore {
-    pub fn read_mod(&self, id: &ModId) -> Result<ModFiles> {
+    pub fn read_mod(&self, id: &str) -> Result<ModFiles> {
         let _guard = self.lock_writer();
         let root = self.installed_root(id)?;
         let mut files = BTreeMap::new();
         let revision = scan(&root, Some((self.registry(), &mut files)))?;
         Ok(ModFiles {
-            id: id.clone(),
+            id: id.to_owned(),
             files,
             revision: Some(revision),
         })
@@ -104,7 +104,7 @@ impl ModuleStore {
         Ok(info)
     }
 
-    fn installed_root(&self, id: &ModId) -> Result<PathBuf> {
+    fn installed_root(&self, id: &str) -> Result<PathBuf> {
         let root = self
             .snapshot()
             .module(id)
@@ -133,7 +133,7 @@ impl ModuleStore {
             path: mods_root,
             source,
         })?;
-        let target = parent.join(files.id.as_str());
+        let target = parent.join(&files.id);
         let temp = TempDir::new_in(&parent).map_err(|source| Error::Io {
             path: parent,
             source,
@@ -185,7 +185,7 @@ impl ModuleStore {
         }
         let package = ModPackage::open(&candidate)?
             .ok_or_else(|| Error::Manifest(format!("candidate is missing {MOD_MANIFEST}")))?;
-        if package.id() != &files.id {
+        if package.id() != files.id {
             return Err(Error::Manifest(format!(
                 "candidate manifest name does not match Mod id {}",
                 files.id
@@ -194,7 +194,7 @@ impl ModuleStore {
         for provider in self.registry().iter() {
             let load = provider.load(&package);
             if load.status() == ResourceStatus::Failed {
-                return Err(Error::ResourceRejected(provider.resource_type()));
+                return Err(Error::ResourceRejected(provider.resource_type().to_owned()));
             }
         }
         let revision = scan(&candidate, None)?;
@@ -216,6 +216,9 @@ fn edit_paths<'a>(
     files: &'a ModFiles,
     registry: &ResourceRegistry,
 ) -> Result<BTreeMap<String, &'a str>> {
+    if !is_name(&files.id) {
+        return Err(Error::InvalidModName);
+    }
     if files.files.is_empty() {
         return Err(Error::InvalidEdit(
             "an edit must contain at least one file".into(),

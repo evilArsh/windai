@@ -103,7 +103,7 @@ pub struct Current {
 pub struct Backend {
     allocator: Allocator,
     guides: guide::GuideView,
-    topic: TopicHandle,
+    topic: Arc<TopicHandle>,
     cache: Cache,
 }
 
@@ -218,8 +218,7 @@ impl Backend {
             }
             Request::SetEnabled(item, enabled) => {
                 match &item {
-                    Resource::Mod(name) if enabled => self.topic.enable_mod(name).await?,
-                    Resource::Mod(name) => self.topic.disable_mod(name).await?,
+                    Resource::Mod(id) => self.topic.set_mod_enabled(id.clone(), enabled).await?,
                     Resource::Model(id) => {
                         self.topic.set_model_enabled(id.clone(), enabled).await?
                     }

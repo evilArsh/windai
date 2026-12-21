@@ -1,36 +1,13 @@
 use super::runtime::RuntimeInfo;
 use agent::context::{Contexts, Kind, PromptChanges, PromptSources};
 use agent::handler::PreparedPrompt;
-use module::{ActiveView, ModId};
+use module::{ActiveView, ModSnapshot};
 use quick_xml::Writer;
-use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::io::{self, Write};
 use std::sync::Arc;
-
-#[derive(Serialize)]
-struct Instruction<'a> {
-    #[serde(rename = "@id")]
-    id: &'a str,
-    #[serde(rename = "$text")]
-    text: &'a str,
-}
-
-#[derive(Serialize)]
-struct Skill<'a> {
-    #[serde(rename = "@id")]
-    id: &'a str,
-    name: &'a str,
-    description: &'a str,
-    path: String,
-}
-
-#[derive(Serialize)]
-struct Skills<'a> {
-    skill: Vec<Skill<'a>>,
-}
 
 struct Fragment {
     digest: [u8; 32],
@@ -38,37 +15,23 @@ struct Fragment {
 }
 
 impl Fragment {
-    fn new(view: &ActiveView, source: &ModId) -> Result<Self, quick_xml::SeError> {
+    fn new(module: &ModSnapshot) -> Self {
         let mut writer = Writer::new(Vec::new());
-        for prompt in module_prompts::iter(view).filter(|prompt| &prompt.key.mod_id == source) {
-            let instruction = Instruction {
-                id: &prompt.key.local_id,
-                text: &prompt.content,
-            };
-            writer.write_serializable("instructions", &instruction)?;
-        }
-        let skills: Vec<_> = module_skills::iter(view)
-            .filter(|skill| &skill.key.mod_id == source)
-            .collect();
-        if !skills.is_empty() {
-            let skills = Skills {
-                skill: skills
-                    .iter()
-                    .map(|s| Skill {
-                        id: &s.key.local_id,
-                        name: &s.key.local_id,
-                        description: &s.description,
-                        path: s.path.to_string_lossy().into_owned(),
-                    })
-                    .collect(),
-            };
-            writer.write_serializable("available_skills", &skills)?;
+        for (kind, catalog) in module.catalogs() {
+            let offset = writer.get_ref().len();
+            if catalog.write_prompt(&mut writer).is_err() {
+                writer.get_mut().truncate(offset);
+                log::error!(
+                    "cannot serialize {kind} prompt for Mod {}",
+                    module.info().id
+                );
+            }
         }
         let xml = writer.into_inner();
-        Ok(Self {
+        Self {
             digest: Sha256::digest(&xml).into(),
             xml,
-        })
+        }
     }
 }
 
@@ -120,13 +83,20 @@ impl Resources {
         view: &ActiveView,
         runtime: &RuntimeInfo,
         instructions: impl Iterator<Item = &'a str>,
+        previous: Option<(&Self, &BTreeSet<String>)>,
     ) -> Option<Self> {
         let mut fragments = BTreeMap::new();
         let mut sources = PromptSources::new();
-        for (source, _data) in view.modules() {
-            let fragment = Arc::new(Fragment::new(view, source).map_err(xml_error).ok()?);
-            sources.insert(source.to_string(), fragment.digest);
-            fragments.insert(source.to_string(), fragment);
+        for (source, data) in view.modules() {
+            let cached = previous
+                .filter(|(_, changed)| !changed.contains(source))
+                .and_then(|(resources, _)| resources.fragments.get(source));
+            let fragment = match cached {
+                Some(fragment) => fragment.clone(),
+                None => Arc::new(Fragment::new(data)),
+            };
+            sources.insert(source.clone(), fragment.digest);
+            fragments.insert(source.clone(), fragment);
         }
         let text = document("resources", |writer| {
             writer
@@ -138,7 +108,7 @@ impl Resources {
                     .map_err(io::Error::other)?;
             }
             for (source, fragment) in &fragments {
-                write_module(writer, source.as_str(), None, Some(fragment))?;
+                write_module(writer, source, None, Some(fragment))?;
             }
             Ok(())
         })?;
@@ -212,4 +182,92 @@ fn baseline(history: &Contexts) -> Option<BTreeMap<&str, [u8; 32]>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, Resources, RuntimeInfo};
+    use crate::storage::TopicFile;
+    use module::{MOD_MANIFEST, ModuleStore};
+    use serde_json::json;
+    use std::fs;
+    use tempfile::tempdir;
+    use utils::dirs::AppDirs;
+
+    #[test]
+    fn rescan_reuses_fragments_for_unchanged_mods() {
+        let tmp = tempdir().unwrap();
+        let dirs = AppDirs::under(tmp.path());
+        let ids = ["first", "second"];
+        for id in ids {
+            let root = dirs.mod_root(id);
+            fs::create_dir_all(root.join("prompts")).unwrap();
+            fs::write(
+                root.join(MOD_MANIFEST),
+                json!({
+                    "name":id, "version":"1", "default_enabled": true
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::write(root.join("prompts/style.md"), id).unwrap();
+        }
+        let selected = ids.map(str::to_owned).into();
+        let file = TopicFile::create(&dirs, "work".into(), tmp.path(), selected).unwrap();
+        let runtime = RuntimeInfo::new(&dirs, &file);
+        let store = ModuleStore::open(dirs.clone(), module_builtin::registry()).unwrap();
+        let original = store.snapshot();
+        let first = Resources::new(
+            &original.active(&file.enabled_mods),
+            &runtime,
+            std::iter::empty(),
+            None,
+        )
+        .unwrap();
+
+        fs::write(dirs.mod_root("first").join("prompts/style.md"), "updated").unwrap();
+        store.rescan().unwrap();
+        let changed = store.snapshot();
+        let second = Resources::new(
+            &changed.active(&file.enabled_mods),
+            &runtime,
+            std::iter::empty(),
+            Some((&first, &changed.changed_modules(&original))),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            &first.fragments["second"],
+            &second.fragments["second"]
+        ));
+        assert_ne!(
+            first.fragments["first"].digest,
+            second.fragments["first"].digest
+        );
+        let xml = std::str::from_utf8(&second.fragments["first"].xml).unwrap();
+        assert!(xml.contains("updated") && !xml.contains("second"));
+
+        let skill = dirs.mod_root("second").join("skills/review");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join(module_skills::SKILL_FILE),
+            "---\nname: review\ndescription: Check changes\n---\n",
+        )
+        .unwrap();
+        store.rescan().unwrap();
+        let updated = store.snapshot();
+        let third = Resources::new(
+            &updated.active(&file.enabled_mods),
+            &runtime,
+            std::iter::empty(),
+            Some((&second, &updated.changed_modules(&changed))),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            &second.fragments["first"],
+            &third.fragments["first"]
+        ));
+        let xml = std::str::from_utf8(&third.fragments["second"].xml).unwrap();
+        assert!(xml.contains(r#"<skill id="review">"#));
+        assert!(!xml.contains("<name>"));
+    }
 }

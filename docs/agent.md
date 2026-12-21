@@ -63,7 +63,7 @@ See [events and effects](../crates/agent/src/tree/event.rs), the [event loop](..
 
 ## Opening a session
 
-Register models with `Router::model` and external tool hosts with `Router::tool_host`. A tool host implements `ToolHost` to list and execute tools. `Router::with_defaults()` includes the [built-in node tools](../crates/agent/src/tools/nodes.rs).
+Register models with `Router::model` and external tool hosts with `Router::tool_host`. A tool host implements `ToolHost` to list and execute tools. `GuideRegistry::builtin` registers the [node tools](../crates/guide/src/nodes.rs) and other built-in hosts. Open the allocator through [the registry](../crates/guide/src/registry.rs) to attach these hosts to each topic. A plain `Allocator::open` creates topics without tool hosts.
 
 `AgentOptions` takes a task source (`source`), a session file path (`session`), and a cancellation token (`cancel`). A `TaskSource` supplies the current router and optionally prepares resource prompts. A standalone agent can pass `Arc::new(router)` as its source. A **topic** groups sessions that share a working directory and settings. Its sessions share the topic's source, which reflects changes to enabled models, tools, and resources.
 
@@ -378,8 +378,8 @@ A resource **baseline** is the set of module digests represented in a node's his
 
 | Consumer | History read |
 | --- | --- |
-| [Node tools](../crates/agent/src/tools/nodes.rs) | `identity` and `usage` read the latest local model reply. `result` reads the current turn's outcome and output. |
-| [Session history](../crates/topic/src/tools/scope.rs) | Reads and paginates text excerpts from root user and assistant messages. |
+| [Node tools](../crates/guide/src/nodes.rs) | `identity` and `usage` read the latest local model reply. `result` reads the current turn's outcome and output. |
+| [Session history](../crates/guide/src/scope.rs) | Reads and paginates text excerpts from root user and assistant messages. |
 | [Terminal transcript](../crates/tui/src/ui/transcript.rs) | Compares stored entry IDs to reuse existing rows or rebuild the display. Streaming deltas can update the [live view](../crates/tui/src/backend/session.rs) without refreshing node snapshots. |
 | [Token accounting](../crates/tui/src/ui/usage.rs) | Totals count usage reported by each node's own replies. Context window occupancy uses the latest root model reply and the matching model configuration. |
 

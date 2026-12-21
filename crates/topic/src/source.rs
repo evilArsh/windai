@@ -2,7 +2,7 @@ use super::TopicHandle;
 use super::prompt::Resources;
 use super::runtime::{Runtime, RuntimeInfo};
 use super::storage::TopicFile;
-use super::{Modules, TopicHostFactory, WeakTopic};
+use super::{Modules, RouterFactory};
 use super::{Result, TopicEvent};
 use agent::context::{Contexts, ModelId};
 use agent::handler::{PreparedPrompt, TaskSource};
@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use tokio::sync::broadcast;
 
 #[derive(Debug, Default, Serialize)]
@@ -57,30 +57,35 @@ impl Reader {
 
 pub struct TopicContext {
     pub modules: Modules,
-    pub topic: WeakTopic,
+    pub topic: Weak<TopicHandle>,
     pub runtime: Runtime,
 }
 
 pub struct Source {
     pub events: broadcast::Sender<TopicEvent>,
-    hosts: Router,
+    base_router: Router,
     pub runtime: Runtime,
     cache: RwLock<Arc<Cache>>,
 }
 
 struct Cache {
-    view: Arc<ActiveView>,
     resources: Option<Resources>,
     router: Arc<Router>,
     rejected: BTreeSet<ModelId>,
 }
 
 impl Cache {
-    fn new(hosts: &Router, view: Arc<ActiveView>, runtime: &RuntimeInfo, file: &TopicFile) -> Self {
-        let resources = Resources::new(&view, runtime, hosts.instructions());
-        let mut router = hosts.clone();
+    fn new(
+        base_router: &Router,
+        view: &ActiveView,
+        runtime: &RuntimeInfo,
+        file: &TopicFile,
+        previous: Option<(&Resources, &BTreeSet<String>)>,
+    ) -> Self {
+        let resources = Resources::new(view, runtime, base_router.instructions(), previous);
+        let mut router = base_router.clone();
         let mut rejected = BTreeSet::new();
-        for model in module_models::iter(&view) {
+        for model in module_models::iter(view) {
             if model.api_key.is_empty() || file.disabled_models.contains(&ModelId::from(model)) {
                 continue;
             }
@@ -101,7 +106,6 @@ impl Cache {
             }
         }
         Self {
-            view,
             resources,
             router: Arc::new(router),
             rejected,
@@ -115,9 +119,9 @@ impl Source {
         modules: Modules,
         registry: &RegistryHandle,
         file: &TopicFile,
-        handle: &TopicHandle,
+        handle: &Arc<TopicHandle>,
         info: RuntimeInfo,
-        factory: &TopicHostFactory,
+        factory: &RouterFactory,
     ) -> Result<Self> {
         let view = Arc::new(view);
         let reader = Reader(Arc::new(RwLock::new(view.clone())));
@@ -131,15 +135,21 @@ impl Source {
             info: Arc::new(info),
             registry,
         };
-        let hosts = factory(&TopicContext {
+        let base_router = factory(&TopicContext {
             modules,
-            topic: handle.downgrade(),
+            topic: Arc::downgrade(handle),
             runtime: runtime.clone(),
         })?;
-        let cache = RwLock::new(Arc::new(Cache::new(&hosts, view, &runtime.info, file)));
+        let cache = RwLock::new(Arc::new(Cache::new(
+            &base_router,
+            &view,
+            &runtime.info,
+            file,
+            None,
+        )));
         Ok(Self {
             events: broadcast::channel(256).0,
-            hosts,
+            base_router,
             runtime,
             cache,
         })
@@ -152,8 +162,8 @@ impl Source {
         diagnostics: Vec<module::ResourceDiagnostic>,
     ) -> TopicSnapshot {
         let cache = self.current();
-        let view = &cache.view;
-        let models = module_models::iter(view)
+        let view = self.runtime.resources.snapshot();
+        let models = module_models::iter(&view)
             .map(|model| {
                 let id = ModelId::from(model);
                 let unavailable_reason = if model.api_key.is_empty() {
@@ -206,13 +216,14 @@ impl Source {
         self.cache.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn update(&self, view: ActiveView, file: &TopicFile) {
+    pub fn update(&self, view: ActiveView, file: &TopicFile, changed: &BTreeSet<String>) {
         let view = Arc::new(view);
         let next = Arc::new(Cache::new(
-            &self.hosts,
-            view.clone(),
+            &self.base_router,
+            &view,
             &self.runtime.info,
             file,
+            self.current().resources.as_ref().map(|old| (old, changed)),
         ));
         let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
         *self

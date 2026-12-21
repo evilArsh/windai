@@ -1,12 +1,14 @@
 use agent::context::Kind;
 use agent::handler::AgentHandle;
 use ai::{Content, Message, Role};
-use quick_xml::Reader;
+use module::{ModPackage, ResourceCatalog, ResourceProvider, ResourceRegistry, ResourceSnapshot};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::QName;
+use quick_xml::{Reader, SeError, Writer};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::time::{Duration, timeout};
@@ -78,8 +80,8 @@ async fn topics_share_resources_but_sessions_keep_independent_histories() {
     install(&dirs.mod_root("empty"), "empty");
     app.rescan().await.expect("scan");
     for source in ["guide", "empty"] {
-        first.enable_mod(source).await.expect("select");
-        other.enable_mod(source).await.expect("select");
+        first.set_mod_enabled(source, true).await.expect("select");
+        other.set_mod_enabled(source, true).await.expect("select");
     }
     first.close_session("a.b").await.expect("close");
     assert!(right.is_stopped() && !sibling.is_stopped());
@@ -149,6 +151,93 @@ async fn topics_share_resources_but_sessions_keep_independent_histories() {
     assert!(second.is_stopped());
 }
 
+struct Notes;
+
+struct NoteCatalog {
+    text: String,
+}
+
+impl ResourceCatalog for NoteCatalog {
+    fn write_prompt(&self, writer: &mut Writer<Vec<u8>>) -> Result<(), SeError> {
+        writer.write_serializable("note", &self.text)?;
+        if self.text.is_empty() {
+            return Err(SeError::Custom("empty note".into()));
+        }
+        Ok(())
+    }
+}
+
+impl ResourceProvider for Notes {
+    fn resource_type(&self) -> &str {
+        "notes"
+    }
+
+    fn default_root(&self) -> &'static str {
+        "notes"
+    }
+
+    fn load(&self, package: &ModPackage) -> ResourceSnapshot {
+        let path = package.resource_dir(self.default_root()).join("note.txt");
+        let text = fs::read_to_string(path).unwrap();
+        ResourceSnapshot::loaded(
+            Some(text.clone()),
+            vec![],
+            Some(Arc::new(NoteCatalog { text })),
+        )
+    }
+}
+
+#[tokio::test]
+async fn custom_catalog_contributes_to_the_initial_prompt_and_only_changed_reminders() {
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let root = dirs.mod_root("demo");
+    install(&root, "demo");
+    let notes = root.join("notes");
+    fs::create_dir(&notes).unwrap();
+    let path = notes.join("note.txt");
+    fs::write(&path, "A & B").unwrap();
+    let prompts = root.join("prompts");
+    fs::create_dir(&prompts).unwrap();
+    fs::write(prompts.join("style.md"), "Use plain text").unwrap();
+    let mut registry = ResourceRegistry::new();
+    registry.register(Arc::new(Notes)).unwrap();
+    registry.register(module_prompts::provider()).unwrap();
+    let mut app = Allocator::open_with_registry(dirs, Default::default(), registry).unwrap();
+    let topic = app.create_topic("work", tmp.path()).await.unwrap();
+    topic.set_mod_enabled("demo", true).await.unwrap();
+    let session = topic.open_session("draft").await.unwrap();
+    input(&session, "first").await;
+    let initial = session.snapshot().await.unwrap();
+    let prompt = initial[0].contexts().messages()[0].clone().to_text();
+    assert_document(&prompt, "resources");
+    assert!(prompt.contains("<note>A &amp; B</note>"));
+
+    fs::write(&path, "<changed>").unwrap();
+    app.rescan().await.unwrap();
+    input(&session, "second").await;
+    let changed = session.snapshot().await.unwrap();
+    let delta = changed[0].contexts().entries()[3].prompts()[0].to_string();
+    assert_document(&delta, "system-reminder");
+    assert!(delta.contains(r#"<module action="modified" source="demo">"#));
+    assert!(delta.contains("<note>&lt;changed&gt;</note>"));
+
+    app.rescan().await.unwrap();
+    input(&session, "third").await;
+    let unchanged = session.snapshot().await.unwrap();
+    assert!(unchanged[0].contexts().entries()[5].prompts().is_empty());
+
+    fs::write(&path, "").unwrap();
+    app.rescan().await.unwrap();
+    input(&session, "fourth").await;
+    let partial = session.snapshot().await.unwrap();
+    let delta = partial[0].contexts().entries()[7].prompts()[0].to_string();
+    assert_document(&delta, "system-reminder");
+    assert!(delta.contains("Use plain text"));
+    assert!(!delta.contains("<note"));
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn invalid_paths_and_missing_workspace_do_not_change_metadata() {
     let tmp = TempDir::new().expect("temp dir");
@@ -210,6 +299,26 @@ async fn missing_selection_rejects_metadata_without_rewriting_it() {
 }
 
 #[tokio::test]
+async fn invalid_mod_selection_is_rejected_without_losing_the_original_metadata() {
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let mut app = Allocator::open(dirs.clone(), Default::default()).unwrap();
+    app.create_topic("test", tmp.path()).await.unwrap();
+    app.close_topic("test").await.unwrap();
+    let file = dirs.topic_meta("test");
+    let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    data["enabled_mods"] = json!(["demo", "../bad"]);
+    let bytes = serde_json::to_vec(&data).unwrap();
+    fs::write(&file, &bytes).unwrap();
+    assert!(matches!(
+        app.open_topic("test").await,
+        Err(TopicError::TopicFile { .. })
+    ));
+    assert_eq!(fs::read(file).unwrap(), bytes);
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn module_updates_preserve_topic_selection_across_restarts() {
     let tmp = TempDir::new().expect("temp");
     let dirs = AppDirs::under(tmp.path());
@@ -217,8 +326,8 @@ async fn module_updates_preserve_topic_selection_across_restarts() {
     let topic = app.create_topic("work", tmp.path()).await.expect("create");
     let root = dirs.mod_root("alpha");
     install(&root, "alpha");
-    app.load(&root).await.expect("load");
-    assert_eq!(app.list()[0].manifest.name, "alpha");
+    let info = app.load(&root).await.expect("load");
+    assert_eq!(app.list()[0].manifest.name.as_str(), "alpha");
     let handle = topic.open_session("draft").await.expect("session");
     input(&handle, "first").await;
     let first = handle.snapshot().await.expect("initial");
@@ -228,7 +337,7 @@ async fn module_updates_preserve_topic_selection_across_restarts() {
             .to_text()
             .contains("alpha")
     );
-    topic.enable_mod("alpha").await.expect("enable");
+    topic.set_mod_enabled(info.id, true).await.expect("enable");
     app.unload("alpha").await.expect("unload");
     assert!(app.list().is_empty());
     app.close_topic("work").await.expect("close");
@@ -257,12 +366,12 @@ async fn topic_subscriptions_only_forward_live_local_events() {
     let mut stream = left.subscribe().await.unwrap();
     let mut other = right.subscribe().await.unwrap();
     assert!(matches!(stream.try_recv(), Err(TryRecvError::Empty)));
-    left.enable_mod("alpha").await.unwrap();
+    left.set_mod_enabled("alpha", true).await.unwrap();
     assert!(matches!(
         stream.recv().await,
         Ok(TopicEvent::ResourcesChanged)
     ));
-    left.enable_mod("alpha").await.unwrap();
+    left.set_mod_enabled("alpha", true).await.unwrap();
     app.rescan().await.unwrap();
     assert!(matches!(stream.try_recv(), Err(TryRecvError::Empty)));
     fs::create_dir(root.join("prompts")).unwrap();
@@ -418,7 +527,7 @@ async fn mod_snapshot_only_includes_visible_metadata_and_refreshes_after_rescan(
         snapshot
             .resources
             .iter()
-            .any(|r| r.key.mod_id.to_string() == "demo" && r.name == "inspect")
+            .any(|r| r.key.mod_id == "demo" && r.name == "inspect")
     );
     assert!(snapshot.resources.iter().any(|r| r.name == "one.md"));
     assert!(
@@ -427,7 +536,10 @@ async fn mod_snapshot_only_includes_visible_metadata_and_refreshes_after_rescan(
             .iter()
             .any(|r| r.description.as_deref() == Some("service"))
     );
-    assert_eq!(snapshot.models[0].id.source, resources.manifest.name);
+    assert_eq!(
+        snapshot.models[0].id.source,
+        resources.manifest.name.as_str()
+    );
     assert!(
         !serde_json::to_string(&snapshot)
             .unwrap()
@@ -442,11 +554,11 @@ async fn mod_snapshot_only_includes_visible_metadata_and_refreshes_after_rescan(
             .unwrap()
             .resources
             .iter()
-            .filter(|r| r.key.resource_type.as_str() == "prompts")
+            .filter(|r| r.key.resource_type == "prompts")
             .count(),
         2
     );
-    topic.disable_mod("demo").await.unwrap();
+    topic.set_mod_enabled("demo", false).await.unwrap();
     assert!(topic.snapshot().await.unwrap().mods.is_empty());
     app.shutdown().await;
 }

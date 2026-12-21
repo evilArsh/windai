@@ -5,42 +5,38 @@ use super::topic::Topic;
 use super::{Modules, Result, TopicError, TopicHandle};
 use agent::router::Router;
 use mcp::McpOptions;
-use module::{ModId, ModInfo, ModuleStore, ResourceRegistry};
+use module::{ModInfo, ResourceRegistry};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio_util::sync::CancellationToken;
-use tools::ToolHost;
 use utils::dirs::AppDirs;
 
 pub struct Allocator {
     resources: Arc<Coordinator>,
     cancel: CancellationToken,
-    topics: BTreeMap<String, (TopicHandle, JoinHandle<()>)>,
+    topics: BTreeMap<String, (Arc<TopicHandle>, JoinHandle<()>)>,
 }
 
-pub type TopicHostFactory = Arc<dyn Fn(&TopicContext) -> Result<Router> + Send + Sync>;
+pub type RouterFactory = Arc<dyn Fn(&TopicContext) -> Result<Router> + Send + Sync>;
 
 impl Allocator {
     pub fn open(dirs: AppDirs, options: McpOptions) -> Result<Self> {
-        Self::open_with_registry(dirs, options, module_builtin::registry(), [])
+        Self::open_with_registry(dirs, options, module_builtin::registry())
     }
 
     pub fn open_with_registry(
         dirs: AppDirs,
         options: McpOptions,
         resource_registry: ResourceRegistry,
-        hosts: impl IntoIterator<Item = Arc<dyn ToolHost>>,
     ) -> Result<Self> {
-        let mut router = Router::new();
-        router.tool_hosts(hosts)?;
         Self::open_with_factory(
             dirs,
             options,
             resource_registry,
-            Arc::new(move |_| Ok(router.clone())),
+            Arc::new(|_| Ok(Router::new())),
         )
     }
 
@@ -49,14 +45,14 @@ impl Allocator {
         dirs: AppDirs,
         options: McpOptions,
         resource_registry: ResourceRegistry,
-        topic_host_factory: TopicHostFactory,
+        router_factory: RouterFactory,
     ) -> Result<Self> {
         Ok(Self {
             resources: Arc::new(Coordinator::new(
                 dirs,
                 options,
                 resource_registry,
-                topic_host_factory,
+                router_factory,
             )?),
             cancel: CancellationToken::new(),
             topics: BTreeMap::new(),
@@ -75,22 +71,18 @@ impl Allocator {
         self.resources.store.list()
     }
 
-    async fn update<T: Send + 'static>(
-        &mut self,
-        retry_failed: bool,
-        change: impl FnOnce(&ModuleStore) -> module::Result<T> + Send + 'static,
-    ) -> Result<T> {
-        self.modules().change(retry_failed, change).await
-    }
-
     pub async fn load(&mut self, path: impl AsRef<Path>) -> Result<ModInfo> {
         let path = path.as_ref().to_owned();
-        self.update(false, move |store| store.load(path)).await
+        self.modules()
+            .change(false, move |store| store.load(path))
+            .await
     }
 
     pub async fn unload(&mut self, name: &str) -> Result<()> {
-        let id = ModId::new(name.to_owned()).map_err(TopicError::from)?;
-        self.update(false, move |store| store.unload(&id)).await
+        let id = name.to_owned();
+        self.modules()
+            .change(false, move |store| store.unload(&id))
+            .await
     }
 
     pub async fn rescan(&mut self) -> Result<()> {
@@ -101,12 +93,12 @@ impl Allocator {
         &mut self,
         id: &str,
         work_directory: impl AsRef<Path>,
-    ) -> Result<TopicHandle> {
+    ) -> Result<Arc<TopicHandle>> {
         self.start(id, Some(work_directory.as_ref().to_owned()))
             .await
     }
 
-    pub async fn open_topic(&mut self, id: &str) -> Result<TopicHandle> {
+    pub async fn open_topic(&mut self, id: &str) -> Result<Arc<TopicHandle>> {
         self.start(id, None).await
     }
 
@@ -120,7 +112,7 @@ impl Allocator {
         Ok(())
     }
 
-    async fn start(&mut self, id: &str, directory: Option<PathBuf>) -> Result<TopicHandle> {
+    async fn start(&mut self, id: &str, directory: Option<PathBuf>) -> Result<Arc<TopicHandle>> {
         self.ensure_closed(id).await?;
         let resources = self.resources.clone();
         let cancel = self.cancel.child_token();
@@ -133,7 +125,7 @@ impl Allocator {
                     .snapshot()
                     .modules()
                     .filter(|(_, loaded)| loaded.info().manifest.default_enabled)
-                    .map(|(name, _)| name.to_string())
+                    .map(|(id, _)| id.clone())
                     .collect();
                 TopicFile::create(dirs, key, &directory, enabled)?
             } else {
@@ -188,7 +180,8 @@ mod tests {
         let agent = topic.open_session("draft").await.unwrap();
         let (started, ready) = oneshot::channel();
         let (release, wait) = mpsc::channel();
-        let update = app.update(false, move |_| {
+        let modules = app.modules();
+        let update = modules.change(false, move |_| {
             started.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(5))
                 .expect("agent can run during update");
@@ -219,7 +212,6 @@ mod tests {
             AppDirs::under(tmp.path()),
             Default::default(),
             ResourceRegistry::new(),
-            [],
         )
         .unwrap();
         let topic = app.create_topic("work", tmp.path()).await.unwrap();
@@ -265,13 +257,9 @@ mod tests {
         fs::write(mod_root.join("models/provider.json"), "{ malformed").unwrap();
         let mut registry = ResourceRegistry::new();
         registry.register(module_models::provider()).unwrap();
-        let mut app = Allocator::open_with_registry(
-            AppDirs::under(tmp.path()),
-            Default::default(),
-            registry,
-            [],
-        )
-        .unwrap();
+        let mut app =
+            Allocator::open_with_registry(AppDirs::under(tmp.path()), Default::default(), registry)
+                .unwrap();
         let topic = app.create_topic("work", tmp.path()).await.unwrap();
         let snapshot = topic.snapshot().await.unwrap();
         assert!(snapshot.models.is_empty());
@@ -279,7 +267,7 @@ mod tests {
             snapshot
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.resource_type.to_string() == "models")
+                .any(|diagnostic| diagnostic.resource_type == "models")
         );
         app.shutdown().await;
     }
@@ -310,13 +298,9 @@ mod tests {
         let mut registry = ResourceRegistry::new();
         registry.register(module_models::provider()).unwrap();
         registry.register(module_prompts::provider()).unwrap();
-        let mut app = Allocator::open_with_registry(
-            AppDirs::under(tmp.path()),
-            Default::default(),
-            registry,
-            [],
-        )
-        .unwrap();
+        let mut app =
+            Allocator::open_with_registry(AppDirs::under(tmp.path()), Default::default(), registry)
+                .unwrap();
         let topic = app.create_topic("work", tmp.path()).await.unwrap();
         let snapshot = topic.snapshot().await.unwrap();
         assert_eq!(snapshot.models.len(), 1);
@@ -324,13 +308,13 @@ mod tests {
             snapshot
                 .resources
                 .iter()
-                .any(|item| item.key.resource_type.as_str() == "prompts")
+                .any(|item| item.key.resource_type == "prompts")
         );
         assert!(
             !snapshot
                 .resources
                 .iter()
-                .any(|item| item.key.resource_type.as_str() == "mcp")
+                .any(|item| item.key.resource_type == "mcp")
         );
         app.shutdown().await;
     }
@@ -365,13 +349,9 @@ mod tests {
         let mut registry = ResourceRegistry::new();
         registry.register(module_prompts::provider()).unwrap();
         registry.register(module_mcp::provider()).unwrap();
-        let mut app = Allocator::open_with_registry(
-            AppDirs::under(tmp.path()),
-            Default::default(),
-            registry,
-            [],
-        )
-        .unwrap();
+        let mut app =
+            Allocator::open_with_registry(AppDirs::under(tmp.path()), Default::default(), registry)
+                .unwrap();
         let topic = app.create_topic("work", tmp.path()).await.unwrap();
         let snapshot = topic.snapshot().await.unwrap();
         assert!(snapshot.models.is_empty());
@@ -379,13 +359,13 @@ mod tests {
             !snapshot
                 .resources
                 .iter()
-                .any(|item| item.key.resource_type.as_str() == "skills")
+                .any(|item| item.key.resource_type == "skills")
         );
         assert!(
             snapshot
                 .resources
                 .iter()
-                .any(|item| item.key.resource_type.as_str() == "mcp")
+                .any(|item| item.key.resource_type == "mcp")
         );
         app.shutdown().await;
     }
@@ -406,25 +386,17 @@ mod tests {
         let mut registry = ResourceRegistry::new();
         registry.register(module_prompts::provider()).unwrap();
         registry.register(module_mcp::provider()).unwrap();
-        let mut app = Allocator::open_with_registry(
-            AppDirs::under(tmp.path()),
-            Default::default(),
-            registry,
-            [],
-        )
-        .unwrap();
+        let mut app =
+            Allocator::open_with_registry(AppDirs::under(tmp.path()), Default::default(), registry)
+                .unwrap();
         let topic = app.create_topic("work", tmp.path()).await.unwrap();
         let diagnostics = topic.snapshot().await.unwrap().diagnostics;
         assert!(
             diagnostics
                 .iter()
-                .any(|item| item.resource_type.as_str() == "prompts")
+                .any(|item| item.resource_type == "prompts")
         );
-        assert!(
-            diagnostics
-                .iter()
-                .any(|item| item.resource_type.as_str() == "mcp")
-        );
+        assert!(diagnostics.iter().any(|item| item.resource_type == "mcp"));
         assert!(
             !topic
                 .snapshot()

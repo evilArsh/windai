@@ -2,19 +2,22 @@ use crate::{GuidePage, GuideRegistry, GuideView, TopicTools};
 use agent::error::Result;
 use agent::tools::ToolId;
 use module::{ModFiles, ModInfo, ResourceDiagnostic};
-use module_models::{ModelRule, RulePreview};
+use module_models::{ModelKey, ModelRule, RulePreview};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 use tools::{ToolHost, ToolRouter, tool, tool_handler, tool_router};
-use topic::{ModName, ModelKey, Modules, RuleExample};
+use topic::Modules;
 
-/// Select a page by its exact ID
+/// A proposed rewrite rule and a sample request
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct PageQuery {
-    /// Page ID from the guide index
-    pub id: String,
+struct RuleExample {
+    /// Model rule to apply to the sample
+    change: ModelRule,
+    /// Sample JSON request body before rewriting
+    body: Value,
 }
 
 pub struct GuideTools {
@@ -28,7 +31,7 @@ impl GuideTools {
         let mut routes = Self::management();
         if registry
             .resources()
-            .get(&module_models::resource_type())
+            .get(module_models::RESOURCE_TYPE)
             .is_some()
         {
             routes.merge(Self::rules())?;
@@ -62,9 +65,13 @@ impl GuideTools {
         self.view.index()
     }
 
-    #[tool(description = "Read a guide page by ID, including its workflow and schemas.")]
-    pub fn read(&self, args: PageQuery) -> Result<&GuidePage> {
-        self.view.read(&args.id)
+    #[tool(description = "Read a guide page, including its workflow and schemas.")]
+    pub fn read(
+        &self,
+        /// Page ID from guide/list
+        id: String,
+    ) -> Result<&GuidePage> {
+        self.view.read(&id)
     }
 
     #[tool(description = "List installed Mods, including disabled ones.")]
@@ -78,8 +85,12 @@ impl GuideTools {
     }
 
     #[tool(description = "Read a Mod's editable files and revision.")]
-    pub async fn read_mod(&self, args: ModName) -> topic::Result<ModFiles> {
-        self.modules.read_mod(args).await
+    async fn read_mod(
+        &self,
+        /// Installed Mod name from guide/list_mods
+        name: String,
+    ) -> topic::Result<ModFiles> {
+        self.modules.read_mod(name).await
     }
 
     #[tool(
@@ -108,8 +119,8 @@ impl GuideTools {
 #[tool_router(router = rules, server = Self::SOURCE)]
 impl GuideTools {
     #[tool(description = "Read a model's request rewrite rule and Mod revision.")]
-    pub async fn read_rule(&self, args: ModelKey) -> topic::Result<ModelRule> {
-        self.modules.read_rule(args).await
+    pub async fn read_rule(&self, target: ModelKey) -> topic::Result<ModelRule> {
+        self.modules.read_rule(target).await
     }
 
     #[tool(description = "Check a model's request rewrite rule without saving it.")]
@@ -118,8 +129,8 @@ impl GuideTools {
     }
 
     #[tool(description = "Preview a request rewrite without contacting the provider.")]
-    pub async fn preview_rule(&self, args: RuleExample) -> topic::Result<RulePreview> {
-        self.modules.preview_rule(args).await
+    async fn preview_rule(&self, args: RuleExample) -> topic::Result<RulePreview> {
+        self.modules.preview_rule(args.change, args.body).await
     }
 
     #[tool(description = "Set or remove a model's request rewrite rule across all topics.")]
@@ -161,6 +172,34 @@ mod tests {
         assert_eq!(approval_scope(&id), Some("All topics using this model"));
         id.host_source = "mcp".into();
         assert!(approval_scope(&id).is_none());
+    }
+
+    #[test]
+    fn rule_tools_reject_fields_outside_their_own_inputs() {
+        let routes = GuideTools::rules();
+        let target = json!({"source":"demo","model":"chat"});
+        let change = json!({"source":"demo","model":"chat","revision":"r","rule":null});
+        for (tool, arguments) in [
+            (GuideTools::READ_RULE_TOOL_NAME, target),
+            (GuideTools::WRITE_RULE_TOOL_NAME, change.clone()),
+            (
+                GuideTools::PREVIEW_RULE_TOOL_NAME,
+                json!({"change": change, "body": {}}),
+            ),
+        ] {
+            let mut request = ToolRequest {
+                source: BUILTIN_SOURCE.into(),
+                server_name: GuideTools::SOURCE.into(),
+                tool_name: tool.into(),
+                arguments,
+            };
+            routes.validate(&request).unwrap();
+            request.arguments["extra"] = json!(true);
+            assert!(
+                routes.validate(&request).is_err(),
+                "{tool} accepted an unknown field"
+            );
+        }
     }
 
     #[test]

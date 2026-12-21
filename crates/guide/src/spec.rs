@@ -1,5 +1,5 @@
 use crate::{GuideRegistry, Result};
-use module::{MOD_MANIFEST, Manifest, ResourceTypeId};
+use module::{MOD_MANIFEST, Manifest};
 use rule::{Operation, Rule};
 use schemars::{Schema, schema_for};
 use serde::Serialize;
@@ -12,7 +12,7 @@ pub const RULE_GUIDE: &str = "rules";
 struct ModGuide {
     file: &'static str,
     manifest: Schema,
-    roots: BTreeMap<ResourceTypeId, &'static str>,
+    roots: BTreeMap<String, &'static str>,
     workflow: &'static [&'static str],
 }
 
@@ -35,7 +35,7 @@ pub fn register(registry: &mut GuideRegistry) -> Result<()> {
     let roots = registry
         .resources()
         .iter()
-        .map(|p| (p.resource_type(), p.default_root()))
+        .map(|p| (p.resource_type().to_owned(), p.default_root()))
         .collect();
     let manifest = ModGuide {
         file: MOD_MANIFEST,
@@ -60,8 +60,8 @@ pub fn register(registry: &mut GuideRegistry) -> Result<()> {
             }]),
         },
     )?;
-    let models = module_models::resource_type();
-    if registry.resources().get(&models).is_some() {
+    let models = module_models::RESOURCE_TYPE;
+    if registry.resources().get(models).is_some() {
         let guide = ModelGuide {
             provider: schema_for!(module_models::ProviderFile),
             rule_syntax: RULE_GUIDE,
@@ -75,31 +75,31 @@ pub fn register(registry: &mut GuideRegistry) -> Result<()> {
                 "Write with the same revision. Explicit null removes the rule.",
             ],
         };
-        registry.register_page(models.as_str(), "Model provider JSON", guide)?;
+        registry.register_page(models, "Model provider JSON", guide)?;
     }
-    let mcp = module_mcp::resource_type();
-    if registry.resources().get(&mcp).is_some() {
+    let mcp = module_mcp::RESOURCE_TYPE;
+    if registry.resources().get(mcp).is_some() {
         registry.register_page(
-            mcp.as_str(),
+            mcp,
             module_mcp::SERVERS_FILE,
             schema_for!(module_mcp::ServersFile),
         )?;
     }
-    let prompts = module_prompts::resource_type();
-    if registry.resources().get(&prompts).is_some() {
+    let prompts = module_prompts::RESOURCE_TYPE;
+    if registry.resources().get(prompts).is_some() {
         registry.register_page(
-            prompts.as_str(),
+            prompts,
             "Prompt file extensions",
             module_prompts::EXTENSIONS,
         )?;
     }
-    let skills = module_skills::resource_type();
-    if registry.resources().get(&skills).is_some() {
+    let skills = module_skills::RESOURCE_TYPE;
+    if registry.resources().get(skills).is_some() {
         let format = format!(
             "Each directory contains a {} with name and description in YAML front matter followed by instructions.",
             module_skills::SKILL_FILE
         );
-        registry.register_page(skills.as_str(), "Skill directories", format)?;
+        registry.register_page(skills, "Skill directories", format)?;
     }
     Ok(())
 }

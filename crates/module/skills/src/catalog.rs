@@ -1,4 +1,6 @@
-use module::ResourceKey;
+use module::{ResourceCatalog, ResourceKey};
+use quick_xml::{SeError, Writer};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -33,5 +35,38 @@ impl SkillCatalog {
 
     pub fn len(&self) -> usize {
         self.skills.len()
+    }
+}
+
+#[derive(Serialize)]
+struct SkillInfo<'a> {
+    #[serde(rename = "@id")]
+    id: &'a str,
+    description: &'a str,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct Skills<'a> {
+    skill: Vec<SkillInfo<'a>>,
+}
+
+impl ResourceCatalog for SkillCatalog {
+    fn write_prompt(&self, writer: &mut Writer<Vec<u8>>) -> Result<(), SeError> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let skills = Skills {
+            skill: self
+                .iter()
+                .map(|skill| SkillInfo {
+                    id: &skill.key.local_id,
+                    description: &skill.description,
+                    path: skill.path.to_string_lossy().into_owned(),
+                })
+                .collect(),
+        };
+        writer.write_serializable("available_skills", &skills)?;
+        Ok(())
     }
 }

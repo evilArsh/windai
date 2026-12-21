@@ -829,9 +829,9 @@ async fn a_disabled_model_stays_disabled_while_new_models_default_to_enabled() {
     let mut app = open(dirs.clone());
     let topic = app.create_topic("work", tmp.path()).await.unwrap();
     topic.set_models([chat("one")].into()).await.unwrap();
-    topic.disable_mod("two").await.unwrap();
+    topic.set_mod_enabled("two", false).await.unwrap();
     topic.set_models(BTreeSet::new()).await.unwrap();
-    topic.enable_mod("two").await.unwrap();
+    topic.set_mod_enabled("two", true).await.unwrap();
     assert!(enabled(&topic).await.is_empty());
     app.unload("two").await.unwrap();
     topic.set_models([chat("one")].into()).await.unwrap();
@@ -840,7 +840,7 @@ async fn a_disabled_model_stays_disabled_while_new_models_default_to_enabled() {
     app.rescan().await.unwrap();
     let topic = app.open_topic("work").await.unwrap();
     assert_eq!(enabled(&topic).await, [chat("one")].into());
-    topic.enable_mod("three").await.unwrap();
+    topic.set_mod_enabled("three", true).await.unwrap();
     assert_eq!(enabled(&topic).await, [chat("one"), chat("three")].into());
 
     let new = add_model(&dirs, "two");
@@ -929,9 +929,9 @@ async fn model_manages_a_mod_in_its_topic_and_observes_the_changes_on_the_next_c
         assert_eq!(message["role"], "tool");
         serde_json::from_str(message["content"].as_str().unwrap()).unwrap()
     }
+    let qualified = |host: &str, name: &str| format!("{host}_m__builtin_m_{host}_m_{name}");
     let tool = |host: &str, name: &str, params: Value| {
-        let full_name = format!("{host}_m__builtin_m_{host}_m_{name}");
-        call(name, &full_name, json!({"params":params}))
+        call(name, &qualified(host, name), json!({"params":params}))
     };
     client::get().unwrap();
     let tmp = TempDir::new().unwrap();
@@ -951,7 +951,8 @@ async fn model_manages_a_mod_in_its_topic_and_observes_the_changes_on_the_next_c
         tool("runtime", "environment", json!({})),
         tool("nodes", "identity", json!({})),
         tool("guide", "list", json!({})),
-        tool("guide", "read", json!({"id":"mods"})),
+        tool("guide", "read", json!("mods")),
+        tool("guide", "read_rule", json!({"source":"one","model":"chat"})),
         tool("topic", "inspect", json!({})),
     ];
     for entry in &initial {
@@ -962,6 +963,26 @@ async fn model_manages_a_mod_in_its_topic_and_observes_the_changes_on_the_next_c
                 .iter()
                 .any(|v| v["function"]["name"] == entry["function"]["name"])
         );
+    }
+    for (host, name) in [
+        ("guide", "read"),
+        ("guide", "read_mod"),
+        ("topic", "enable_mod"),
+        ("topic", "disable_mod"),
+        ("topic", "create_session"),
+        ("topic", "open_session"),
+        ("topic", "close_session"),
+        ("topic", "session_status"),
+    ] {
+        let full_name = qualified(host, name);
+        let definition = first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["function"]["name"] == full_name)
+            .unwrap();
+        let params = &definition["function"]["parameters"]["properties"]["params"];
+        assert_eq!(params["type"], "string", "{full_name}");
     }
     let prompt = first["messages"][0]["content"].as_str().unwrap();
     assert!(prompt.contains("<OsVersion>") && prompt.contains("<Architecture>"));
@@ -987,9 +1008,26 @@ async fn model_manages_a_mod_in_its_topic_and_observes_the_changes_on_the_next_c
         "files":{"mod.json":json!({"name":"library","version":"1","default_enabled":false}).to_string()},
         "revision":null
     });
-    reply(socket, vec![tool("guide", "install", draft)]).await;
+    let change = result(&second, "read_rule");
+    assert_eq!(change["source"], "one");
+    assert_eq!(change["model"], "chat");
+    reply(
+        socket,
+        vec![
+            tool(
+                "guide",
+                "preview_rule",
+                json!({"change":change,"body":{"temperature":0.8}}),
+            ),
+            tool("guide", "install", draft),
+        ],
+    )
+    .await;
 
     let (socket, third) = request(&listener, "private-provider-token").await;
+    let preview = result(&third, "preview_rule");
+    assert_eq!(preview["before"]["temperature"], 0.8);
+    assert_eq!(preview["after"]["temperature"], 0.2);
     assert_eq!(result(&third, "install")["id"], "library");
     assert!(
         !topic
@@ -1001,11 +1039,15 @@ async fn model_manages_a_mod_in_its_topic_and_observes_the_changes_on_the_next_c
     );
     reply(
         socket,
-        vec![tool("topic", "enable_mod", json!({"name":"library"}))],
+        vec![
+            tool("guide", "read_mod", json!("library")),
+            tool("topic", "enable_mod", json!("library")),
+        ],
     )
     .await;
 
-    let (socket, _) = request(&listener, "private-provider-token").await;
+    let (socket, fourth) = request(&listener, "private-provider-token").await;
+    assert_eq!(result(&fourth, "read_mod")["id"], "library");
     assert!(
         topic
             .snapshot()
@@ -1014,11 +1056,7 @@ async fn model_manages_a_mod_in_its_topic_and_observes_the_changes_on_the_next_c
             .enabled_mods
             .contains("library")
     );
-    reply(
-        socket,
-        vec![tool("topic", "disable_mod", json!({"name":"library"}))],
-    )
-    .await;
+    reply(socket, vec![tool("topic", "disable_mod", json!("library"))]).await;
 
     let (socket, last) = request(&listener, "private-provider-token").await;
     assert!(!last.to_string().contains("private-provider-token"));

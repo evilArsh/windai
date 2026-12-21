@@ -20,13 +20,13 @@ pub fn diagnostics(doc: &mut Document, catalog: &Catalog) {
     }
 }
 
-pub fn module(doc: &mut Document, name: &str, catalog: &Catalog, tab: usize) {
+pub fn module(doc: &mut Document, id: &str, catalog: &Catalog, tab: usize) {
     let snapshot = &catalog.snapshot;
-    let Some(module) = catalog.module(name) else {
+    let Some(module) = catalog.module(id) else {
         doc.raw("Mod unavailable", fg(RED));
         return;
     };
-    let models = snapshot.models.iter().filter(|m| m.id.source == name);
+    let models = snapshot.models.iter().filter(|m| m.id.source == id);
     match tab {
         0 => {
             doc.raw(

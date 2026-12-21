@@ -1,5 +1,5 @@
 use crate::catalog::{ProviderFile, is_provider_path};
-use module::{Error, ModFiles, ModId, ModInfo, ModuleStore, Result};
+use module::{Error, ModFiles, ModInfo, ModuleStore, Result};
 use rule::{EvalContext, Rule, RuleSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -7,14 +7,23 @@ use serde_json::Value;
 use std::fmt;
 use std::path::Path;
 
+/// Identify a model in an installed Mod
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModelKey {
+    /// Mod that provides the model
+    #[serde(deserialize_with = "module::deserialize_mod_name")]
+    pub source: String,
+    /// Model name within that Mod
+    pub model: String,
+}
+
 /// Propose a rule change for one model in a shared Mod
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModelRule {
-    /// Mod that provides the model
-    pub source: ModId,
-    /// Model name within that Mod
-    pub model: String,
+    #[serde(flatten)]
+    pub target: ModelKey,
     /// Replacement rule. Pass null to clear the rule. Omitting this field is invalid
     #[serde(deserialize_with = "Deserialize::deserialize")]
     #[schemars(schema_with = "nullable_rule")]
@@ -27,8 +36,7 @@ impl fmt::Debug for ModelRule {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ModelRule")
-            .field("source", &self.source)
-            .field("model", &self.model)
+            .field("target", &self.target)
             .field("revision", &self.revision)
             .finish_non_exhaustive()
     }
@@ -53,12 +61,11 @@ impl<'a> ModelEditor<'a> {
         Self { store }
     }
 
-    pub fn read_rule(&self, source: &ModId, model: &str) -> Result<ModelRule> {
-        let files = self.store.read_mod(source)?;
-        let (_, mut provider, index) = find_model(&files, model)?;
+    pub fn read_rule(&self, target: ModelKey) -> Result<ModelRule> {
+        let files = self.store.read_mod(&target.source)?;
+        let (_, mut provider, index) = find_model(&files, &target.model)?;
         Ok(ModelRule {
-            source: source.clone(),
-            model: model.to_owned(),
+            target,
             rule: provider.models[index].rule.take(),
             revision: files
                 .revision
@@ -67,7 +74,7 @@ impl<'a> ModelEditor<'a> {
     }
 
     fn read_current(&self, change: &ModelRule) -> Result<ModFiles> {
-        let files = self.store.read_mod(&change.source)?;
+        let files = self.store.read_mod(&change.target.source)?;
         if files.revision.as_ref() != Some(&change.revision) {
             return Err(Error::StaleRevision {
                 expected: change.revision.clone(),
@@ -78,10 +85,11 @@ impl<'a> ModelEditor<'a> {
     }
 
     fn candidate(&self, change: &ModelRule) -> Result<(ai::Model, RuleSet)> {
-        let (_, mut provider, index) = find_model(&self.read_current(change)?, &change.model)?;
+        let (_, mut provider, index) =
+            find_model(&self.read_current(change)?, &change.target.model)?;
         let mut spec = provider.models.swap_remove(index);
         spec.rule = change.rule.clone();
-        provider.build_model(&change.source, spec)
+        provider.build_model(&change.target.source, spec)
     }
 
     pub fn validate_rule(&self, change: &ModelRule) -> Result<()> {
@@ -103,7 +111,7 @@ impl<'a> ModelEditor<'a> {
 
     pub fn write_rule(&self, change: ModelRule) -> Result<ModInfo> {
         let mut files = self.read_current(&change)?;
-        let (path, mut provider, index) = find_model(&files, &change.model)?;
+        let (path, mut provider, index) = find_model(&files, &change.target.model)?;
         provider.models[index].rule = change.rule;
         files.files = [(path, serde_json::to_string_pretty(&provider)?)].into();
         self.store.update(files)

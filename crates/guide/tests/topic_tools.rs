@@ -60,12 +60,8 @@ async fn resource_pages_follow_each_topics_active_view() {
     .unwrap();
     let file = root.join("prompts/style.md");
     std::fs::write(&file, "style").unwrap();
-    let key = module::ResourceKey::new(
-        module::ModId::new("demo").unwrap(),
-        module_prompts::resource_type(),
-        "style.md",
-    )
-    .unwrap();
+    let demo = "demo";
+    let key = module::ResourceKey::new(demo, module_prompts::RESOURCE_TYPE, "style.md").unwrap();
     let mut registry = GuideRegistry::builtin(module_builtin::registry()).unwrap();
     registry
         .register_resource_page(key, "style", "Style guide", "Example")
@@ -77,12 +73,12 @@ async fn resource_pages_follow_each_topics_active_view() {
     let view = registry.view(&first.runtime().await.unwrap().resources);
     let hidden = registry.view(&other.runtime().await.unwrap().resources);
     assert!(view.read("style").is_err());
-    first.enable_mod("demo").await.unwrap();
+    first.set_mod_enabled(demo, true).await.unwrap();
     assert_eq!(view.index()["style"], "Style guide");
     assert!(hidden.read("style").is_err());
-    first.disable_mod("demo").await.unwrap();
+    first.set_mod_enabled(demo, false).await.unwrap();
     assert!(!view.index().contains_key("style"));
-    first.enable_mod("demo").await.unwrap();
+    first.set_mod_enabled(demo, true).await.unwrap();
     assert!(view.read("style").is_ok());
     std::fs::remove_file(file).unwrap();
     allocator.rescan().await.unwrap();

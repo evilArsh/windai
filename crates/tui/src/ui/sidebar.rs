@@ -195,9 +195,9 @@ impl Sidebar {
             .mods
             .iter()
             .map(|module| Item {
-                target: Target::Module(module.id.to_string()),
+                target: Target::Module(module.id.clone()),
                 prefix: Line::styled("◇ ", fg(MUTED)),
-                label: module.id.to_string(),
+                label: module.id.clone(),
                 suffix: format!("v{}", module.manifest.version),
             })
             .collect();

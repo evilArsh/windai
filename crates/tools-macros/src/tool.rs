@@ -42,7 +42,7 @@ impl Options {
     }
 }
 
-fn description(attrs: &[Attribute]) -> String {
+fn doc_comment(attrs: &[Attribute]) -> String {
     attrs
         .iter()
         .filter_map(|attr| {
@@ -89,7 +89,7 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream> {
     let description = options
         .description
         .map(|v| v.value())
-        .unwrap_or_else(|| description(&method.attrs));
+        .unwrap_or_else(|| doc_comment(&method.attrs));
     let timeout = options.timeout.map(|path| quote!(.with_timeout(#path)));
     let capabilities = options
         .capabilities
@@ -97,6 +97,7 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream> {
         .unwrap_or(quote!(__defaults));
 
     let mut params = None;
+    let mut param_description = None;
     let mut args = Vec::new();
     for arg in &mut sig.inputs {
         let FnArg::Typed(arg) = arg else { continue };
@@ -117,6 +118,11 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream> {
                     arg,
                     "expected one argument type, mark injected parameters with #[context]",
                 ));
+            }
+            let docs = doc_comment(&arg.attrs);
+            arg.attrs.retain(|attr| !attr.path().is_ident("doc"));
+            if !docs.is_empty() {
+                param_description = Some(quote!(.with_input_description(#docs)));
             }
             params = Some(ty);
             args.push(quote!(__args));
@@ -160,7 +166,7 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream> {
                 #description,
                 #capabilities,
                 |__host: &Self, #binding, __ctx| { #call },
-            ) #timeout
+            ) #param_description #timeout
         }
     })
 }

@@ -1,5 +1,5 @@
 use crate::snapshot::ResourceSnapshot;
-use crate::{ModId, ModPackage, ResourceKey, ResourceTypeId};
+use crate::{ModPackage, ResourceKey};
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -30,22 +30,22 @@ impl ResourceDescriptor {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, JsonSchema)]
 pub struct ResourceDiagnostic {
-    pub mod_id: ModId,
-    pub resource_type: ResourceTypeId,
+    pub mod_id: String,
+    pub resource_type: String,
     pub path: PathBuf,
     pub reason: String,
 }
 
 impl ResourceDiagnostic {
     pub fn new(
-        mod_id: ModId,
-        resource_type: ResourceTypeId,
+        mod_id: impl Into<String>,
+        resource_type: impl Into<String>,
         path: impl Into<PathBuf>,
         reason: impl Into<String>,
     ) -> Self {
         Self {
-            mod_id,
-            resource_type,
+            mod_id: mod_id.into(),
+            resource_type: resource_type.into(),
             path: path.into(),
             reason: reason.into(),
         }
@@ -53,7 +53,7 @@ impl ResourceDiagnostic {
 }
 
 pub trait ResourceProvider: Send + Sync {
-    fn resource_type(&self) -> ResourceTypeId;
+    fn resource_type(&self) -> &str;
     fn default_root(&self) -> &'static str;
     fn load(&self, package: &ModPackage) -> ResourceSnapshot;
 

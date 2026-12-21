@@ -3,9 +3,9 @@ use agent::error::CoreError;
 use agent::router::CatalogQuery;
 use agent::tools::SessionIdentity;
 use futures::StreamExt;
-use guide::{AgentTools, GuideRegistry, SessionKey, TopicTools};
-use module::{ModFiles, ModId};
-use module_models::ModelRule;
+use guide::{AgentTools, GuideRegistry, TopicTools};
+use module::ModFiles;
+use module_models::{ModelKey, ModelRule};
 use serde_json::{Value, json};
 use std::fs;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::Instant;
 use tools::{CallCtx, Extensions, ToolChunk, ToolError, ToolHost, ToolRequest, tool, tool_router};
-use topic::{Allocator, ModName, ModelKey, RuleExample};
+use topic::Allocator;
 use utils::dirs::AppDirs;
 
 async fn call(host: &dyn ToolHost, name: &str, arguments: Value) -> Result<Value, ToolError> {
@@ -49,15 +49,16 @@ async fn call(host: &dyn ToolHost, name: &str, arguments: Value) -> Result<Value
     Ok(value)
 }
 
-fn demo() -> ModName {
-    ModName {
-        name: "demo".into(),
+fn chat() -> ModelKey {
+    ModelKey {
+        source: "demo".into(),
+        model: "chat".into(),
     }
 }
 
 fn draft() -> ModFiles {
     ModFiles {
-        id: ModId::new(demo().name).unwrap(),
+        id: "demo".into(),
         revision: None,
         files: [
             (
@@ -74,13 +75,6 @@ fn draft() -> ModFiles {
             ),
         ]
         .into(),
-    }
-}
-
-fn chat() -> ModelKey {
-    ModelKey {
-        source: "demo".into(),
-        model: "chat".into(),
     }
 }
 
@@ -118,7 +112,7 @@ async fn application_hosts_survive_router_updates_but_are_not_saved_with_topics(
     assert!(catalog.hosts.iter().any(|name| name == "topic"));
 
     app.modules().install(draft()).await.unwrap();
-    topic.enable_mod("demo").await.unwrap();
+    topic.set_mod_enabled("demo", true).await.unwrap();
     let refreshed = session.router().await.unwrap();
     assert!(!Arc::ptr_eq(&initial, &refreshed));
     assert_eq!(refreshed.catalog(&query).tools.len(), 1);
@@ -166,10 +160,41 @@ async fn catalog_tools_report_failed_scans_without_exposing_the_input() {
     )
     .unwrap();
     let installed = modules.rescan().await.unwrap();
-    assert_eq!(installed[0].id.as_str(), "demo");
+    assert_eq!(installed[0].id, "demo");
     let issues = modules.diagnostics().unwrap();
-    assert_eq!(issues[0].resource_type.as_str(), "models");
+    assert_eq!(issues[0].resource_type, "models");
     assert!(!issues[0].reason.contains("private-malformed-data"));
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_targets_cannot_change_the_topics_selection() {
+    let tmp = TempDir::new().unwrap();
+    let mut app = Allocator::open(AppDirs::under(tmp.path()), Default::default()).unwrap();
+    app.modules().install(draft()).await.unwrap();
+    let topic = app.create_topic("work", tmp.path()).await.unwrap();
+    let scope = TopicTools(Arc::downgrade(&topic));
+    call(&scope, "enable_mod", json!("demo")).await.unwrap();
+    for (tool, args) in [
+        ("disable_mod", json!({"name":"demo"})),
+        ("disable_mod", json!("../demo")),
+        (
+            "set_model_enabled",
+            json!({"source":"demo","model":"chat","enabled":false,"extra":true}),
+        ),
+        (
+            "set_model_enabled",
+            json!({"source":"demo","name":"chat","enabled":false}),
+        ),
+    ] {
+        assert!(matches!(
+            call(&scope, tool, args).await,
+            Err(ToolError::Denied(_))
+        ));
+    }
+    let state = topic.snapshot().await.unwrap();
+    assert!(state.enabled_mods.contains("demo"));
+    assert!(matches!(state.models.as_slice(), [model] if model.enabled));
     app.shutdown().await;
 }
 
@@ -180,7 +205,7 @@ async fn installed_mods_notify_the_catalog_and_apply_only_to_enabled_topics() {
     let mut app = Allocator::open(dirs.clone(), Default::default()).unwrap();
     let first = app.create_topic("work", tmp.path()).await.unwrap();
     let second = app.create_topic("other", tmp.path()).await.unwrap();
-    let scope = TopicTools(first.downgrade());
+    let scope = TopicTools(Arc::downgrade(&first));
     let modules = app.modules();
     let mut changes = app.subscribe_catalog();
     let draft = draft();
@@ -198,11 +223,9 @@ async fn installed_mods_notify_the_catalog_and_apply_only_to_enabled_topics() {
     assert!(scope.inspect().await.unwrap().mods.is_empty());
     assert!(second.snapshot().await.unwrap().models.is_empty());
 
-    call(&scope, "enable_mod", json!({"name":"demo"}))
-        .await
-        .unwrap();
-    second.enable_mod("demo").await.unwrap();
-    let mut change = modules.read_mod(demo()).await.unwrap();
+    call(&scope, "enable_mod", json!("demo")).await.unwrap();
+    second.set_mod_enabled("demo", true).await.unwrap();
+    let mut change = modules.read_mod("demo".into()).await.unwrap();
     let file = "models/example.json";
     let mut provider: Value = serde_json::from_str(&change.files[file]).unwrap();
     provider["api_key"] = json!("test-private-key");
@@ -231,7 +254,7 @@ async fn installed_mods_notify_the_catalog_and_apply_only_to_enabled_topics() {
     assert!(!visible.to_string().contains("test-private-key"));
     assert!(
         modules
-            .read_mod(demo())
+            .read_mod("demo".into())
             .await
             .unwrap()
             .files
@@ -283,18 +306,27 @@ async fn installed_mods_notify_the_catalog_and_apply_only_to_enabled_topics() {
         )
         .await
         .unwrap();
-    scope.disable_mod(demo()).await.unwrap();
+    call(&scope, "disable_mod", json!("demo")).await.unwrap();
     assert!(dirs.mod_root("demo").join(file).exists());
     assert_eq!(modules.rescan().await.unwrap().len(), 1);
     assert!(first.snapshot().await.unwrap().models.is_empty());
     assert_eq!(second.snapshot().await.unwrap().models.len(), 2);
     app.close_topic("work").await.unwrap();
     let reopened = app.open_topic("work").await.unwrap();
+    assert!(call(&scope, "enable_mod", json!("demo")).await.is_err());
+    drop(first);
+    assert!(matches!(
+        scope.inspect().await,
+        Err(topic::TopicError::Closed)
+    ));
     assert!(reopened.snapshot().await.unwrap().models.is_empty());
-    TopicTools(reopened.downgrade())
-        .enable_mod(demo())
-        .await
-        .unwrap();
+    call(
+        &TopicTools(Arc::downgrade(&reopened)),
+        "enable_mod",
+        json!("demo"),
+    )
+    .await
+    .unwrap();
     let snapshot = reopened.snapshot().await.unwrap();
     assert!(
         snapshot
@@ -306,7 +338,7 @@ async fn installed_mods_notify_the_catalog_and_apply_only_to_enabled_topics() {
 }
 
 #[tokio::test]
-async fn rules_round_trip_between_typed_calls_tools_and_the_shared_provider() {
+async fn rules_round_trip_between_typed_calls_and_the_shared_provider() {
     let tmp = TempDir::new().unwrap();
     let dirs = AppDirs::under(tmp.path());
     let app = Allocator::open(dirs.clone(), Default::default()).unwrap();
@@ -319,10 +351,7 @@ async fn rules_round_trip_between_typed_calls_tools_and_the_shared_provider() {
     );
     modules.validate_rule(draft.clone()).await.unwrap();
     let preview = modules
-        .preview_rule(RuleExample {
-            change: draft.clone(),
-            body: json!({"temperature":0.2}),
-        })
+        .preview_rule(draft.clone(), json!({"temperature":0.2}))
         .await
         .unwrap();
     assert_eq!(preview.before["temperature"], 0.2);
@@ -360,56 +389,39 @@ async fn session_tools_stay_in_their_topic_and_cannot_close_the_caller() {
     let other = app.create_topic("other", tmp.path()).await.unwrap();
     first.create_session("primary").await.unwrap();
     other.create_session("private").await.unwrap();
-    let scope = TopicTools(first.downgrade());
-    let status = call(&scope, "create_session", json!({"id":"secondary"}))
+    let scope = TopicTools(Arc::downgrade(&first));
+    let status = call(&scope, "create_session", json!("secondary"))
         .await
         .unwrap();
     assert_eq!(status["open"], true);
     assert_eq!(status["busy"], false);
-    assert!(
-        scope
-            .create_session(SessionKey {
-                id: "secondary".into()
-            })
-            .await
-            .is_err()
-    );
+    assert!(scope.create_session("secondary".into()).await.is_err());
     let list = call(&scope, "sessions", json!({})).await.unwrap();
     assert_eq!(list.as_array().unwrap().len(), 2);
     assert!(!list.to_string().contains("private"));
-    for name in [
-        "open_session",
-        "session_status",
-        "session_history",
-        "close_session",
-    ] {
+    for id in ["private", "../other/private"] {
+        for name in ["open_session", "session_status", "close_session"] {
+            assert!(call(&scope, name, json!(id)).await.is_err(), "{name}");
+        }
         assert!(
-            call(&scope, name, json!({"id":"private"})).await.is_err(),
-            "{name}"
-        );
-        assert!(
-            call(&scope, name, json!({"id":"../other/private"}))
+            call(&scope, "session_history", json!({"id":id}))
                 .await
-                .is_err(),
-            "{name}"
+                .is_err()
         );
     }
     assert!(
-        call(&scope, "close_session", json!({"id":"primary"}))
+        call(&scope, "close_session", json!("primary"))
             .await
             .is_err()
     );
-    call(&scope, "close_session", json!({"id":"secondary"}))
+    call(&scope, "close_session", json!("secondary"))
         .await
         .unwrap();
     assert!(first.active_session("secondary").await.unwrap().is_none());
     assert!(first.active_session("primary").await.unwrap().is_some());
     assert!(other.active_session("private").await.unwrap().is_some());
-    let key = || SessionKey {
-        id: "secondary".into(),
-    };
-    assert!(!scope.session_status(key()).await.unwrap().open);
-    assert!(scope.open_session(key()).await.unwrap().open);
+    assert!(!scope.session_status("secondary".into()).await.unwrap().open);
+    assert!(scope.open_session("secondary".into()).await.unwrap().open);
     assert_eq!(
         call(&scope, "session_history", json!({"id":"secondary"}))
             .await

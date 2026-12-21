@@ -24,6 +24,7 @@ use chrono::NaiveTime;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use module::{Manifest, ModInfo};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -516,8 +517,8 @@ fn resource_sync_is_quiet_and_reload_reports_the_scan_result() {
             .snapshot
             .diagnostics
             .push(module::ResourceDiagnostic {
-                mod_id: module::ModId::new("demo").unwrap(),
-                resource_type: module::ResourceTypeId::new("manifest").unwrap(),
+                mod_id: "demo".to_owned(),
+                resource_type: "manifest".into(),
                 path: "demo/mod.json".into(),
                 reason: "bad manifest".into(),
             });
@@ -2125,7 +2126,6 @@ async fn mod_tabs_and_local_scroll_use_only_the_chosen_mod() {
     app.update(Update::Resources(
         Catalog {
             snapshot: topic.snapshot().await.unwrap(),
-            installed: Vec::new(),
         },
         Refresh::Sync,
     ));
@@ -2164,7 +2164,7 @@ async fn mod_tabs_and_local_scroll_use_only_the_chosen_mod() {
 #[test]
 fn mod_tabs_wrap_without_covering_the_content_or_losing_click_targets() {
     let mut app = App::default();
-    app.open(Dialog::Module("demo".into()));
+    app.open(Dialog::Module("demo".to_owned()));
     for (width, height) in [(20, 6), (28, 10), (40, 14), (48, 18), (80, 24)] {
         let frame = draw(&mut app, width, height);
         let popup = app.popup.as_ref().unwrap();
@@ -2191,15 +2191,23 @@ fn management_and_mod_tabs_toggle_the_right_resource_and_show_feedback_in_place(
         name: "chat".into(),
     };
     let catalog = |first: bool, second: bool| {
-        let mut catalog = Catalog {
-            installed: vec!["one".into(), "two".into()],
-            ..Catalog::default()
-        };
+        let mut catalog = Catalog::default();
         for source in ["one", "two"] {
+            let mod_id = source.to_owned();
+            catalog.snapshot.installed.push(ModInfo {
+                id: mod_id.clone(),
+                manifest: Manifest {
+                    name: mod_id.clone(),
+                    version: "1".into(),
+                    default_enabled: true,
+                    description: None,
+                },
+                root: source.into(),
+            });
             if source == "one" && !first {
                 continue;
             }
-            catalog.snapshot.enabled_mods.insert(source.into());
+            catalog.snapshot.enabled_mods.insert(mod_id);
             catalog.snapshot.models.push(ModelInfo {
                 provider: "test_host".into(),
                 unavailable_reason: None,
@@ -2230,12 +2238,12 @@ fn management_and_mod_tabs_toggle_the_right_resource_and_show_feedback_in_place(
     let action = key(&mut app, KeyCode::Enter);
     assert_eq!(
         action,
-        Action::Request(Request::SetEnabled(Resource::Mod("one".into()), false))
+        Action::Request(Request::SetEnabled(Resource::Mod("one".to_owned()), false))
     );
     assert!(app.notice.is_none());
     app.update(Update::Resources(
         catalog(false, true),
-        Refresh::Selection(Resource::Mod("one".into())),
+        Refresh::Selection(Resource::Mod("one".to_owned())),
     ));
     let frame = draw(&mut app, 98, 24);
     let popup = app.popup.as_ref().unwrap();
@@ -2244,11 +2252,11 @@ fn management_and_mod_tabs_toggle_the_right_resource_and_show_feedback_in_place(
     let area = popup.body;
     assert_eq!(
         mouse(&mut app, DOWN, area.x + 2, area.y),
-        Action::Request(Request::SetEnabled(Resource::Mod("one".into()), true))
+        Action::Request(Request::SetEnabled(Resource::Mod("one".to_owned()), true))
     );
     app.update(Update::Resources(
         catalog(true, true),
-        Refresh::Selection(Resource::Mod("one".into())),
+        Refresh::Selection(Resource::Mod("one".to_owned())),
     ));
     let frame = draw(&mut app, 98, 24);
     let popup = app.popup.as_ref().unwrap();
@@ -2275,7 +2283,7 @@ fn management_and_mod_tabs_toggle_the_right_resource_and_show_feedback_in_place(
     assert!(line(&frame, popup.body.y + 1).contains("○ two/chat"));
     assert!(line(&frame, popup.body.bottom() + 1).contains("Description two"));
     key(&mut app, KeyCode::Esc);
-    app.open(Dialog::Module("two".into()));
+    app.open(Dialog::Module("two".to_owned()));
     key(&mut app, KeyCode::Tab);
     let frame = draw(&mut app, 98, 24);
     let area = app.popup.as_ref().unwrap().body;

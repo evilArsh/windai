@@ -1,5 +1,5 @@
 use module::{ModPackage, ResourceStatus};
-use module_skills::{SkillCatalog, provider, resource_type};
+use module_skills::{RESOURCE_TYPE, SkillCatalog, provider};
 use std::fs;
 use tempfile::TempDir;
 
@@ -91,5 +91,5 @@ fn missing_root_is_absent_and_empty_root_is_loaded() {
     assert_eq!(load.status(), ResourceStatus::Loaded);
     assert!(load.revision().is_some());
     assert_eq!(load.descriptors().len(), 0);
-    assert_eq!(resource_type().as_str(), "skills");
+    assert_eq!(RESOURCE_TYPE, "skills");
 }

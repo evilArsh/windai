@@ -49,6 +49,13 @@ impl<S> ToolRoute<S> {
         }
     }
 
+    pub fn with_input_description(mut self, description: &str) -> Self {
+        if let Some(schema) = &mut self.tool.input {
+            schema.insert("description".into(), description.into());
+        }
+        self
+    }
+
     pub fn with_timeout(mut self, timeout: fn(&ToolRequest) -> Duration) -> Self {
         self.timeout = timeout;
         self

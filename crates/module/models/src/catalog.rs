@@ -1,7 +1,7 @@
 use ai::{AdapterType, Model};
 use module::{
     ActiveView, ModPackage, ResourceDescriptor, ResourceDiagnostic, ResourceKey, ResourceProvider,
-    ResourceSnapshot, ResourceTypeId,
+    ResourceSnapshot,
 };
 use rule::{Rule, RuleSet};
 use schemars::JsonSchema;
@@ -15,12 +15,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use utils::name::{is_model_name, is_name};
 
-const ROOT: &str = "models";
+pub const RESOURCE_TYPE: &str = "models";
+const ROOT: &str = RESOURCE_TYPE;
 
 #[derive(Clone, Debug, Default)]
 pub struct ModelCatalog {
     models: BTreeMap<String, Model>,
 }
+
+impl module::ResourceCatalog for ModelCatalog {}
 
 impl ModelCatalog {
     pub fn get(&self, name: &str) -> Option<&Model> {
@@ -40,25 +43,21 @@ impl ModelCatalog {
     }
 }
 
-pub fn resource_type() -> ResourceTypeId {
-    ResourceTypeId::new(ROOT).expect("models is a valid resource type")
-}
-
 pub fn provider() -> Arc<dyn ResourceProvider> {
     Arc::new(ModelsProvider)
 }
 
 pub fn iter(view: &ActiveView) -> impl Iterator<Item = &Model> {
     view.modules()
-        .filter_map(|(id, _)| view.catalog::<ModelCatalog>(id, &resource_type()))
+        .filter_map(|(id, _)| view.catalog::<ModelCatalog>(id, RESOURCE_TYPE))
         .flat_map(ModelCatalog::iter)
 }
 
 pub fn get<'a>(view: &'a ActiveView, key: &ResourceKey) -> Option<&'a Model> {
-    if key.resource_type != resource_type() {
+    if key.resource_type != RESOURCE_TYPE {
         return None;
     }
-    view.catalog::<ModelCatalog>(&key.mod_id, &resource_type())?
+    view.catalog::<ModelCatalog>(&key.mod_id, RESOURCE_TYPE)?
         .get(&key.local_id)
 }
 
@@ -132,7 +131,7 @@ pub fn provider_path(index: usize) -> String {
 impl ProviderFile {
     pub(crate) fn build_model(
         &self,
-        source: &module::ModId,
+        source: &str,
         spec: ProviderModel,
     ) -> module::Result<(Model, RuleSet)> {
         let name = spec.name;
@@ -176,8 +175,8 @@ impl ProviderFile {
 struct ModelsProvider;
 
 impl ResourceProvider for ModelsProvider {
-    fn resource_type(&self) -> ResourceTypeId {
-        resource_type()
+    fn resource_type(&self) -> &str {
+        RESOURCE_TYPE
     }
 
     fn default_root(&self) -> &'static str {
@@ -256,9 +255,8 @@ impl ResourceProvider for ModelsProvider {
         let descriptors = catalog
             .iter()
             .map(|model| {
-                let key =
-                    ResourceKey::new(package.id().clone(), resource_type(), model.name.clone())
-                        .expect("model names are non-empty");
+                let key = ResourceKey::new(package.id(), RESOURCE_TYPE, model.name.clone())
+                    .expect("model names are non-empty");
                 ResourceDescriptor::new(key, model.name.clone(), Some(model.description.clone()))
             })
             .collect();
@@ -319,5 +317,5 @@ fn diagnostic(
     path: impl Into<PathBuf>,
     reason: impl Into<String>,
 ) -> ResourceDiagnostic {
-    ResourceDiagnostic::new(package.id().clone(), resource_type(), path, reason)
+    ResourceDiagnostic::new(package.id(), RESOURCE_TYPE, path, reason)
 }
