@@ -23,7 +23,7 @@ impl Fragment {
                 writer.get_mut().truncate(offset);
                 log::error!(
                     "cannot serialize {kind} prompt for Mod {}",
-                    module.info().id
+                    module.package().name()
                 );
             }
         }

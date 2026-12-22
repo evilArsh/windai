@@ -1,12 +1,15 @@
-use crate::{Error, Manifest, ModInfo, Result};
+use crate::{Error, Manifest, Result};
+use schemars::JsonSchema;
+use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ModPackage {
-    root: PathBuf,
-    manifest: Manifest,
+    pub(crate) root: PathBuf,
+    pub(crate) manifest: Manifest,
 }
+
 impl ModPackage {
     pub fn open(path: &Path) -> Result<Option<Self>> {
         let root = fs::canonicalize(path).map_err(|source| Error::Io {
@@ -24,22 +27,19 @@ impl ModPackage {
         let manifest = Manifest::parse(&text)?;
         Ok(Some(Self { root, manifest }))
     }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
-    pub fn id(&self) -> &str {
+
+    pub fn name(&self) -> &str {
         &self.manifest.name
     }
+
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }
-    pub fn info(&self) -> ModInfo {
-        ModInfo {
-            id: self.id().to_owned(),
-            manifest: self.manifest.clone(),
-            root: self.root.clone(),
-        }
-    }
+
     pub fn resource_dir(&self, root: &str) -> PathBuf {
         let relative = Path::new(root);
         if relative.is_absolute()
@@ -51,10 +51,12 @@ impl ModPackage {
         }
         self.root.join(relative)
     }
+
     pub fn read_file(&self, relative: impl AsRef<Path>) -> Result<Vec<u8>> {
         let path = self.safe_path(relative.as_ref())?;
         fs::read(&path).map_err(|source| Error::Io { path, source })
     }
+
     pub fn safe_path(&self, relative: &Path) -> Result<PathBuf> {
         if relative.is_absolute()
             || relative

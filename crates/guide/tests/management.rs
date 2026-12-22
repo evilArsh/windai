@@ -58,7 +58,7 @@ fn chat() -> ModelKey {
 
 fn draft() -> ModFiles {
     ModFiles {
-        id: "demo".into(),
+        name: "demo".into(),
         revision: None,
         files: [
             (
@@ -160,8 +160,12 @@ async fn catalog_tools_report_failed_scans_without_exposing_the_input() {
     )
     .unwrap();
     let installed = modules.rescan().await.unwrap();
-    assert_eq!(installed[0].id, "demo");
+    assert_eq!(installed[0].name(), "demo");
     let issues = modules.diagnostics().unwrap();
+    assert_eq!(
+        serde_json::to_value(&issues[0]).unwrap()["mod_name"],
+        "demo"
+    );
     assert_eq!(issues[0].resource_type, "models");
     assert!(!issues[0].reason.contains("private-malformed-data"));
     app.shutdown().await;
@@ -210,7 +214,14 @@ async fn installed_mods_notify_the_catalog_and_apply_only_to_enabled_topics() {
     let mut changes = app.subscribe_catalog();
     let draft = draft();
     let preview = modules.preview_mod(draft.clone()).await.unwrap();
-    assert_eq!(preview.info.manifest.name, "demo");
+    assert_eq!(preview.manifest.name, "demo");
+    let report = serde_json::to_value(&preview).unwrap();
+    assert_eq!(report["manifest"]["name"], "demo");
+    assert_eq!(
+        report["target"],
+        json!(dirs.mods_root().canonicalize().unwrap().join("demo"))
+    );
+    assert!(report.get("info").is_none());
     assert!(!changes.has_changed().unwrap());
     assert!(app.list().is_empty());
     modules.install(draft).await.unwrap();
@@ -218,8 +229,8 @@ async fn installed_mods_notify_the_catalog_and_apply_only_to_enabled_topics() {
     changes.borrow_and_update();
     let installed = &first.snapshot().await.unwrap().installed;
     assert_eq!(installed.len(), 1);
-    assert_eq!(installed[0].id, preview.info.id);
-    assert_eq!(installed[0].manifest, preview.info.manifest);
+    assert_eq!(installed[0].root(), preview.target);
+    assert_eq!(installed[0].manifest(), &preview.manifest);
     assert!(scope.inspect().await.unwrap().mods.is_empty());
     assert!(second.snapshot().await.unwrap().models.is_empty());
 

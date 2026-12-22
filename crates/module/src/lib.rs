@@ -10,7 +10,7 @@ mod store;
 pub use edit::{ModFiles, ModPreview};
 pub use error::{Error, Result};
 pub use id::ResourceKey;
-pub use manifest::{MOD_MANIFEST, Manifest, ModInfo, deserialize_mod_name};
+pub use manifest::{MOD_MANIFEST, Manifest, deserialize_mod_name};
 pub use package::ModPackage;
 pub use provider::{ResourceDescriptor, ResourceDiagnostic, ResourceProvider, ResourceStatus};
 pub use registry::ResourceRegistry;

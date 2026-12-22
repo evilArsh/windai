@@ -195,10 +195,10 @@ impl Sidebar {
             .mods
             .iter()
             .map(|module| Item {
-                target: Target::Module(module.id.clone()),
+                target: Target::Module(module.name().to_owned()),
                 prefix: Line::styled("◇ ", fg(MUTED)),
-                label: module.id.clone(),
-                suffix: format!("v{}", module.manifest.version),
+                label: module.name().to_owned(),
+                suffix: format!("v{}", module.manifest().version),
             })
             .collect();
     }

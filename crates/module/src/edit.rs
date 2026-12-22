@@ -1,5 +1,6 @@
 use crate::{
-    Error, MOD_MANIFEST, ModInfo, ModPackage, ModuleStore, ResourceRegistry, ResourceStatus, Result,
+    Error, MOD_MANIFEST, Manifest, ModPackage, ModuleStore, ResourceRegistry, ResourceStatus,
+    Result,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,7 @@ use utils::name::{is_file_component, is_name};
 pub struct ModFiles {
     /// Must match the name in the manifest
     #[serde(deserialize_with = "crate::deserialize_mod_name")]
-    pub id: String,
+    pub name: String,
     /// UTF-8 text keyed by slash-separated paths relative to the Mod root
     pub files: BTreeMap<String, String>,
     /// Supply the revision returned by read_mod for updates. Omit it for installation
@@ -28,7 +29,7 @@ impl fmt::Debug for ModFiles {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ModFiles")
-            .field("id", &self.id)
+            .field("name", &self.name)
             .field("paths", &self.files.keys())
             .field("revision", &self.revision)
             .finish()
@@ -37,29 +38,28 @@ impl fmt::Debug for ModFiles {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, JsonSchema)]
 pub struct ModPreview {
-    pub info: ModInfo,
+    pub manifest: Manifest,
+    /// Final installation path, including when the Mod has not been installed yet.
+    pub target: PathBuf,
     pub files: Vec<String>,
     pub revision: String,
 }
 
 struct Staged {
     temp: TempDir,
-    target: PathBuf,
     candidate: PathBuf,
     expected_revision: Option<String>,
-    info: ModInfo,
-    files: Vec<String>,
-    revision: String,
+    preview: ModPreview,
 }
 
 impl ModuleStore {
-    pub fn read_mod(&self, id: &str) -> Result<ModFiles> {
+    pub fn read_mod(&self, name: &str) -> Result<ModFiles> {
         let _guard = self.lock_writer();
-        let root = self.installed_root(id)?;
+        let root = self.installed_root(name)?;
         let mut files = BTreeMap::new();
         let revision = scan(&root, Some((self.registry(), &mut files)))?;
         Ok(ModFiles {
-            id: id.to_owned(),
+            name: name.to_owned(),
             files,
             revision: Some(revision),
         })
@@ -67,15 +67,10 @@ impl ModuleStore {
 
     pub fn preview_mod(&self, files: &ModFiles) -> Result<ModPreview> {
         let _guard = self.lock_writer();
-        let staged = self.stage(files)?;
-        Ok(ModPreview {
-            info: staged.info,
-            files: staged.files,
-            revision: staged.revision,
-        })
+        Ok(self.stage(files)?.preview)
     }
 
-    pub fn install(&self, files: ModFiles) -> Result<ModInfo> {
+    pub fn install(&self, files: ModFiles) -> Result<ModPackage> {
         let _guard = self.lock_writer();
         if files.revision.is_some() {
             return Err(Error::InvalidEdit(
@@ -85,7 +80,7 @@ impl ModuleStore {
         self.publish_edit(&files)
     }
 
-    pub fn update(&self, files: ModFiles) -> Result<ModInfo> {
+    pub fn update(&self, files: ModFiles) -> Result<ModPackage> {
         let _guard = self.lock_writer();
         if files.revision.is_none() {
             return Err(Error::InvalidEdit(
@@ -95,21 +90,19 @@ impl ModuleStore {
         self.publish_edit(&files)
     }
 
-    fn publish_edit(&self, files: &ModFiles) -> Result<ModInfo> {
-        let staged = self.stage(files)?;
-        let info = staged.info.clone();
-        commit_staged(staged)?;
+    fn publish_edit(&self, files: &ModFiles) -> Result<ModPackage> {
+        let package = commit_staged(self.stage(files)?)?;
         let (modules, diagnostics) = self.discover_modules()?;
         self.publish(modules, diagnostics);
-        Ok(info)
+        Ok(package)
     }
 
-    fn installed_root(&self, id: &str) -> Result<PathBuf> {
+    fn installed_root(&self, name: &str) -> Result<PathBuf> {
         let root = self
             .snapshot()
-            .module(id)
-            .map(|module| module.info().root.clone())
-            .ok_or_else(|| Error::InvalidEdit(format!("unknown Mod {id}")))?;
+            .module(name)
+            .map(|module| module.package().root().to_owned())
+            .ok_or_else(|| Error::InvalidEdit(format!("unknown Mod {name}")))?;
         let mods_root = fs::canonicalize(self.dirs().mods_root()).map_err(|source| Error::Io {
             path: self.dirs().mods_root(),
             source,
@@ -133,17 +126,17 @@ impl ModuleStore {
             path: mods_root,
             source,
         })?;
-        let target = parent.join(&files.id);
+        let target = parent.join(&files.name);
         let temp = TempDir::new_in(&parent).map_err(|source| Error::Io {
             path: parent,
             source,
         })?;
         let candidate = temp.path().join("next");
         if let Some(expected) = &files.revision {
-            let root = self.installed_root(&files.id)?;
+            let root = self.installed_root(&files.name)?;
             if root != target {
                 return Err(Error::InvalidEdit(
-                    "installed path does not match Mod id".into(),
+                    "installed path does not match Mod name".into(),
                 ));
             }
             copy_tree(&root, &candidate, &paths)?;
@@ -154,7 +147,7 @@ impl ModuleStore {
         })? {
             return Err(Error::InvalidEdit(format!(
                 "Mod {} is already installed",
-                files.id
+                files.name
             )));
         }
         let mut written = Vec::new();
@@ -185,10 +178,10 @@ impl ModuleStore {
         }
         let package = ModPackage::open(&candidate)?
             .ok_or_else(|| Error::Manifest(format!("candidate is missing {MOD_MANIFEST}")))?;
-        if package.id() != files.id {
+        if package.name() != files.name {
             return Err(Error::Manifest(format!(
-                "candidate manifest name does not match Mod id {}",
-                files.id
+                "candidate manifest name does not match requested name {}",
+                files.name
             )));
         }
         for provider in self.registry().iter() {
@@ -198,16 +191,16 @@ impl ModuleStore {
             }
         }
         let revision = scan(&candidate, None)?;
-        let mut info = package.info();
-        info.root = target.clone();
         Ok(Staged {
             temp,
-            target,
             candidate,
             expected_revision: files.revision.clone(),
-            info,
-            files: written,
-            revision,
+            preview: ModPreview {
+                manifest: package.manifest,
+                target,
+                files: written,
+                revision,
+            },
         })
     }
 }
@@ -216,7 +209,7 @@ fn edit_paths<'a>(
     files: &'a ModFiles,
     registry: &ResourceRegistry,
 ) -> Result<BTreeMap<String, &'a str>> {
-    if !is_name(&files.id) {
+    if !is_name(&files.name) {
         return Err(Error::InvalidModName);
     }
     if files.files.is_empty() {
@@ -357,21 +350,30 @@ fn check_revision(root: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
-fn commit_staged(staged: Staged) -> Result<()> {
+fn commit_staged(staged: Staged) -> Result<ModPackage> {
+    let ModPreview {
+        manifest,
+        target,
+        files,
+        ..
+    } = staged.preview;
     let backup = staged.temp.path().join("original");
     if let Some(expected) = &staged.expected_revision {
-        check_revision(&staged.target, expected)?;
-        if staged.files.is_empty() {
-            return Ok(());
+        check_revision(&target, expected)?;
+        if files.is_empty() {
+            return Ok(ModPackage {
+                root: target,
+                manifest,
+            });
         }
-        fs::rename(&staged.target, &backup).map_err(|source| Error::Io {
-            path: staged.target.clone(),
+        fs::rename(&target, &backup).map_err(|source| Error::Io {
+            path: target.clone(),
             source,
         })?;
     }
-    if let Err(source) = fs::rename(&staged.candidate, &staged.target) {
+    if let Err(source) = fs::rename(&staged.candidate, &target) {
         if staged.expected_revision.is_some()
-            && let Err(restore) = fs::rename(&backup, &staged.target)
+            && let Err(restore) = fs::rename(&backup, &target)
         {
             let _ = staged.temp.keep();
             return Err(Error::Io {
@@ -380,9 +382,12 @@ fn commit_staged(staged: Staged) -> Result<()> {
             });
         }
         return Err(Error::Io {
-            path: staged.target,
+            path: target,
             source,
         });
     }
-    Ok(())
+    Ok(ModPackage {
+        root: target,
+        manifest,
+    })
 }

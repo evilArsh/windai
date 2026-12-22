@@ -326,8 +326,8 @@ async fn module_updates_preserve_topic_selection_across_restarts() {
     let topic = app.create_topic("work", tmp.path()).await.expect("create");
     let root = dirs.mod_root("alpha");
     install(&root, "alpha");
-    let info = app.load(&root).await.expect("load");
-    assert_eq!(app.list()[0].manifest.name.as_str(), "alpha");
+    let package = app.load(&root).await.expect("load");
+    assert_eq!(app.list()[0].name(), "alpha");
     let handle = topic.open_session("draft").await.expect("session");
     input(&handle, "first").await;
     let first = handle.snapshot().await.expect("initial");
@@ -337,7 +337,10 @@ async fn module_updates_preserve_topic_selection_across_restarts() {
             .to_text()
             .contains("alpha")
     );
-    topic.set_mod_enabled(info.id, true).await.expect("enable");
+    topic
+        .set_mod_enabled(package.name(), true)
+        .await
+        .expect("enable");
     app.unload("alpha").await.expect("unload");
     assert!(app.list().is_empty());
     app.close_topic("work").await.expect("close");
@@ -520,14 +523,14 @@ async fn mod_snapshot_only_includes_visible_metadata_and_refreshes_after_rescan(
     let snapshot = topic.snapshot().await.unwrap();
     assert_eq!(snapshot.work_directory, tmp.path().canonicalize().unwrap());
     assert_eq!(snapshot.mods.len(), 1);
-    let resources = &snapshot.mods[0];
-    assert_eq!(resources.manifest.version, "2");
-    assert_eq!(resources.manifest.description.as_deref(), Some("A mod"));
+    let package = &snapshot.mods[0];
+    assert_eq!(package.manifest().version, "2");
+    assert_eq!(package.manifest().description.as_deref(), Some("A mod"));
     assert!(
         snapshot
             .resources
             .iter()
-            .any(|r| r.key.mod_id == "demo" && r.name == "inspect")
+            .any(|r| r.key.mod_name == "demo" && r.name == "inspect")
     );
     assert!(snapshot.resources.iter().any(|r| r.name == "one.md"));
     assert!(
@@ -536,15 +539,12 @@ async fn mod_snapshot_only_includes_visible_metadata_and_refreshes_after_rescan(
             .iter()
             .any(|r| r.description.as_deref() == Some("service"))
     );
-    assert_eq!(
-        snapshot.models[0].id.source,
-        resources.manifest.name.as_str()
-    );
-    assert!(
-        !serde_json::to_string(&snapshot)
-            .unwrap()
-            .contains("PRIVATE-")
-    );
+    assert_eq!(snapshot.models[0].id.source, package.name());
+    let output = serde_json::to_value(&snapshot).unwrap();
+    assert_eq!(output["installed"][0]["manifest"]["name"], "demo");
+    assert_eq!(output["mods"][0], output["installed"][0]);
+    assert_eq!(output["resources"][0]["key"]["mod_name"], "demo");
+    assert!(!output.to_string().contains("PRIVATE-"));
     fs::write(root.join("prompts").join("two.md"), "second").unwrap();
     app.rescan().await.unwrap();
     assert_eq!(

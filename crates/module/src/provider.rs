@@ -30,7 +30,7 @@ impl ResourceDescriptor {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, JsonSchema)]
 pub struct ResourceDiagnostic {
-    pub mod_id: String,
+    pub mod_name: String,
     pub resource_type: String,
     pub path: PathBuf,
     pub reason: String,
@@ -38,13 +38,13 @@ pub struct ResourceDiagnostic {
 
 impl ResourceDiagnostic {
     pub fn new(
-        mod_id: impl Into<String>,
+        mod_name: impl Into<String>,
         resource_type: impl Into<String>,
         path: impl Into<PathBuf>,
         reason: impl Into<String>,
     ) -> Self {
         Self {
-            mod_id: mod_id.into(),
+            mod_name: mod_name.into(),
             resource_type: resource_type.into(),
             path: path.into(),
             reason: reason.into(),

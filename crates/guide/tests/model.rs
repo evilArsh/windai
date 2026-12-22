@@ -1004,7 +1004,7 @@ async fn model_manages_a_mod_in_its_topic_and_observes_the_changes_on_the_next_c
     assert_eq!(result(&second, "environment")["TopicId"], "work");
     assert_eq!(result(&second, "inspect")["enabled_mods"], json!(["one"]));
     let draft = json!({
-        "id":"library",
+        "name":"library",
         "files":{"mod.json":json!({"name":"library","version":"1","default_enabled":false}).to_string()},
         "revision":null
     });
@@ -1028,7 +1028,9 @@ async fn model_manages_a_mod_in_its_topic_and_observes_the_changes_on_the_next_c
     let preview = result(&third, "preview_rule");
     assert_eq!(preview["before"]["temperature"], 0.8);
     assert_eq!(preview["after"]["temperature"], 0.2);
-    assert_eq!(result(&third, "install")["id"], "library");
+    let installed = result(&third, "install");
+    assert_eq!(installed["manifest"]["name"], "library");
+    assert!(installed.get("id").is_none());
     assert!(
         !topic
             .snapshot()
@@ -1047,7 +1049,9 @@ async fn model_manages_a_mod_in_its_topic_and_observes_the_changes_on_the_next_c
     .await;
 
     let (socket, fourth) = request(&listener, "private-provider-token").await;
-    assert_eq!(result(&fourth, "read_mod")["id"], "library");
+    let files = result(&fourth, "read_mod");
+    assert_eq!(files["name"], "library");
+    assert!(files.get("id").is_none());
     assert!(
         topic
             .snapshot()

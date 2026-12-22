@@ -144,7 +144,7 @@ impl Popup {
                 items.get(self.visible.get(i)?.index)?.id.clone(),
             )),
             Dialog::Manage => {
-                let item = Resource::Mod(catalog.snapshot.installed.get(i)?.id.clone());
+                let item = Resource::Mod(catalog.snapshot.installed.get(i)?.name().to_owned());
                 let enabled = !catalog.selected(&item);
                 Some(Request::SetEnabled(item, enabled))
             }

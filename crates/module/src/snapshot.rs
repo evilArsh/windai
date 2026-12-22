@@ -1,4 +1,4 @@
-use crate::{ModInfo, ResourceDescriptor, ResourceDiagnostic, ResourceStatus};
+use crate::{ModPackage, ResourceDescriptor, ResourceDiagnostic, ResourceStatus};
 use quick_xml::{SeError, Writer};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,17 +79,17 @@ impl ResourceSnapshot {
 
 #[derive(Clone)]
 pub struct ModSnapshot {
-    info: ModInfo,
+    package: ModPackage,
     resources: BTreeMap<String, ResourceSnapshot>,
 }
 
 impl ModSnapshot {
-    pub fn new(info: ModInfo, resources: BTreeMap<String, ResourceSnapshot>) -> Self {
-        Self { info, resources }
+    pub fn new(package: ModPackage, resources: BTreeMap<String, ResourceSnapshot>) -> Self {
+        Self { package, resources }
     }
 
-    pub fn info(&self) -> &ModInfo {
-        &self.info
+    pub fn package(&self) -> &ModPackage {
+        &self.package
     }
 
     pub fn catalogs(&self) -> impl Iterator<Item = (&str, &dyn ResourceCatalog)> {
@@ -103,11 +103,11 @@ impl ModSnapshot {
     }
 
     fn changed_since(&self, old: &Self) -> bool {
-        self.info != old.info
+        self.package != old.package
             || self.resources.len() != old.resources.len()
             || self.resources.iter().zip(&old.resources).any(
-                |((id, current), (old_id, previous))| {
-                    id != old_id
+                |((kind, current), (old_kind, previous))| {
+                    kind != old_kind
                         || current.status != previous.status
                         || current.revision != previous.revision
                         || current.descriptors != previous.descriptors
@@ -158,9 +158,9 @@ impl ModuleSnapshot {
             .flat_map(|resource| resource.descriptors.iter())
     }
 
-    pub fn status(&self, mod_id: &str, resource_type: &str) -> Option<ResourceStatus> {
+    pub fn status(&self, mod_name: &str, resource_type: &str) -> Option<ResourceStatus> {
         self.modules
-            .get(mod_id)
+            .get(mod_name)
             .and_then(|module| module.resource(resource_type))
             .map(ResourceSnapshot::status)
     }
@@ -176,8 +176,8 @@ impl ModuleSnapshot {
         }
     }
 
-    pub fn module(&self, id: &str) -> Option<&ModSnapshot> {
-        self.modules.get(id)
+    pub fn module(&self, name: &str) -> Option<&ModSnapshot> {
+        self.modules.get(name)
     }
 
     /// Providers signal changes to opaque catalog contents through the resource revision
@@ -185,12 +185,12 @@ impl ModuleSnapshot {
         let removed = previous
             .modules
             .keys()
-            .filter(|id| !self.modules.contains_key(*id));
-        let updated = self.modules().filter_map(|(id, module)| {
+            .filter(|name| !self.modules.contains_key(*name));
+        let updated = self.modules().filter_map(|(name, module)| {
             previous
-                .module(id)
+                .module(name)
                 .is_none_or(|old| module.changed_since(old))
-                .then_some(id)
+                .then_some(name)
         });
         removed.chain(updated).cloned().collect()
     }
@@ -202,11 +202,11 @@ pub struct ActiveView {
 }
 
 impl ActiveView {
-    pub fn module(&self, id: &str) -> Option<&ModSnapshot> {
-        if !self.selected.contains(id) {
+    pub fn module(&self, name: &str) -> Option<&ModSnapshot> {
+        if !self.selected.contains(name) {
             return None;
         }
-        self.modules.get(id)
+        self.modules.get(name)
     }
 
     pub fn selected(&self) -> &BTreeSet<String> {
@@ -216,7 +216,7 @@ impl ActiveView {
     pub fn modules(&self) -> impl Iterator<Item = (&String, &ModSnapshot)> {
         self.selected
             .iter()
-            .filter_map(|id| self.modules.get(id).map(|module| (id, module)))
+            .filter_map(|name| self.modules.get(name).map(|module| (name, module)))
     }
 
     pub fn descriptors(&self) -> impl Iterator<Item = &ResourceDescriptor> {
@@ -225,13 +225,15 @@ impl ActiveView {
             .flat_map(|resource| resource.descriptors.iter())
     }
 
-    pub fn status(&self, mod_id: &str, resource_type: &str) -> Option<ResourceStatus> {
-        self.module(mod_id)?
+    pub fn status(&self, mod_name: &str, resource_type: &str) -> Option<ResourceStatus> {
+        self.module(mod_name)?
             .resource(resource_type)
             .map(ResourceSnapshot::status)
     }
 
-    pub fn catalog<T: Any>(&self, mod_id: &str, resource_type: &str) -> Option<&T> {
-        self.module(mod_id)?.resource(resource_type)?.catalog::<T>()
+    pub fn catalog<T: Any>(&self, mod_name: &str, resource_type: &str) -> Option<&T> {
+        self.module(mod_name)?
+            .resource(resource_type)?
+            .catalog::<T>()
     }
 }

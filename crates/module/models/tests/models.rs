@@ -33,7 +33,11 @@ fn setup(provider_json: &str) -> (TempDir, ModuleStore) {
 }
 
 fn active(store: &ModuleStore) -> ActiveView {
-    let selected = store.list().into_iter().map(|item| item.id).collect();
+    let selected = store
+        .snapshot()
+        .modules()
+        .map(|(name, _)| name.clone())
+        .collect();
     store.snapshot().active(&selected)
 }
 
@@ -65,9 +69,9 @@ fn invalid_provider_and_duplicate_model_are_failed_slots() {
           "models":[{"name":"chat"},{"name":"chat"}]
         }"#,
     );
-    let info = store.list().into_iter().next().unwrap();
+    let package = store.list().into_iter().next().unwrap();
     assert_eq!(
-        store.snapshot().status(&info.id, "models"),
+        store.snapshot().status(package.name(), "models"),
         Some(ResourceStatus::Failed)
     );
     assert!(
@@ -79,9 +83,9 @@ fn invalid_provider_and_duplicate_model_are_failed_slots() {
     );
 
     let (_temp, store) = setup("{ invalid json");
-    let info = store.list().into_iter().next().unwrap();
+    let package = store.list().into_iter().next().unwrap();
     assert_eq!(
-        store.snapshot().status(&info.id, "models"),
+        store.snapshot().status(package.name(), "models"),
         Some(ResourceStatus::Failed)
     );
 }
@@ -217,8 +221,8 @@ fn preview_uses_candidate_context_and_writes_only_the_target() {
         result.after["x"],
         serde_json::to_string(edit.rule.as_ref().unwrap().operations()).unwrap()
     );
-    let info = editor.write_rule(edit).unwrap();
-    let saved = store.read_mod(&info.id).unwrap();
+    let package = editor.write_rule(edit).unwrap();
+    let saved = store.read_mod(package.name()).unwrap();
     let file: serde_json::Value =
         serde_json::from_str(&saved.files["models/provider.json"]).unwrap();
     assert_eq!(file["models"][0]["context_window"], 8192);

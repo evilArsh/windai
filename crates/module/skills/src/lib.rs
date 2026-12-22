@@ -25,12 +25,12 @@ pub fn provider() -> Arc<dyn ResourceProvider> {
 
 pub fn iter(view: &ActiveView) -> impl Iterator<Item = &Skill> {
     view.modules()
-        .filter_map(|(id, _)| view.catalog::<SkillCatalog>(id, RESOURCE_TYPE))
+        .filter_map(|(name, _)| view.catalog::<SkillCatalog>(name, RESOURCE_TYPE))
         .flat_map(SkillCatalog::iter)
 }
 
 pub fn get<'a>(view: &'a ActiveView, key: &ResourceKey) -> Option<&'a Skill> {
-    view.catalog::<SkillCatalog>(&key.mod_id, &key.resource_type)
+    view.catalog::<SkillCatalog>(&key.mod_name, &key.resource_type)
         .and_then(|catalog| catalog.get(&key.local_id))
 }
 
@@ -102,7 +102,7 @@ fn diagnostic(
     path: impl Into<PathBuf>,
     reason: impl Into<String>,
 ) -> ResourceDiagnostic {
-    ResourceDiagnostic::new(package.id(), RESOURCE_TYPE, path, reason)
+    ResourceDiagnostic::new(package.name(), RESOURCE_TYPE, path, reason)
 }
 
 struct ScanError {
@@ -150,7 +150,7 @@ fn walk(
                 .unwrap_or(&skill_file)
                 .to_path_buf();
             let key =
-                ResourceKey::new(package.id(), RESOURCE_TYPE, name.clone()).map_err(|error| {
+                ResourceKey::new(package.name(), RESOURCE_TYPE, name.clone()).map_err(|error| {
                     ScanError {
                         path: skill_file.clone(),
                         reason: error.to_string(),

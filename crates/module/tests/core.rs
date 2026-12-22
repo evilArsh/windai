@@ -1,7 +1,6 @@
 use module::{
-    Manifest, ModInfo, ModPackage, ModSnapshot, ModuleSnapshot, ResourceDescriptor,
-    ResourceDiagnostic, ResourceKey, ResourceProvider, ResourceRegistry, ResourceSnapshot,
-    ResourceStatus,
+    Manifest, ModPackage, ModSnapshot, ModuleSnapshot, ResourceDescriptor, ResourceDiagnostic,
+    ResourceKey, ResourceProvider, ResourceRegistry, ResourceSnapshot, ResourceStatus,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -59,7 +58,7 @@ fn package_and_safe_root() {
     .unwrap();
     let p = ModPackage::open(d.path()).unwrap().unwrap();
     let root = d.path().canonicalize().unwrap();
-    assert_eq!(p.id(), &p.manifest().name);
+    assert_eq!(p.name(), "demo");
     assert_eq!(p.resource_dir("models"), root.join("models"));
     assert_eq!(p.resource_dir("../outside"), root);
     assert_eq!(p.resource_dir("/outside"), root);
@@ -143,22 +142,23 @@ impl module::ResourceCatalog for TestCatalog {}
 
 #[test]
 fn active_view_filters_slots_and_downcasts_catalogs() {
-    let mod_id = "demo".to_owned();
+    let mod_name = "demo".to_owned();
     let kind = "skills";
-    let key = ResourceKey::new(mod_id.clone(), kind, "one").unwrap();
+    let key = ResourceKey::new(mod_name.clone(), kind, "one").unwrap();
     let descriptor = ResourceDescriptor::new(key, "One", None);
     let diagnostic = ResourceDiagnostic::new(
-        mod_id.clone(),
+        mod_name.clone(),
         "models",
         "models/catalog.json",
         "invalid catalog",
     );
-    let info = ModInfo {
-        id: mod_id.clone(),
-        manifest: Manifest::parse(r#"{"name":"demo","version":"1","default_enabled":true}"#)
-            .unwrap(),
-        root: tempdir().unwrap().path().to_path_buf(),
-    };
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join(module::MOD_MANIFEST),
+        r#"{"name":"demo","version":"1","default_enabled":true}"#,
+    )
+    .unwrap();
+    let package = ModPackage::open(dir.path()).unwrap().unwrap();
     let mut resources = BTreeMap::new();
     resources.insert(
         kind.to_owned(),
@@ -175,26 +175,26 @@ fn active_view_filters_slots_and_downcasts_catalogs() {
     let absent_kind = "prompts";
     resources.insert(absent_kind.to_owned(), ResourceSnapshot::absent());
     let mut modules = BTreeMap::new();
-    modules.insert(mod_id.clone(), ModSnapshot::new(info, resources));
+    modules.insert(mod_name.clone(), ModSnapshot::new(package, resources));
     let snapshot = ModuleSnapshot::new(modules, vec![diagnostic]);
 
     let mut selected = BTreeSet::new();
-    selected.insert(mod_id.clone());
+    selected.insert(mod_name.clone());
     let active = snapshot.active(&selected);
     assert!(std::ptr::eq(
-        snapshot.module(&mod_id).unwrap(),
-        active.module(&mod_id).unwrap()
+        snapshot.module(&mod_name).unwrap(),
+        active.module(&mod_name).unwrap()
     ));
-    assert!(active.catalog::<TestCatalog>(&mod_id, kind).is_some());
-    assert!(active.catalog::<String>(&mod_id, kind).is_none());
+    assert!(active.catalog::<TestCatalog>(&mod_name, kind).is_some());
+    assert!(active.catalog::<String>(&mod_name, kind).is_none());
     assert_eq!(
-        active.status(&mod_id, "models"),
+        active.status(&mod_name, "models"),
         Some(ResourceStatus::Failed)
     );
-    assert!(active.catalog::<TestCatalog>(&mod_id, "models").is_none());
+    assert!(active.catalog::<TestCatalog>(&mod_name, "models").is_none());
     assert!(
         active
-            .catalog::<TestCatalog>(&mod_id, absent_kind)
+            .catalog::<TestCatalog>(&mod_name, absent_kind)
             .is_none()
     );
     assert_eq!(active.descriptors().count(), 1);
@@ -202,9 +202,9 @@ fn active_view_filters_slots_and_downcasts_catalogs() {
 
     selected.clear();
     let empty = snapshot.active(&selected);
-    assert!(empty.module(&mod_id).is_none());
-    assert!(active.module(&mod_id).is_some());
-    assert!(empty.catalog::<TestCatalog>(&mod_id, kind).is_none());
+    assert!(empty.module(&mod_name).is_none());
+    assert!(active.module(&mod_name).is_some());
+    assert!(empty.catalog::<TestCatalog>(&mod_name, kind).is_none());
     assert_eq!(snapshot.modules().count(), 1);
 }
 
@@ -229,7 +229,7 @@ impl ResourceProvider for DirectoryProvider {
         }
         if root.join("invalid").exists() {
             return ResourceSnapshot::failed(vec![ResourceDiagnostic::new(
-                package.id(),
+                package.name(),
                 self.kind,
                 root.join("invalid"),
                 "invalid resource",
@@ -308,11 +308,17 @@ fn store_isolates_provider_failures_and_publishes_immutable_rescans() {
     let before = store.snapshot();
     let loaded = store.load(&external).unwrap();
     let after = store.snapshot();
-    assert_eq!(loaded.id, "external");
-    assert_eq!(after.changed_modules(&before), [loaded.id.clone()].into());
+    assert_eq!(loaded.name(), "external");
+    assert_eq!(
+        after.changed_modules(&before),
+        [loaded.name().to_owned()].into()
+    );
     assert_eq!(store.list().len(), 2);
-    store.unload(&loaded.id).unwrap();
-    assert_eq!(store.snapshot().changed_modules(&after), [loaded.id].into());
+    store.unload(loaded.name()).unwrap();
+    assert_eq!(
+        store.snapshot().changed_modules(&after),
+        [loaded.name().to_owned()].into()
+    );
     assert_eq!(store.list().len(), 1);
 }
 
@@ -334,7 +340,7 @@ fn store_skips_invalid_manifest_and_continues_discovery() {
     let store =
         module::ModuleStore::open(AppDirs::under(temp.path()), ResourceRegistry::new()).unwrap();
     assert_eq!(store.list().len(), 1);
-    assert_eq!(store.list()[0].id, "valid");
+    assert_eq!(store.list()[0].name(), "valid");
     assert_eq!(store.diagnostics().len(), 1);
     assert_eq!(store.diagnostics()[0].resource_type, "manifest");
     assert!(store.diagnostics()[0].reason.contains("invalid manifest"));
@@ -352,7 +358,7 @@ fn store_skips_invalid_manifest_and_continues_discovery() {
 }
 
 #[test]
-fn store_retains_first_duplicate_mod_id_and_reports_the_other() {
+fn store_retains_first_duplicate_mod_name_and_reports_the_other() {
     let temp = tempdir().unwrap();
     let first = temp.path().join("mods").join("a");
     let duplicate = temp.path().join("mods").join("b");
@@ -370,9 +376,10 @@ fn store_retains_first_duplicate_mod_id_and_reports_the_other() {
         module::ModuleStore::open(AppDirs::under(temp.path()), ResourceRegistry::new()).unwrap();
     let list = store.list();
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0].root, first.canonicalize().unwrap());
+    assert_eq!(list[0].name(), "same");
+    assert_eq!(list[0].root(), first.canonicalize().unwrap());
     assert_eq!(store.diagnostics().len(), 1);
-    assert_eq!(store.diagnostics()[0].mod_id, "same");
+    assert_eq!(store.diagnostics()[0].mod_name, "same");
     assert_eq!(
         store.diagnostics()[0].path,
         duplicate.canonicalize().unwrap().join("mod.json")

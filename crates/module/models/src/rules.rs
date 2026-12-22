@@ -1,5 +1,5 @@
 use crate::catalog::{ProviderFile, is_provider_path};
-use module::{Error, ModFiles, ModInfo, ModuleStore, Result};
+use module::{Error, ModFiles, ModPackage, ModuleStore, Result};
 use rule::{EvalContext, Rule, RuleSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -109,7 +109,7 @@ impl<'a> ModelEditor<'a> {
         })
     }
 
-    pub fn write_rule(&self, change: ModelRule) -> Result<ModInfo> {
+    pub fn write_rule(&self, change: ModelRule) -> Result<ModPackage> {
         let mut files = self.read_current(&change)?;
         let (path, mut provider, index) = find_model(&files, &change.target.model)?;
         provider.models[index].rule = change.rule;

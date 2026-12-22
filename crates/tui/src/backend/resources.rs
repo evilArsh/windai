@@ -1,7 +1,7 @@
 use super::{Backend, Refresh, Update};
 use crate::ui::Reason;
 use agent::context::ModelId;
-use module::{ModInfo, ResourceDescriptor};
+use module::{ModPackage, ResourceDescriptor};
 use topic::{Result, TopicSnapshot};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -16,7 +16,7 @@ pub struct Catalog {
 }
 
 pub struct ModResources<'a> {
-    pub info: &'a ModInfo,
+    pub package: &'a ModPackage,
     pub resources: Vec<&'a ResourceDescriptor>,
 }
 
@@ -25,15 +25,15 @@ impl Catalog {
         Reason::selected(&self.snapshot.config).unwrap_or_default()
     }
 
-    pub fn module(&self, id: &str) -> Option<ModResources<'_>> {
-        let info = self.snapshot.mods.iter().find(|m| m.id == id)?;
+    pub fn module(&self, name: &str) -> Option<ModResources<'_>> {
+        let package = self.snapshot.mods.iter().find(|m| m.name() == name)?;
         let resources = self
             .snapshot
             .resources
             .iter()
-            .filter(|r| r.key.mod_id == id)
+            .filter(|r| r.key.mod_name == name)
             .collect();
-        Some(ModResources { info, resources })
+        Some(ModResources { package, resources })
     }
 
     pub fn usable_llms(&self) -> usize {
@@ -60,14 +60,14 @@ impl Catalog {
                 .iter()
                 .filter(|m| m.adapter.is_llm() && m.enabled && m.available)
                 .all(|m| match item {
-                    Resource::Mod(id) => m.id.source == id.as_str(),
+                    Resource::Mod(name) => m.id.source == name.as_str(),
                     Resource::Model(id) => &m.id == id,
                 })
     }
 
     pub fn selected(&self, item: &Resource) -> bool {
         match item {
-            Resource::Mod(id) => self.snapshot.enabled_mods.contains(id),
+            Resource::Mod(name) => self.snapshot.enabled_mods.contains(name),
             Resource::Model(id) => self
                 .snapshot
                 .models
@@ -290,10 +290,10 @@ mod tests {
         let (updates, mut rx) = mpsc::channel(8);
         let task = tokio::spawn(backend.run(requests, updates));
         wait(&mut rx, |c| c.snapshot.installed.is_empty()).await;
-        let id = "demo".to_owned();
+        let name = "demo".to_owned();
         modules
             .install(ModFiles {
-                id: id.clone(),
+                name: name.clone(),
                 revision: None,
                 files: [
                     ("mod.json".into(), json!({"name":"demo","version":"1","default_enabled":true}).to_string()),
@@ -306,16 +306,16 @@ mod tests {
             .await
             .unwrap();
         wait(&mut rx, |c| {
-            matches!(c.snapshot.installed.as_slice(), [info] if info.id == id)
+            matches!(c.snapshot.installed.as_slice(), [package] if package.name() == name)
                 && c.snapshot.mods.is_empty()
         })
         .await;
-        topic.set_mod_enabled(id.clone(), true).await.unwrap();
+        topic.set_mod_enabled(name.clone(), true).await.unwrap();
         wait(&mut rx, |c| {
             c.selected(&model("demo")) && c.usable_llms() == 0
         })
         .await;
-        let mut draft = modules.read_mod(id.clone()).await.unwrap();
+        let mut draft = modules.read_mod(name.clone()).await.unwrap();
         let file = "models/example.json";
         let mut provider: serde_json::Value = serde_json::from_str(&draft.files[file]).unwrap();
         provider["api_key"] = json!("sample");
@@ -330,7 +330,7 @@ mod tests {
             !c.selected(&model("demo")) && c.snapshot.mods.len() == 1
         })
         .await;
-        topic.set_mod_enabled(id, false).await.unwrap();
+        topic.set_mod_enabled(name, false).await.unwrap();
         wait(&mut rx, |c| c.snapshot.mods.is_empty()).await;
         fs::write(dirs.mod_root("demo").join("mod.json"), "{").unwrap();
         modules.rescan().await.unwrap();

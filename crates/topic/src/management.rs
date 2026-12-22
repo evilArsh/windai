@@ -1,6 +1,6 @@
 use super::coordinator::Coordinator;
 use super::{Result, TopicError};
-use module::{ModFiles, ModInfo, ModPreview, ModuleStore};
+use module::{ModFiles, ModPackage, ModPreview, ModuleStore};
 use module_models::{ModelEditor, ModelKey, ModelRule, RulePreview};
 use serde_json::Value;
 use std::sync::{Arc, Weak};
@@ -35,7 +35,7 @@ impl Modules {
         spawn_blocking(move || coordinator.update(retry, f)).await?
     }
 
-    pub fn list_mods(&self) -> Result<Vec<ModInfo>> {
+    pub fn list_mods(&self) -> Result<Vec<ModPackage>> {
         Ok(self.coordinator()?.store.list())
     }
 
@@ -43,23 +43,23 @@ impl Modules {
         Ok(self.coordinator()?.store.diagnostics())
     }
 
-    pub async fn read_mod(&self, id: String) -> Result<ModFiles> {
-        self.read(move |s| s.read_mod(&id)).await
+    pub async fn read_mod(&self, name: String) -> Result<ModFiles> {
+        self.read(move |s| s.read_mod(&name)).await
     }
 
     pub async fn preview_mod(&self, files: ModFiles) -> Result<ModPreview> {
         self.read(move |s| s.preview_mod(&files)).await
     }
 
-    pub async fn install(&self, files: ModFiles) -> Result<ModInfo> {
+    pub async fn install(&self, files: ModFiles) -> Result<ModPackage> {
         self.change(false, move |s| s.install(files)).await
     }
 
-    pub async fn update(&self, files: ModFiles) -> Result<ModInfo> {
+    pub async fn update(&self, files: ModFiles) -> Result<ModPackage> {
         self.change(false, move |s| s.update(files)).await
     }
 
-    pub async fn rescan(&self) -> Result<Vec<ModInfo>> {
+    pub async fn rescan(&self) -> Result<Vec<ModPackage>> {
         self.change(true, |s| {
             s.rescan()?;
             Ok(s.list())
@@ -82,7 +82,7 @@ impl Modules {
             .await
     }
 
-    pub async fn write_rule(&self, change: ModelRule) -> Result<ModInfo> {
+    pub async fn write_rule(&self, change: ModelRule) -> Result<ModPackage> {
         self.change(false, move |s| ModelEditor::new(s).write_rule(change))
             .await
     }

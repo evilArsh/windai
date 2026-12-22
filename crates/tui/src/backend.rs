@@ -218,7 +218,9 @@ impl Backend {
             }
             Request::SetEnabled(item, enabled) => {
                 match &item {
-                    Resource::Mod(id) => self.topic.set_mod_enabled(id.clone(), enabled).await?,
+                    Resource::Mod(name) => {
+                        self.topic.set_mod_enabled(name.clone(), enabled).await?
+                    }
                     Resource::Model(id) => {
                         self.topic.set_model_enabled(id.clone(), enabled).await?
                     }

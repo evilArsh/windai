@@ -11,7 +11,7 @@ use agent::tools::ToolId;
 use ai::AdapterType;
 use arc_swap::ArcSwap;
 use mcp::{BUILTIN_SOURCE, McpEvent, RegistryHandle, ServerId};
-use module::{ActiveView, ModInfo, ResourceDescriptor};
+use module::{ActiveView, ModPackage, ResourceDescriptor};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -22,12 +22,12 @@ use tokio::sync::broadcast;
 #[derive(Debug, Default, Serialize)]
 pub struct TopicSnapshot {
     pub id: String,
-    pub installed: Vec<ModInfo>,
+    pub installed: Vec<ModPackage>,
     pub diagnostics: Vec<module::ResourceDiagnostic>,
     pub work_directory: PathBuf,
     pub enabled_mods: BTreeSet<String>,
     pub config: Map<String, Value>,
-    pub mods: Vec<ModInfo>,
+    pub mods: Vec<ModPackage>,
     pub resources: Vec<ResourceDescriptor>,
     pub models: Vec<ModelInfo>,
 }
@@ -167,7 +167,7 @@ impl Source {
     pub fn snapshot(
         &self,
         file: &TopicFile,
-        installed: Vec<ModInfo>,
+        installed: Vec<ModPackage>,
         diagnostics: Vec<module::ResourceDiagnostic>,
     ) -> TopicSnapshot {
         let cache = self.current();
@@ -205,7 +205,7 @@ impl Source {
             config: file.config.clone(),
             mods: view
                 .modules()
-                .map(|(_, loaded)| loaded.info().clone())
+                .map(|(_, loaded)| loaded.package().clone())
                 .collect(),
             resources: view.descriptors().cloned().collect(),
             models,

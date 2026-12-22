@@ -49,7 +49,7 @@ pub fn provider() -> Arc<dyn ResourceProvider> {
 
 pub fn iter(view: &ActiveView) -> impl Iterator<Item = &Model> {
     view.modules()
-        .filter_map(|(id, _)| view.catalog::<ModelCatalog>(id, RESOURCE_TYPE))
+        .filter_map(|(name, _)| view.catalog::<ModelCatalog>(name, RESOURCE_TYPE))
         .flat_map(ModelCatalog::iter)
 }
 
@@ -57,7 +57,7 @@ pub fn get<'a>(view: &'a ActiveView, key: &ResourceKey) -> Option<&'a Model> {
     if key.resource_type != RESOURCE_TYPE {
         return None;
     }
-    view.catalog::<ModelCatalog>(&key.mod_id, RESOURCE_TYPE)?
+    view.catalog::<ModelCatalog>(&key.mod_name, RESOURCE_TYPE)?
         .get(&key.local_id)
 }
 
@@ -231,7 +231,7 @@ impl ResourceProvider for ModelsProvider {
                 return ResourceSnapshot::failed(vec![diagnostic(package, path, reason)]);
             }
             for spec in std::mem::take(&mut file.models) {
-                let model = match file.build_model(package.id(), spec) {
+                let model = match file.build_model(package.name(), spec) {
                     Ok((model, _)) => model,
                     Err(error) => {
                         return ResourceSnapshot::failed(vec![diagnostic(
@@ -255,7 +255,7 @@ impl ResourceProvider for ModelsProvider {
         let descriptors = catalog
             .iter()
             .map(|model| {
-                let key = ResourceKey::new(package.id(), RESOURCE_TYPE, model.name.clone())
+                let key = ResourceKey::new(package.name(), RESOURCE_TYPE, model.name.clone())
                     .expect("model names are non-empty");
                 ResourceDescriptor::new(key, model.name.clone(), Some(model.description.clone()))
             })
@@ -317,5 +317,5 @@ fn diagnostic(
     path: impl Into<PathBuf>,
     reason: impl Into<String>,
 ) -> ResourceDiagnostic {
-    ResourceDiagnostic::new(package.id(), RESOURCE_TYPE, path, reason)
+    ResourceDiagnostic::new(package.name(), RESOURCE_TYPE, path, reason)
 }

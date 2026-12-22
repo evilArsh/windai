@@ -1,6 +1,6 @@
 use agent::context::ModelId;
 use guide::GuideView;
-use module::{ModFiles, ModInfo, ModPreview};
+use module::{ModFiles, ModPackage, ModPreview};
 use module_models::{ModelKey, ModelRule, RulePreview};
 use serde_json::Value;
 use topic::{Modules, Result, TopicHandle};
@@ -39,8 +39,8 @@ impl EditRequest {
         Ok(match self {
             Self::Help(id) => EditReply::Help(guides.read(id)?.clone()),
             Self::PreviewLogin(mut files) => {
-                if modules.list_mods()?.iter().any(|m| m.id == files.id) {
-                    let current = modules.read_mod(files.id.clone()).await?;
+                if modules.list_mods()?.iter().any(|m| m.name() == files.name) {
+                    let current = modules.read_mod(files.name.clone()).await?;
                     files.revision = current.revision;
                     files.files.remove(module::MOD_MANIFEST);
                     if let Some((mut path, provider)) = files.files.pop_first() {
@@ -69,8 +69,8 @@ impl EditRequest {
                 EditReply::PreviewRule(modules.preview_rule(change, body).await?)
             }
             Self::SaveLogin(files) => {
-                let info = save(&modules, files).await?;
-                match topic.set_mod_enabled(info.id, true).await {
+                let package = save(&modules, files).await?;
+                match topic.set_mod_enabled(package.name(), true).await {
                     Ok(()) => EditReply::Saved,
                     Err(error) => EditReply::EnableFailed(error.to_string()),
                 }
@@ -87,7 +87,7 @@ impl EditRequest {
     }
 }
 
-async fn save(modules: &Modules, files: ModFiles) -> Result<ModInfo> {
+async fn save(modules: &Modules, files: ModFiles) -> Result<ModPackage> {
     if files.revision.is_some() {
         modules.update(files).await
     } else {

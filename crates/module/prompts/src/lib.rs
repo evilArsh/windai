@@ -22,12 +22,12 @@ pub fn provider() -> Arc<dyn ResourceProvider> {
 
 pub fn iter(view: &ActiveView) -> impl Iterator<Item = &Prompt> {
     view.modules()
-        .filter_map(|(id, _)| view.catalog::<PromptCatalog>(id, RESOURCE_TYPE))
+        .filter_map(|(name, _)| view.catalog::<PromptCatalog>(name, RESOURCE_TYPE))
         .flat_map(PromptCatalog::iter)
 }
 
 pub fn get<'a>(view: &'a ActiveView, key: &ResourceKey) -> Option<&'a Prompt> {
-    view.catalog::<PromptCatalog>(&key.mod_id, &key.resource_type)
+    view.catalog::<PromptCatalog>(&key.mod_name, &key.resource_type)
         .and_then(|catalog| catalog.get(&key.local_id))
 }
 
@@ -87,7 +87,7 @@ fn diagnostic(
     path: impl Into<PathBuf>,
     reason: impl Into<String>,
 ) -> ResourceDiagnostic {
-    ResourceDiagnostic::new(package.id(), RESOURCE_TYPE, path, reason)
+    ResourceDiagnostic::new(package.name(), RESOURCE_TYPE, path, reason)
 }
 
 struct ScanError {
@@ -136,7 +136,7 @@ fn scan_root(
         })?;
         update_digest(&mut digest, &path, package.root(), &content);
         let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-        let key = ResourceKey::new(package.id(), RESOURCE_TYPE, id.clone()).map_err(|error| {
+        let key = ResourceKey::new(package.name(), RESOURCE_TYPE, id.clone()).map_err(|error| {
             ScanError {
                 path: path.clone(),
                 reason: error.to_string(),

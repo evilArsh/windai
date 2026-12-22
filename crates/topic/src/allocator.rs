@@ -5,7 +5,7 @@ use super::topic::Topic;
 use super::{Modules, Result, TopicError, TopicHandle};
 use agent::router::Router;
 use mcp::McpOptions;
-use module::{ModInfo, ResourceRegistry};
+use module::{ModPackage, ResourceRegistry};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,11 +67,11 @@ impl Allocator {
         self.resources.changes.subscribe()
     }
 
-    pub fn list(&self) -> Vec<ModInfo> {
+    pub fn list(&self) -> Vec<ModPackage> {
         self.resources.store.list()
     }
 
-    pub async fn load(&mut self, path: impl AsRef<Path>) -> Result<ModInfo> {
+    pub async fn load(&mut self, path: impl AsRef<Path>) -> Result<ModPackage> {
         let path = path.as_ref().to_owned();
         self.modules()
             .change(false, move |store| store.load(path))
@@ -79,9 +79,9 @@ impl Allocator {
     }
 
     pub async fn unload(&mut self, name: &str) -> Result<()> {
-        let id = name.to_owned();
+        let name = name.to_owned();
         self.modules()
-            .change(false, move |store| store.unload(&id))
+            .change(false, move |store| store.unload(&name))
             .await
     }
 
@@ -124,8 +124,8 @@ impl Allocator {
                     .store
                     .snapshot()
                     .modules()
-                    .filter(|(_, loaded)| loaded.info().manifest.default_enabled)
-                    .map(|(id, _)| id.clone())
+                    .filter(|(_, loaded)| loaded.package().manifest().default_enabled)
+                    .map(|(name, _)| name.clone())
                     .collect();
                 TopicFile::create(dirs, key, &directory, enabled)?
             } else {

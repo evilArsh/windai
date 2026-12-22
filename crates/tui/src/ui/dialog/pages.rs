@@ -20,24 +20,22 @@ pub fn diagnostics(doc: &mut Document, catalog: &Catalog) {
     }
 }
 
-pub fn module(doc: &mut Document, id: &str, catalog: &Catalog, tab: usize) {
+pub fn module(doc: &mut Document, name: &str, catalog: &Catalog, tab: usize) {
     let snapshot = &catalog.snapshot;
-    let Some(module) = catalog.module(id) else {
+    let Some(module) = catalog.module(name) else {
         doc.raw("Mod unavailable", fg(RED));
         return;
     };
-    let models = snapshot.models.iter().filter(|m| m.id.source == id);
+    let models = snapshot.models.iter().filter(|m| m.id.source == name);
     match tab {
         0 => {
-            doc.raw(
-                &format!("v{}", module.info.manifest.version),
-                fg(MINT).bold(),
-            );
-            if let Some(description) = &module.info.manifest.description {
+            let manifest = module.package.manifest();
+            doc.raw(&format!("v{}", manifest.version), fg(MINT).bold());
+            if let Some(description) = &manifest.description {
                 doc.raw(description, fg(TEXT));
                 doc.push("");
             }
-            let enabled = if module.info.manifest.default_enabled {
+            let enabled = if manifest.default_enabled {
                 "Yes"
             } else {
                 "No"

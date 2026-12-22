@@ -43,6 +43,7 @@ pub fn register(registry: &mut GuideRegistry) -> Result<()> {
         roots,
         workflow: &[
             "Use the resource type as the guide page ID when available. File paths are relative to the Mod root.",
+            "Use manifest.name from list_mods as the Mod name. For edits, name must match the name in mod.json.",
             "For updates, read the current revision and send only changed files. Omitted files are preserved.",
             "Preview changes before installing or updating. Shared files affect every topic that enables this Mod.",
             "Enable the Mod separately in the current topic.",

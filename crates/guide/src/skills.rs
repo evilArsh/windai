@@ -24,7 +24,7 @@ impl Skills {
         let view = self.0.snapshot();
         let skills = module_skills::iter(&view)
             .map(|skill| SkillInfo {
-                source: skill.key.mod_id.clone(),
+                source: skill.key.mod_name.clone(),
                 name: skill.key.local_id.clone(),
                 description: skill.description.clone(),
                 path: skill.path.to_string_lossy().into_owned(),

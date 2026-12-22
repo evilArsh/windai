@@ -314,7 +314,9 @@ async fn login_adds_models_to_one_mod_without_leaking_or_overwriting_credentials
     apply(&mut app, &modules, &topic, action).await;
     refresh(&mut app, &topic).await;
     assert_eq!(app.catalog.usable_llms(), 2);
-    assert!(matches!(app.catalog.snapshot.installed.as_slice(), [info] if info.id == "quickstart"));
+    assert!(
+        matches!(app.catalog.snapshot.installed.as_slice(), [package] if package.name() == "quickstart")
+    );
     assert_eq!(fs::read(&provider).unwrap(), bytes);
     let second = fs::read_dir(dir.join("models"))
         .unwrap()

@@ -1,7 +1,6 @@
 use crate::{Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de};
-use std::path::PathBuf;
 use utils::name::is_name;
 
 pub const MOD_MANIFEST: &str = "mod.json";
@@ -41,11 +40,4 @@ impl Manifest {
         }
         Ok(value)
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct ModInfo {
-    pub id: String,
-    pub manifest: Manifest,
-    pub root: PathBuf,
 }

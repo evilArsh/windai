@@ -6,14 +6,14 @@ use serde::{Deserialize, Serialize};
     Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize, JsonSchema,
 )]
 pub struct ResourceKey {
-    pub mod_id: String,
+    pub mod_name: String,
     pub resource_type: String,
     pub local_id: String,
 }
 
 impl ResourceKey {
     pub fn new(
-        mod_id: impl Into<String>,
+        mod_name: impl Into<String>,
         resource_type: impl Into<String>,
         local_id: impl Into<String>,
     ) -> Result<Self> {
@@ -22,7 +22,7 @@ impl ResourceKey {
             return Err(Error::InvalidResourceId(local_id));
         }
         Ok(Self {
-            mod_id: mod_id.into(),
+            mod_name: mod_name.into(),
             resource_type: resource_type.into(),
             local_id,
         })

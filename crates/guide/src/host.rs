@@ -1,7 +1,7 @@
 use crate::{GuidePage, GuideRegistry, GuideView, TopicTools};
 use agent::error::Result;
 use agent::tools::ToolId;
-use module::{ModFiles, ModInfo, ResourceDiagnostic};
+use module::{ModFiles, ModPackage, ResourceDiagnostic};
 use module_models::{ModelKey, ModelRule, RulePreview};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -75,7 +75,7 @@ impl GuideTools {
     }
 
     #[tool(description = "List installed Mods, including disabled ones.")]
-    pub fn list_mods(&self) -> topic::Result<Vec<ModInfo>> {
+    pub fn list_mods(&self) -> topic::Result<Vec<ModPackage>> {
         self.modules.list_mods()
     }
 
@@ -101,17 +101,17 @@ impl GuideTools {
     }
 
     #[tool(description = "Install a new Mod without enabling it in this topic.")]
-    pub async fn install(&self, args: ModFiles) -> topic::Result<ModInfo> {
+    pub async fn install(&self, args: ModFiles) -> topic::Result<ModPackage> {
         self.modules.install(args).await
     }
 
     #[tool(description = "Update shared Mod files for all topics using the Mod.")]
-    pub async fn update(&self, args: ModFiles) -> topic::Result<ModInfo> {
+    pub async fn update(&self, args: ModFiles) -> topic::Result<ModPackage> {
         self.modules.update(args).await
     }
 
     #[tool(description = "Rescan installed Mods and retry failed MCP services.")]
-    pub async fn rescan(&self) -> topic::Result<Vec<ModInfo>> {
+    pub async fn rescan(&self) -> topic::Result<Vec<ModPackage>> {
         self.modules.rescan().await
     }
 }
@@ -134,7 +134,7 @@ impl GuideTools {
     }
 
     #[tool(description = "Set or remove a model's request rewrite rule across all topics.")]
-    pub async fn write_rule(&self, args: ModelRule) -> topic::Result<ModInfo> {
+    pub async fn write_rule(&self, args: ModelRule) -> topic::Result<ModPackage> {
         self.modules.write_rule(args).await
     }
 }

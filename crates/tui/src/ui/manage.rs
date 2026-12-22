@@ -80,15 +80,15 @@ fn pretty(value: &impl serde::Serialize) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 
-fn new_mod(id: String, enabled: bool) -> ModFiles {
+fn new_mod(name: String, enabled: bool) -> ModFiles {
     let manifest = Manifest {
-        name: id.clone(),
+        name: name.clone(),
         version: "1".into(),
         default_enabled: enabled,
         description: None,
     };
     ModFiles {
-        id,
+        name,
         revision: None,
         files: [(MOD_MANIFEST.to_owned(), pretty(&manifest))].into(),
     }
@@ -117,7 +117,7 @@ impl Management {
 
     pub(super) fn disable(item: Resource) -> Self {
         let name = match &item {
-            Resource::Mod(id) => id.clone(),
+            Resource::Mod(name) => name.clone(),
             Resource::Model(id) => format!("{}/{}", id.source, id.name),
         };
         let body = format!("Disabling {name} leaves this topic without a chat model.");
@@ -180,12 +180,12 @@ impl Management {
             Ok(EditReply::Preview(report)) => {
                 let mut body = format!(
                     "{}  v{}\n\nChanged files\n{}\n\nAffects all topics using this Mod.",
-                    report.info.manifest.name,
-                    report.info.manifest.version,
+                    report.manifest.name,
+                    report.manifest.version,
                     report.files.join("\n")
                 );
                 if report.files.iter().any(|path| path.starts_with("models/"))
-                    && catalog.removes_last_llm(&Resource::Mod(report.info.id.clone()))
+                    && catalog.removes_last_llm(&Resource::Mod(report.manifest.name))
                 {
                     body.insert_str(0, "This topic will have no chat model.\n\n");
                 }
@@ -431,7 +431,7 @@ impl Management {
                 Target::Loading => "Loading config".into(),
                 Target::Name => "New Mod".into(),
                 Target::Login(_) => "Add a model".into(),
-                Target::Files(files) => format!("Mod · {}", files.id),
+                Target::Files(files) => format!("Mod · {}", files.name),
                 Target::Rule(rule) => {
                     format!("Model rule · {}/{}", rule.target.source, rule.target.model)
                 }
@@ -532,7 +532,7 @@ impl App {
                 _ => return Action::None,
             };
             editor.submit(match selected {
-                Resource::Mod(id) => EditRequest::Read(id),
+                Resource::Mod(name) => EditRequest::Read(name),
                 Resource::Model(id) => EditRequest::Rule(id),
             })
         };

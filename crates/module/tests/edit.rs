@@ -36,26 +36,26 @@ fn store(root: &Path) -> module::ModuleStore {
     module::ModuleStore::open(AppDirs::under(root), registry).unwrap()
 }
 
-fn write_mod(root: &Path, id: &str, body: &str) {
-    let dir = root.join("mods").join(id);
+fn write_mod(root: &Path, name: &str, body: &str) {
+    let dir = root.join("mods").join(name);
     fs::create_dir_all(dir.join("reject")).unwrap();
     fs::write(
         dir.join("mod.json"),
-        format!(r#"{{"name":"{id}","version":"1","default_enabled":true}}"#),
+        format!(r#"{{"name":"{name}","version":"1","default_enabled":true}}"#),
     )
     .unwrap();
     fs::write(dir.join("reject").join("value.txt"), body).unwrap();
 }
 
-fn files(id: &str, body: &str, revision: Option<String>) -> ModFiles {
+fn files(name: &str, body: &str, revision: Option<String>) -> ModFiles {
     let mut map = BTreeMap::new();
     map.insert(
         "mod.json".into(),
-        format!(r#"{{"name":"{id}","version":"1","default_enabled":true}}"#),
+        format!(r#"{{"name":"{name}","version":"1","default_enabled":true}}"#),
     );
     map.insert("reject/value.txt".into(), body.into());
     ModFiles {
-        id: id.to_owned(),
+        name: name.to_owned(),
         files: map,
         revision,
     }
@@ -75,6 +75,26 @@ fn invalid_mod_names_are_rejected_before_staging_a_direct_edit() {
     }
     assert!(store.list().is_empty());
     assert!(!temp.path().join("outside").exists());
+}
+
+#[test]
+fn mismatched_manifest_name_cannot_redirect_an_edit() {
+    let temp = tempdir().unwrap();
+    write_mod(temp.path(), "demo", "original");
+    let store = store(temp.path());
+    let mut draft = store.read_mod("demo").unwrap();
+    draft.files.insert(
+        module::MOD_MANIFEST.into(),
+        r#"{"name":"other","version":"2","default_enabled":false}"#.into(),
+    );
+    assert!(matches!(store.preview_mod(&draft), Err(Error::Manifest(_))));
+    assert!(matches!(store.update(draft), Err(Error::Manifest(_))));
+    assert!(!temp.path().join("mods/other").exists());
+    let installed = ModPackage::open(&temp.path().join("mods/demo"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(installed.name(), "demo");
+    assert_eq!(installed.manifest().version, "1");
 }
 
 #[test]
@@ -106,7 +126,7 @@ fn partial_update_preserves_unedited_files() {
     partial.insert("reject/value.txt".into(), "changed".into());
     store
         .update(ModFiles {
-            id: current.id.clone(),
+            name: current.name.clone(),
             files: partial,
             revision: current.revision.clone(),
         })
@@ -118,7 +138,8 @@ fn partial_update_preserves_unedited_files() {
     );
 
     let current = store.read_mod("demo").unwrap();
-    store.update(current.clone()).unwrap();
+    let unchanged = store.update(current).unwrap();
+    assert_eq!(unchanged, store.list()[0]);
     assert_eq!(
         fs::read_to_string(temp.path().join("mods/demo/reject/value.txt")).unwrap(),
         "changed"
@@ -152,7 +173,7 @@ fn rejects_stale_revision_and_empty_edit() {
     stale.revision = Some("stale".into());
     assert!(store.update(stale).is_err());
     let empty = ModFiles {
-        id: "demo".to_owned(),
+        name: "demo".to_owned(),
         files: BTreeMap::new(),
         revision: current.revision,
     };
@@ -164,8 +185,17 @@ fn installs_a_new_mod_and_publishes_it() {
     let temp = tempdir().unwrap();
     let store = store(temp.path());
     let candidate = files("new", "value", None);
-    let info = store.install(candidate).unwrap();
-    assert_eq!(info.id, "new");
+    let preview = store.preview_mod(&candidate).unwrap();
+    assert_eq!(
+        preview.target,
+        temp.path().canonicalize().unwrap().join("mods/new")
+    );
+    assert!(!preview.target.exists());
+    let package = store.install(candidate).unwrap();
+    assert_eq!(package.name(), "new");
+    assert_eq!(package.root(), preview.target);
+    assert_eq!(package.manifest(), &preview.manifest);
+    assert_eq!(store.snapshot().module("new").unwrap().package(), &package);
     assert!(temp.path().join("mods/new/mod.json").is_file());
     assert_eq!(store.list().len(), 1);
 }
@@ -238,8 +268,10 @@ fn reads_only_owned_text_and_preserves_unregistered_binary_files() {
     draft.files.insert("reject/value.txt".into(), "new".into());
     let preview = store.preview_mod(&draft).unwrap();
     assert_eq!(preview.files, ["reject/value.txt"]);
-    assert_eq!(preview.info.root, root.canonicalize().unwrap());
-    store.update(draft).unwrap();
+    assert_eq!(preview.target, root.canonicalize().unwrap());
+    let package = store.update(draft).unwrap();
+    assert_eq!(package.root(), preview.target);
+    assert_eq!(package.read_file("reject/value.txt").unwrap(), b"new");
     assert_eq!(fs::read(root.join("other.bin")).unwrap(), [255, 0]);
 }
 

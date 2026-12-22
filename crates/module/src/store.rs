@@ -1,5 +1,5 @@
 use crate::{
-    Error, MOD_MANIFEST, ModInfo, ModPackage, ModSnapshot, ModuleSnapshot, ResourceDiagnostic,
+    Error, MOD_MANIFEST, ModPackage, ModSnapshot, ModuleSnapshot, ResourceDiagnostic,
     ResourceRegistry, Result,
 };
 use std::collections::BTreeMap;
@@ -52,10 +52,10 @@ impl ModuleStore {
             .clone()
     }
 
-    pub fn list(&self) -> Vec<ModInfo> {
+    pub fn list(&self) -> Vec<ModPackage> {
         self.snapshot()
             .modules()
-            .map(|(_, module)| module.info().clone())
+            .map(|(_, module)| module.package().clone())
             .collect()
     }
 
@@ -70,43 +70,40 @@ impl ModuleStore {
         Ok(())
     }
 
-    /// Packages outside the Mods directory can shadow an installed Mod with the same ID
-    pub fn load(&self, path: impl AsRef<Path>) -> Result<ModInfo> {
+    /// Packages outside the Mods directory can shadow an installed Mod with the same name
+    pub fn load(&self, path: impl AsRef<Path>) -> Result<ModPackage> {
         let _guard = self.lock_writer();
         let package = Self::open_package(path.as_ref())?;
-        let info = package.info();
-        let loaded = self.load_package(package);
-        let mut modules = self
-            .snapshot()
+        let loaded = self.load_package(package.clone());
+        let current = self.snapshot();
+        let mut modules = current
             .modules()
-            .map(|(id, module)| (id.clone(), module.clone()))
+            .map(|(name, module)| (name.clone(), module.clone()))
             .collect::<BTreeMap<_, _>>();
-        modules.insert(info.id.clone(), loaded);
-        let diagnostics = self
-            .snapshot()
+        modules.insert(package.name().to_owned(), loaded);
+        let diagnostics = current
             .diagnostics()
             .iter()
-            .filter(|diagnostic| diagnostic.mod_id != info.id)
+            .filter(|diagnostic| diagnostic.mod_name != package.name())
             .cloned()
             .collect();
         self.publish(modules, diagnostics);
-        Ok(info)
+        Ok(package)
     }
 
-    /// Unloading an unknown ID succeeds
-    pub fn unload(&self, id: &str) -> Result<()> {
+    /// Unloading an unknown name succeeds
+    pub fn unload(&self, name: &str) -> Result<()> {
         let _guard = self.lock_writer();
-        let mut modules = self
-            .snapshot()
+        let current = self.snapshot();
+        let mut modules = current
             .modules()
-            .map(|(module_id, module)| (module_id.clone(), module.clone()))
+            .map(|(key, module)| (key.clone(), module.clone()))
             .collect::<BTreeMap<_, _>>();
-        modules.remove(id);
-        let diagnostics = self
-            .snapshot()
+        modules.remove(name);
+        let diagnostics = current
             .diagnostics()
             .iter()
-            .filter(|diagnostic| diagnostic.mod_id != id)
+            .filter(|diagnostic| diagnostic.mod_name != name)
             .cloned()
             .collect();
         self.publish(modules, diagnostics);
@@ -158,10 +155,10 @@ impl ModuleStore {
             let Some(package) = package else {
                 continue;
             };
-            let id = package.id().to_owned();
-            if modules.contains_key(&id) {
+            let name = package.name().to_owned();
+            if modules.contains_key(&name) {
                 diagnostics.push(ResourceDiagnostic::new(
-                    id,
+                    name,
                     MANIFEST_TYPE,
                     path.join(MOD_MANIFEST),
                     "duplicate Mod name, retaining the first package",
@@ -169,19 +166,19 @@ impl ModuleStore {
                 continue;
             }
             let module = self.load_package(package);
-            modules.insert(id, module);
+            modules.insert(name, module);
         }
         Ok((modules, diagnostics))
     }
 
     fn manifest_diagnostic(path: &Path, error: Error) -> ResourceDiagnostic {
-        let mod_id = path
+        let mod_name = path
             .file_name()
             .and_then(|name| name.to_str())
             .filter(|name| is_name(name))
             .unwrap_or("manifest");
         ResourceDiagnostic::new(
-            mod_id,
+            mod_name,
             MANIFEST_TYPE,
             path.join(MOD_MANIFEST),
             format!("invalid manifest: {error}"),
@@ -202,7 +199,7 @@ impl ModuleStore {
                 (resource_type, provider.load(&package))
             })
             .collect();
-        ModSnapshot::new(package.info(), resources)
+        ModSnapshot::new(package, resources)
     }
 
     pub(crate) fn publish(

@@ -63,11 +63,11 @@ impl Popup {
             return;
         }
         draw_list(frame, area, &mut self.list, installed.len(), |i| {
-            let id = &installed[i].id;
+            let name = installed[i].name();
             checkbox(
                 area.width,
-                id.as_str(),
-                catalog.snapshot.enabled_mods.contains(id),
+                name,
+                catalog.snapshot.enabled_mods.contains(name),
                 true,
                 "",
             )

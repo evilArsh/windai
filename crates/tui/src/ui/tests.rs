@@ -24,7 +24,7 @@ use chrono::NaiveTime;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use module::{Manifest, ModInfo};
+use module::ModPackage;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -517,7 +517,7 @@ fn resource_sync_is_quiet_and_reload_reports_the_scan_result() {
             .snapshot
             .diagnostics
             .push(module::ResourceDiagnostic {
-                mod_id: "demo".to_owned(),
+                mod_name: "demo".to_owned(),
                 resource_type: "manifest".into(),
                 path: "demo/mod.json".into(),
                 reason: "bad manifest".into(),
@@ -2190,24 +2190,26 @@ fn management_and_mod_tabs_toggle_the_right_resource_and_show_feedback_in_place(
         source: source.into(),
         name: "chat".into(),
     };
+    let tmp = tempfile::tempdir().unwrap();
+    let packages = ["one", "two"].map(|name| {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join(module::MOD_MANIFEST),
+            json!({"name":name,"version":"1","default_enabled":true}).to_string(),
+        )
+        .unwrap();
+        ModPackage::open(&dir).unwrap().unwrap()
+    });
     let catalog = |first: bool, second: bool| {
         let mut catalog = Catalog::default();
-        for source in ["one", "two"] {
-            let mod_id = source.to_owned();
-            catalog.snapshot.installed.push(ModInfo {
-                id: mod_id.clone(),
-                manifest: Manifest {
-                    name: mod_id.clone(),
-                    version: "1".into(),
-                    default_enabled: true,
-                    description: None,
-                },
-                root: source.into(),
-            });
+        catalog.snapshot.installed = packages.to_vec();
+        for package in &packages {
+            let source = package.name();
             if source == "one" && !first {
                 continue;
             }
-            catalog.snapshot.enabled_mods.insert(mod_id);
+            catalog.snapshot.enabled_mods.insert(source.to_owned());
             catalog.snapshot.models.push(ModelInfo {
                 provider: "test_host".into(),
                 unavailable_reason: None,

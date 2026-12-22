@@ -43,7 +43,7 @@ impl McpCatalog {
 
 pub fn definitions(view: &ActiveView) -> impl Iterator<Item = &McpDefinition> {
     view.modules()
-        .filter_map(|(id, _)| view.catalog::<McpCatalog>(id, RESOURCE_TYPE))
+        .filter_map(|(name, _)| view.catalog::<McpCatalog>(name, RESOURCE_TYPE))
         .flat_map(McpCatalog::iter)
 }
 
@@ -162,7 +162,7 @@ fn loaded_catalog(
     let descriptors = catalog
         .iter()
         .map(|definition| {
-            let key = ResourceKey::new(package.id(), RESOURCE_TYPE, definition.name.clone())
+            let key = ResourceKey::new(package.name(), RESOURCE_TYPE, definition.name.clone())
                 .expect("MCP server names are non-empty");
             ResourceDescriptor::new(key, definition.name.clone(), definition.description.clone())
         })
@@ -180,7 +180,7 @@ fn diagnostic(
     path: PathBuf,
     reason: impl Into<String>,
 ) -> ResourceDiagnostic {
-    ResourceDiagnostic::new(package.id(), RESOURCE_TYPE, path, reason)
+    ResourceDiagnostic::new(package.name(), RESOURCE_TYPE, path, reason)
 }
 
 fn parse_definition(
@@ -208,7 +208,7 @@ fn parse_definition(
         (None, None) => return Err("one of command or url is required".into()),
     };
     Ok(McpDefinition {
-        source: package.id().to_string(),
+        source: package.name().to_string(),
         name: name.to_owned(),
         description: spec.description,
         config,
@@ -329,7 +329,11 @@ mod tests {
         let mut registry = ResourceRegistry::new();
         registry.register(provider()).unwrap();
         let store = ModuleStore::open(AppDirs::under(tmp.path()), registry).unwrap();
-        let selected = store.list().into_iter().map(|info| info.id).collect();
+        let selected = store
+            .snapshot()
+            .modules()
+            .map(|(name, _)| name.clone())
+            .collect();
         let view = store.snapshot().active(&selected);
         let values: Vec<_> = definitions(&view).collect();
         assert_eq!(values.len(), 2);
@@ -362,9 +366,9 @@ mod tests {
     #[test]
     fn invalid_server_definition_is_failed_and_diagnosed() {
         let (_tmp, store) = setup(r#"{"bad":{"command":"node","url":"https://example.com"}}"#);
-        let info = store.list().into_iter().next().unwrap();
+        let package = store.list().into_iter().next().unwrap();
         assert_eq!(
-            store.snapshot().status(&info.id, RESOURCE_TYPE),
+            store.snapshot().status(package.name(), RESOURCE_TYPE),
             Some(ResourceStatus::Failed)
         );
         assert!(!store.diagnostics().is_empty());
@@ -377,8 +381,8 @@ mod tests {
           "remote":{"url":"https://user:password@example.com/mcp?token=url-secret"}
         }"#;
         let (_tmp, store) = setup(raw);
-        let id = store.list().pop().unwrap().id;
-        let draft = store.read_mod(&id).unwrap();
+        let package = store.list().pop().unwrap();
+        let draft = store.read_mod(package.name()).unwrap();
         assert_eq!(draft.files[&format!("{ROOT}/{SERVERS_FILE}")], raw);
         assert!(store.preview_mod(&draft).unwrap().files.is_empty());
     }
@@ -414,9 +418,9 @@ mod tests {
     #[test]
     fn url_definition_rejects_stdio_only_fields() {
         let (_tmp, store) = setup(r#"{"bad":{"url":"https://example.com/mcp","args":["x"]}}"#);
-        let info = store.list().into_iter().next().unwrap();
+        let package = store.list().into_iter().next().unwrap();
         assert_eq!(
-            store.snapshot().status(&info.id, RESOURCE_TYPE),
+            store.snapshot().status(package.name(), RESOURCE_TYPE),
             Some(ResourceStatus::Failed)
         );
     }
@@ -444,9 +448,9 @@ mod tests {
         let mut registry = ResourceRegistry::new();
         registry.register(provider()).unwrap();
         let store = ModuleStore::open(AppDirs::under(tmp.path()), registry).unwrap();
-        let info = store.list().into_iter().next().unwrap();
+        let package = store.list().into_iter().next().unwrap();
         assert_eq!(
-            store.snapshot().status(&info.id, RESOURCE_TYPE),
+            store.snapshot().status(package.name(), RESOURCE_TYPE),
             Some(ResourceStatus::Failed)
         );
     }
