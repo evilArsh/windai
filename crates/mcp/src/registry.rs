@@ -136,11 +136,8 @@ impl RegistryHandle {
         }
     }
 
-    pub fn matches(&self, id: &ServerId, config: &McpConfig) -> bool {
-        matches!(self.read().get(id).and_then(|slot| slot.target.as_ref()),
-            Some(Target::Mod(current)) if current.as_ref() == config)
-    }
-
+    /// Returns true when a start was queued. Repeating the same definition
+    /// reuses a starting or ready service and retries a failed one.
     pub fn acquire(&self, definition: McpDefinition) -> bool {
         if definition.source == BUILTIN_SOURCE {
             return false;

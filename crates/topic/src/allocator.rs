@@ -73,15 +73,13 @@ impl Allocator {
 
     pub async fn load(&mut self, path: impl AsRef<Path>) -> Result<ModPackage> {
         let path = path.as_ref().to_owned();
-        self.modules()
-            .change(false, move |store| store.load(path))
-            .await
+        self.modules().change(move |store| store.load(path)).await
     }
 
     pub async fn unload(&mut self, name: &str) -> Result<()> {
         let name = name.to_owned();
         self.modules()
-            .change(false, move |store| store.unload(&name))
+            .change(move |store| store.unload(&name))
             .await
     }
 
@@ -181,7 +179,7 @@ mod tests {
         let (started, ready) = oneshot::channel();
         let (release, wait) = mpsc::channel();
         let modules = app.modules();
-        let update = modules.change(false, move |_| {
+        let update = modules.change(move |_| {
             started.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(5))
                 .expect("agent can run during update");

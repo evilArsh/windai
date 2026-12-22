@@ -123,6 +123,15 @@ async fn main() {
         "start\n"
     );
     wait_ready(&mut enabled).await;
+    let runtime = other.runtime().await.expect("enabled runtime");
+    let ready = runtime.services();
+    assert!(
+        ready
+            .iter()
+            .any(|event| matches!(event.state, mcp::ServiceState::Ready { .. }))
+    );
+    app.rescan().await.expect("rescan ready service");
+    assert_eq!(runtime.services(), ready);
     assert!(matches!(disabled.try_recv(), Err(TryRecvError::Empty)));
     other
         .set_mod_enabled("demo", false)

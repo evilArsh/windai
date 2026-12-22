@@ -131,8 +131,7 @@ async fn an_acquired_server_lists_and_calls_its_tools() {
         "the page title must appear in the payload: {text}"
     );
 
-    // 同定义再次 acquire 命中 matches 分支, 在位连接不被拆除
-    registry.acquire(definition(SOURCE));
+    assert!(!registry.acquire(definition(SOURCE)));
     for _ in 0..100 {
         assert!(
             !tools(&registry, SOURCE).is_empty(),
@@ -172,7 +171,8 @@ async fn a_released_service_can_start_again_without_residual_tools() {
         env: BTreeMap::new(),
         cwd: std::env::temp_dir(),
     };
-    registry.acquire(spec.clone());
+    assert!(registry.acquire(spec.clone()));
+    assert!(!registry.acquire(spec.clone()));
     for kind in ["starting", "failed"] {
         let event = timeout(Duration::from_secs(5), rx.recv())
             .await

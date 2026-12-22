@@ -55,11 +55,7 @@ impl Coordinator {
         })
     }
 
-    pub fn update<T>(
-        &self,
-        retry_failed: bool,
-        change: impl FnOnce(&ModuleStore) -> module::Result<T>,
-    ) -> Result<T> {
+    pub fn update<T>(&self, change: impl FnOnce(&ModuleStore) -> module::Result<T>) -> Result<T> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let old = self.store.snapshot();
         let result = change(&self.store)?;
@@ -73,7 +69,7 @@ impl Coordinator {
                     .update(view.active(enabled), &topic.file, &changed);
             }
         }
-        self.reconcile(&mut state, &view, retry_failed);
+        self.reconcile(&mut state, &view);
         if !changed.is_empty() || old.diagnostics() != view.diagnostics() {
             self.changes
                 .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -111,7 +107,7 @@ impl Coordinator {
                 source: source.clone(),
             },
         );
-        self.reconcile(&mut state, &view, false);
+        self.reconcile(&mut state, &view);
         Ok(source)
     }
 
@@ -195,7 +191,7 @@ impl Coordinator {
         topic.source.update(visible, &next, &BTreeSet::new());
         topic.file = next;
         if mods_changed {
-            self.reconcile(&mut state, &view, false);
+            self.reconcile(&mut state, &view);
         }
         Ok(())
     }
@@ -203,10 +199,10 @@ impl Coordinator {
     pub fn detach(&self, id: &str) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.topics.remove(id);
-        self.reconcile(&mut state, &self.store.snapshot(), false);
+        self.reconcile(&mut state, &self.store.snapshot());
     }
 
-    fn reconcile(&self, state: &mut State, snapshot: &ModuleSnapshot, retry_failed: bool) {
+    fn reconcile(&self, state: &mut State, snapshot: &ModuleSnapshot) {
         let mut services = BTreeSet::new();
         let enabled: BTreeSet<_> = state
             .topics
@@ -215,11 +211,8 @@ impl Coordinator {
             .collect();
         let active = snapshot.active(&enabled);
         for definition in module_mcp::definitions(&active) {
-            let server = ServerId::new(&definition.source, &definition.name);
-            if retry_failed || !self.registry.matches(&server, &definition.config) {
-                self.registry.acquire(definition.clone());
-            }
-            services.insert(server);
+            services.insert(ServerId::new(&definition.source, &definition.name));
+            self.registry.acquire(definition.clone());
         }
         for id in state.services.difference(&services) {
             self.registry.release(&id.source, &id.name);
@@ -230,9 +223,9 @@ impl Coordinator {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, Coordinator, TopicChange, TopicError, TopicFile, TopicHandle};
-    use mcp::{McpConfig, ServerId, ServiceState};
-    use module::ResourceRegistry;
+    use super::{Arc, Coordinator, Modules, TopicChange, TopicError, TopicFile, TopicHandle};
+    use mcp::{ServerId, ServiceState};
+    use module::{ModFiles, ResourceRegistry};
     use std::fs;
     use tempfile::TempDir;
     use utils::dirs::AppDirs;
@@ -292,22 +285,15 @@ mod tests {
         let file = TopicFile::create(&dirs, "work".into(), tmp.path(), ["demo".to_owned()].into())
             .unwrap();
         let (handle, _commands) = TopicHandle::channel(file.id.clone(), Default::default());
-        resources.attach(file, &handle).unwrap();
+        let source = resources.attach(file, &handle).unwrap();
         let server = ServerId::new("demo", "remote");
-        let config = McpConfig::Stdio {
-            command: "windai-command-that-does-not-exist".into(),
-            args: Vec::new(),
-            env: Default::default(),
-            cwd: mod_root.parent().unwrap().to_path_buf(),
-        };
-        assert!(resources.registry.matches(&server, &config));
+        assert!(resources.state.lock().unwrap().services.contains(&server));
         assert!(
-            resources
-                .state
-                .lock()
-                .unwrap()
-                .services
-                .contains(&ServerId::new("demo", "remote"))
+            source
+                .runtime
+                .services()
+                .iter()
+                .any(|event| event.source == server.source && event.server == server.name)
         );
         resources
             .update_topic(
@@ -320,7 +306,6 @@ mod tests {
             .await
             .unwrap();
         assert!(resources.state.lock().unwrap().services.is_empty());
-        assert!(!resources.registry.matches(&server, &config));
         assert!(
             resources
                 .registry
@@ -333,7 +318,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn mcp_retry_restarts_a_failed_service_for_an_active_mod() {
+    async fn rescan_and_unrelated_install_retry_a_failed_active_service() {
         let tmp = TempDir::new().unwrap();
         let dirs = AppDirs::under(tmp.path());
         let mod_root = tmp.path().join("mods/demo/mcp");
@@ -362,49 +347,40 @@ mod tests {
         let file = TopicFile::create(&dirs, "work".into(), tmp.path(), ["demo".to_owned()].into())
             .unwrap();
         let (handle, _commands) = TopicHandle::channel(file.id.clone(), Default::default());
-        resources.attach(file, &handle).unwrap();
-
-        let server = ServerId::new("demo", "bad");
-        let mut failed = false;
-        for _ in 0..100 {
-            if resources.registry.services().iter().any(|event| {
-                event.source == "demo"
-                    && event.server == "bad"
-                    && matches!(event.state, ServiceState::Failed { .. })
-            }) {
-                failed = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(failed, "invalid MCP command should reach Failed state");
-
+        let modules = Modules::new(&resources);
         let mut events = resources.registry.subscribe();
-        resources
-            .update(true, |_store| Ok::<(), module::Error>(()))
+        let mut expect_failed_attempt = async || {
+            for state in [
+                ServiceState::Starting,
+                ServiceState::Failed { stage: "start" },
+            ] {
+                let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                    .await
+                    .expect("expected MCP service event")
+                    .unwrap();
+                assert_eq!(event.source, "demo");
+                assert_eq!(event.server, "bad");
+                assert_eq!(event.state, state);
+            }
+        };
+
+        resources.attach(file, &handle).unwrap();
+        expect_failed_attempt().await;
+        modules.rescan().await.unwrap();
+        expect_failed_attempt().await;
+        modules
+            .install(ModFiles {
+                name: "other".into(),
+                files: [(
+                    module::MOD_MANIFEST.into(),
+                    r#"{"name":"other","version":"1","default_enabled":false}"#.into(),
+                )]
+                .into(),
+                revision: None,
+            })
+            .await
             .unwrap();
-        let mut retried = false;
-        for _ in 0..20 {
-            if let Ok(Ok(event)) =
-                tokio::time::timeout(std::time::Duration::from_millis(50), events.recv()).await
-                && event.source == "demo"
-                && event.server == "bad"
-                && matches!(event.state, ServiceState::Starting)
-            {
-                retried = true;
-                break;
-            }
-        }
-        assert!(retried, "retry_failed should schedule a new MCP start");
-        assert!(resources.registry.matches(
-            &server,
-            &McpConfig::Stdio {
-                command: "windai-command-that-does-not-exist".into(),
-                args: Vec::new(),
-                env: Default::default(),
-                cwd: mod_root.parent().unwrap().to_path_buf(),
-            }
-        ));
+        expect_failed_attempt().await;
         resources.detach("work");
         resources.registry.shutdown().await;
     }

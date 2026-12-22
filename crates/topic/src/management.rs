@@ -28,11 +28,10 @@ impl Modules {
 
     pub(crate) async fn change<T: Send + 'static>(
         &self,
-        retry: bool,
         f: impl FnOnce(&ModuleStore) -> module::Result<T> + Send + 'static,
     ) -> Result<T> {
         let coordinator = self.coordinator()?;
-        spawn_blocking(move || coordinator.update(retry, f)).await?
+        spawn_blocking(move || coordinator.update(f)).await?
     }
 
     pub fn list_mods(&self) -> Result<Vec<ModPackage>> {
@@ -52,15 +51,15 @@ impl Modules {
     }
 
     pub async fn install(&self, files: ModFiles) -> Result<ModPackage> {
-        self.change(false, move |s| s.install(files)).await
+        self.change(move |s| s.install(files)).await
     }
 
     pub async fn update(&self, files: ModFiles) -> Result<ModPackage> {
-        self.change(false, move |s| s.update(files)).await
+        self.change(move |s| s.update(files)).await
     }
 
     pub async fn rescan(&self) -> Result<Vec<ModPackage>> {
-        self.change(true, |s| {
+        self.change(|s| {
             s.rescan()?;
             Ok(s.list())
         })
@@ -83,7 +82,7 @@ impl Modules {
     }
 
     pub async fn write_rule(&self, change: ModelRule) -> Result<ModPackage> {
-        self.change(false, move |s| ModelEditor::new(s).write_rule(change))
+        self.change(move |s| ModelEditor::new(s).write_rule(change))
             .await
     }
 }
