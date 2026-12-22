@@ -63,7 +63,11 @@ See [events and effects](../crates/agent/src/tree/event.rs), the [event loop](..
 
 ## Opening a session
 
-Register models with `Router::model` and external tool hosts with `Router::tool_host`. A tool host implements `ToolHost` to list and execute tools. `GuideRegistry::builtin` registers the [node tools](../crates/guide/src/nodes.rs) and other built-in hosts. Open the allocator through [the registry](../crates/guide/src/registry.rs) to attach these hosts to each topic. A plain `Allocator::open` creates topics without tool hosts.
+Register models with `Router::model` and external tool hosts with `Router::tool_host`. A tool host implements `ToolHost` to list and execute tools.
+
+[`AppRegistry::builtin`](../crates/guide/src/app.rs) registers the [node tools](../crates/guide/src/nodes.rs) and other built-in hosts. It selects built-in help pages from the registered resource types. Before calling `AppRegistry::open`, use `registry.register_page` to add pages and `registry.guides()` to inspect them.
+
+`AppRegistry::open` consumes the registry and returns an `Allocator` and a shared [`GuideRegistry`](../crates/guide/src/registry.rs). Each topic has its own router. Tool factories registered with `register_source` receive the shared guides and the topic context. The application and all topics see the same pages, even when they enable different Mods. A plain `Allocator::open` creates topics without tool hosts.
 
 `AgentOptions` takes a task source (`source`), a session file path (`session`), and a cancellation token (`cancel`). A `TaskSource` supplies the current router and optionally prepares resource prompts. A standalone agent can pass `Arc::new(router)` as its source. A **topic** groups sessions that share a working directory and settings. Its sessions share the topic's source, which reflects changes to enabled models, tools, and resources.
 
