@@ -4,63 +4,73 @@
 </h1>
 
 <p align="center">
-  A lightweight personal agent harness
+  A lightweight agent harness
 </p>
 
 <p align="center">
-  <a href="README.zh-CN.md">[中文]</a> &nbsp;·&nbsp;
-  <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
-  <a href="#mods">Mods</a> &nbsp;·&nbsp;
-  <a href="#approvals">Approvals</a> &nbsp;·&nbsp;
-  <a href="#examples">Examples</a>
+  <a href="README.zh-CN.md">[中文]</a>
 </p>
 
-Windai makes every available model a tool, so a large language model (LLM) can decide which models to call for each task.
+Windai makes each available model a tool, so a large language model (LLM) can choose which models to call for each task. The LLM can also use built-in tools to read Windai’s documentation, change settings, and write extensions. To customize Windai, just tell it what you want.
 
 ## Quick start
 
-With Rust and Cargo installed, choose either option from the repository root.
-
-**Build and run in one step**
+Run Windai from the repository root.
 
 ```sh
 cargo run -p tui
 ```
 
-**Build and run the release binary**
+Or build and run the release version.
 
 ```sh
 cargo build -p tui --release
 ./target/release/windai
 ```
 
-Enter `/login` to add a model. If you want to know how to do something or run into a problem, **ask Windai directly**. It can walk you through the next steps.
+The first time you start Windai, enter `/login` to add a language model.
 
 ## Mods
 
-A **Mod** is a Windai extension. It can configure models, guide the agent with system prompts, package reusable workflows as skills, and connect external tools through the Model Context Protocol (MCP). Use `/mods` to enable or disable Mods for the current topic.
+A Mod is a Windai extension that reloads automatically when you edit it. You can enable or disable Mods independently for each topic.
 
-## Approvals
+| Directory | Contents |
+| --- | --- |
+| `prompts` | Prompts |
+| `skills` | Skills |
+| `mcp` | Local Model Context Protocol (MCP) servers or `mcpServers` configuration |
+| `models` | Model lists by provider |
 
-Tell Windai when you want the agent to ask for approval. It can write the system prompt for you.
+## Features
 
-> Before you change a file or run a command, ask for my approval every time. Save this rule as a Mod and enable it for this topic.
-
-Windai pauses only the tool or model calls the agent flags for approval. You can **allow once** or **deny** each call.
+* [x] Multiple topics run independently in parallel
+* [x] Tasks can run synchronously or in the background
 
 ## Examples
 
-**Android · Termux** &nbsp; Windai compiled and running on the phone (left), writing an LSPosed module to block ads (right).
+### Approvals
 
-<p align="center">
-  <a href="docs/image/Screenshot1.jpg"><img src="docs/image/Screenshot1.jpg" width="42%" alt="Windai in Termux on Android showing the runtime and available models"></a>
-  <a href="docs/image/Screenshot2.jpg"><img src="docs/image/Screenshot2.jpg" width="42%" alt="LSPosed ad blocker development in Termux with the instance tree open"></a>
+Ask Windai to add approval rules to a Mod’s system prompt.
+
+> Create a Mod and enable it for this topic. Always ask for my approval before editing a file or running a command.
+
+Windai pauses a tool or model call only when the agent explicitly requests approval.
+
+### Android · Termux
+
+Using Windai in Termux on an Android phone to write an LSPosed module that blocks ads.
+
+<p align="left">
+  <a href="docs/image/Screenshot1.jpg"><img src="docs/image/Screenshot1.jpg" width="30%" alt="Windai in Termux on Android showing the runtime and available models"></a>
+  <a href="docs/image/Screenshot2.jpg"><img src="docs/image/Screenshot2.jpg" width="30%" alt="LSPosed ad blocker development in Termux with the instance tree open"></a>
 </p>
 
-**Desktop** &nbsp; A language model and an OCR model enabled together.
+### TUI
 
-<p align="center">
-  <a href="docs/image/Snipaste1.png"><img src="docs/image/Snipaste1.png" width="85%" alt="Desktop TUI with a language model and an OCR model selected"></a>
+A language model and an OCR model enabled together.
+
+<p align="left">
+  <a href="docs/image/Snipaste1.png"><img src="docs/image/Snipaste1.png" width="40%" alt="Desktop TUI with a language model and an OCR model selected"></a>
 </p>
 
 ## License
