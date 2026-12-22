@@ -9,6 +9,7 @@ use agent::handler::{PreparedPrompt, TaskSource};
 use agent::router::Router;
 use agent::tools::ToolId;
 use ai::AdapterType;
+use arc_swap::ArcSwap;
 use mcp::{BUILTIN_SOURCE, McpEvent, RegistryHandle, ServerId};
 use module::{ActiveView, ModInfo, ResourceDescriptor};
 use serde::Serialize;
@@ -47,11 +48,19 @@ pub struct ModelInfo {
 }
 
 #[derive(Clone)]
-pub struct Reader(Arc<RwLock<Arc<ActiveView>>>);
+pub struct ActiveViewReader(Arc<ArcSwap<ActiveView>>);
 
-impl Reader {
+impl ActiveViewReader {
+    fn new(view: Arc<ActiveView>) -> Self {
+        Self(Arc::new(ArcSwap::new(view)))
+    }
+
     pub fn snapshot(&self) -> Arc<ActiveView> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.0.load_full()
+    }
+
+    fn replace(&self, view: Arc<ActiveView>) {
+        self.0.store(view);
     }
 }
 
@@ -124,7 +133,7 @@ impl Source {
         factory: &RouterFactory,
     ) -> Result<Self> {
         let view = Arc::new(view);
-        let reader = Reader(Arc::new(RwLock::new(view.clone())));
+        let reader = ActiveViewReader::new(view.clone());
         let current = reader.clone();
         let registry = registry.filtered(move |id, config| {
             module_mcp::server(&current.snapshot(), &ServerId::new(&id.source, &id.name))
@@ -226,12 +235,7 @@ impl Source {
             self.current().resources.as_ref().map(|old| (old, changed)),
         ));
         let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        *self
-            .runtime
-            .resources
-            .0
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = view;
+        self.runtime.resources.replace(view);
         *cache = next;
         drop(cache);
         let _ = self.events.send(TopicEvent::ResourcesChanged);

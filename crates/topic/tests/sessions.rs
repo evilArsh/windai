@@ -558,7 +558,12 @@ async fn mod_snapshot_only_includes_visible_metadata_and_refreshes_after_rescan(
             .count(),
         2
     );
+    let reader = topic.runtime().await.unwrap().resources;
+    let enabled = reader.snapshot();
+    assert!(enabled.module("demo").is_some());
     topic.set_mod_enabled("demo", false).await.unwrap();
     assert!(topic.snapshot().await.unwrap().mods.is_empty());
+    assert!(reader.snapshot().module("demo").is_none());
+    assert!(enabled.module("demo").is_some());
     app.shutdown().await;
 }

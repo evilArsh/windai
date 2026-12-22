@@ -43,6 +43,7 @@ tools-macros = { path = "crates/tools-macros" }
 topic = { path = "crates/topic" }
 utils = { path = "crates/utils" }
 
+arc-swap = "1"
 futures = "0.3"
 regex = "1.12"
 tokio = { version = "1", features = ["full"] }

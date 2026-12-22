@@ -1,8 +1,8 @@
 use serde::Serialize;
 use tools::{tool, tool_router};
-use topic::Reader;
+use topic::ActiveViewReader;
 
-pub struct Skills(pub Reader);
+pub struct Skills(pub ActiveViewReader);
 
 #[derive(Serialize)]
 struct SkillList {

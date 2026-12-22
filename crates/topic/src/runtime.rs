@@ -65,7 +65,7 @@ impl RuntimeInfo {
 
 #[derive(Clone)]
 pub struct Runtime {
-    pub resources: crate::Reader,
+    pub resources: crate::ActiveViewReader,
     pub(crate) info: Arc<RuntimeInfo>,
     pub(crate) registry: RegistryHandle,
 }

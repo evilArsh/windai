@@ -8,7 +8,7 @@ use module::{ResourceKey, ResourceRegistry};
 use serde::Serialize;
 use std::{collections::BTreeMap, sync::Arc};
 use tools::ToolHost;
-use topic::{Allocator, TopicContext};
+use topic::{ActiveViewReader, Allocator, TopicContext};
 use utils::dirs::AppDirs;
 
 pub trait GuideContributor {
@@ -86,7 +86,7 @@ impl GuideRegistry {
         Ok(())
     }
 
-    pub fn view(self: &Arc<Self>, resources: &topic::Reader) -> GuideView {
+    pub fn view(self: &Arc<Self>, resources: &ActiveViewReader) -> GuideView {
         GuideView {
             registry: self.clone(),
             resources: resources.clone(),
@@ -144,7 +144,7 @@ impl GuideRegistry {
 #[derive(Clone)]
 pub struct GuideView {
     registry: Arc<GuideRegistry>,
-    resources: topic::Reader,
+    resources: ActiveViewReader,
 }
 
 impl GuideView {

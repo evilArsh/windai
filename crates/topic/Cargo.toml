@@ -9,6 +9,7 @@ repository.workspace = true
 quick-xml = { workspace = true }
 agent = { workspace = true }
 ai = { workspace = true }
+arc-swap = { workspace = true }
 log = { workspace = true }
 mcp = { workspace = true }
 module = { workspace = true }
