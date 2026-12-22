@@ -6,17 +6,17 @@ use tempfile::TempDir;
 use topic::{Allocator, Modules, TopicHandle};
 use utils::dirs::AppDirs;
 
-async fn guides(topic: &TopicHandle) -> guide::GuideView {
-    let registry =
-        std::sync::Arc::new(guide::GuideRegistry::builtin(module_builtin::registry()).unwrap());
-    registry.view(&topic.runtime().await.unwrap().resources)
+fn app_registry() -> guide::AppRegistry {
+    guide::AppRegistry::builtin(module_builtin::registry()).unwrap()
 }
 
 async fn apply(app: &mut App, modules: &Modules, topic: &TopicHandle, action: Action) {
     let Action::Request(Request::Edit(edit)) = action else {
         panic!("expected edit, got {action:?}")
     };
-    let result = edit.run(modules.clone(), topic, &guides(topic).await).await;
+    let result = edit
+        .run(modules.clone(), topic, app_registry().guides())
+        .await;
     if let Err(error) = &result {
         panic!("edit failed: {error}");
     }
@@ -34,7 +34,7 @@ async fn expect_edit_error(
         panic!("expected edit, got {action:?}")
     };
     let error = edit
-        .run(modules.clone(), topic, &guides(topic).await)
+        .run(modules.clone(), topic, app_registry().guides())
         .await
         .err()
         .unwrap()

@@ -1,4 +1,4 @@
-use guide::{GuideContributor, GuideRegistry, MOD_GUIDE, RULE_GUIDE};
+use guide::{AppRegistry, GuideContributor, MOD_GUIDE, RULE_GUIDE};
 use module::{ModPackage, ResourceProvider, ResourceRegistry, ResourceSnapshot};
 use std::sync::Arc;
 
@@ -29,7 +29,7 @@ impl Assets {
 }
 
 impl GuideContributor for Assets {
-    fn register(&self, registry: &mut GuideRegistry) -> guide::Result<()> {
+    fn register(&self, registry: &mut AppRegistry) -> guide::Result<()> {
         registry.register_host(Arc::new(Assets))?;
         registry.register_page(
             "assets",
@@ -44,27 +44,34 @@ impl GuideContributor for Assets {
 async fn third_party_providers_work_with_or_without_a_contributor() {
     let mut resources = ResourceRegistry::new();
     resources.register(Arc::new(AssetsProvider)).unwrap();
-    let mut guides = GuideRegistry::builtin(resources).unwrap();
-    let spec = &guides.page(MOD_GUIDE).unwrap().content;
+    let mut registry = AppRegistry::builtin(resources).unwrap();
+    let spec = &registry.guides().read(MOD_GUIDE).unwrap().content;
     assert!(spec["manifest"]["properties"].get("name").is_some());
     assert_eq!(spec["roots"], serde_json::json!({"assets":"assets"}));
-    assert!(guides.page("assets").is_none());
-    Assets.register(&mut guides).unwrap();
-    assert_eq!(guides.page("assets").unwrap().title, "Static files");
+    assert!(registry.guides().read("assets").is_err());
+    Assets.register(&mut registry).unwrap();
     assert_eq!(
-        guides.page("onboarding").unwrap().content[0],
+        registry.guides().read("assets").unwrap().title,
+        "Static files"
+    );
+    assert_eq!(
+        registry.guides().read("onboarding").unwrap().content[0],
         "Read the assets page."
     );
     assert!(
-        guides
+        registry
             .register_page("assets", "Other", "replacement")
             .is_err()
     );
-    assert_eq!(guides.page("assets").unwrap().title, "Static files");
     let tmp = tempfile::tempdir().unwrap();
-    let mut app = Arc::new(guides)
+    let (mut app, guides) = registry
         .open(module::AppDirs::under(tmp.path()), Default::default())
         .unwrap();
+    assert_eq!(guides.index()["assets"], "Static files");
+    assert_eq!(
+        guides.read("assets").unwrap().content[0],
+        "Add files to the asset directory."
+    );
     let topic = app.create_topic("work", tmp.path()).await.unwrap();
     let session = topic.open_session("first").await.unwrap();
     let router = session.router().await.unwrap();
@@ -79,8 +86,9 @@ async fn third_party_providers_work_with_or_without_a_contributor() {
 
 #[test]
 fn the_model_supplies_context_and_the_rule_example_runs() {
-    let guides = GuideRegistry::builtin(module_builtin::registry()).unwrap();
-    let syntax = &guides.page(RULE_GUIDE).unwrap().content;
+    let registry = AppRegistry::builtin(module_builtin::registry()).unwrap();
+    let guides = registry.guides();
+    let syntax = &guides.read(RULE_GUIDE).unwrap().content;
     assert_eq!(
         syntax["syntax"],
         schemars::schema_for!(rule::Rule).to_value()
@@ -93,7 +101,7 @@ fn the_model_supplies_context_and_the_rule_example_runs() {
         .unwrap();
     assert_eq!(body, serde_json::json!({"stream":true}));
     assert!(syntax.get("$ctx").is_none());
-    let models = &guides.page("models").unwrap().content;
+    let models = &guides.read("models").unwrap().content;
     assert_eq!(models["rule_syntax"], RULE_GUIDE);
     let context = &models["$ctx"]["properties"];
     assert!(context.get("name").is_some());

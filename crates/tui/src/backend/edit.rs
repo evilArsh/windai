@@ -1,5 +1,5 @@
 use agent::context::ModelId;
-use guide::GuideView;
+use guide::GuideRegistry;
 use module::{ModFiles, ModPackage, ModPreview};
 use module_models::{ModelKey, ModelRule, RulePreview};
 use serde_json::Value;
@@ -34,7 +34,7 @@ impl EditRequest {
         self,
         modules: Modules,
         topic: &TopicHandle,
-        guides: &GuideView,
+        guides: &GuideRegistry,
     ) -> Result<EditReply> {
         Ok(match self {
             Self::Help(id) => EditReply::Help(guides.read(id)?.clone()),

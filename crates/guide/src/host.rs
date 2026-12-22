@@ -1,4 +1,4 @@
-use crate::{GuidePage, GuideRegistry, GuideView, TopicTools};
+use crate::{AppRegistry, GuidePage, GuideRegistry, TopicTools};
 use agent::error::Result;
 use agent::tools::ToolId;
 use module::{ModFiles, ModPackage, ResourceDiagnostic};
@@ -21,21 +21,21 @@ struct RuleExample {
 }
 
 pub struct GuideTools {
-    view: GuideView,
+    guides: Arc<GuideRegistry>,
     modules: Modules,
     routes: Arc<ToolRouter<Self>>,
 }
 
 impl GuideTools {
-    pub(crate) fn register(registry: &mut GuideRegistry) -> Result<()> {
+    pub(crate) fn register(registry: &mut AppRegistry) -> Result<()> {
         let mut routes = Self::management();
         if registry.resources().contains(module_models::RESOURCE_TYPE) {
             routes.merge(Self::rules())?;
         }
         let routes = Arc::new(routes);
-        registry.register_source(Self::SOURCE, move |registry, context| {
+        registry.register_source(Self::SOURCE, move |guides, context| {
             Arc::new(Self {
-                view: registry.view(&context.runtime.resources),
+                guides: guides.clone(),
                 modules: context.modules.clone(),
                 routes: routes.clone(),
             })
@@ -58,7 +58,7 @@ impl GuideTools {
         description = "List available instructions, file formats and examples. Read the relevant page before editing."
     )]
     pub fn list(&self) -> BTreeMap<&str, &str> {
-        self.view.index()
+        self.guides.index()
     }
 
     #[tool(description = "Read a guide page, including its workflow and schemas.")]
@@ -67,7 +67,7 @@ impl GuideTools {
         /// Page ID from guide/list
         id: String,
     ) -> Result<&GuidePage> {
-        self.view.read(&id)
+        self.guides.read(&id)
     }
 
     #[tool(description = "List installed Mods, including disabled ones.")]

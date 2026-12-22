@@ -3,7 +3,7 @@ use agent::error::CoreError;
 use agent::router::CatalogQuery;
 use agent::tools::SessionIdentity;
 use futures::StreamExt;
-use guide::{AgentTools, GuideRegistry, TopicTools};
+use guide::{AgentTools, AppRegistry, TopicTools};
 use module::ModFiles;
 use module_models::{ModelKey, ModelRule};
 use serde_json::{Value, json};
@@ -93,11 +93,9 @@ async fn application_hosts_survive_router_updates_but_are_not_saved_with_topics(
     let tmp = TempDir::new().unwrap();
     let dirs = AppDirs::under(tmp.path());
     let host: Arc<dyn ToolHost> = Arc::new(Application);
-    let mut registry = GuideRegistry::builtin(module_builtin::registry()).unwrap();
+    let mut registry = AppRegistry::builtin(module_builtin::registry()).unwrap();
     registry.register_host(host).unwrap();
-    let mut app = Arc::new(registry)
-        .open(dirs.clone(), Default::default())
-        .unwrap();
+    let (mut app, _) = registry.open(dirs.clone(), Default::default()).unwrap();
     let topic = app.create_topic("work", tmp.path()).await.unwrap();
     let session = topic.open_session("first").await.unwrap();
     let query = CatalogQuery {
@@ -135,8 +133,12 @@ async fn application_hosts_survive_router_updates_but_are_not_saved_with_topics(
 
 #[test]
 fn application_hosts_cannot_shadow_builtin_or_other_application_hosts() {
-    let mut registry = GuideRegistry::builtin(module_builtin::registry()).unwrap();
+    let mut registry = AppRegistry::builtin(module_builtin::registry()).unwrap();
     registry.register_host(Arc::new(Application)).unwrap();
+    assert!(matches!(
+        registry.register_source("guide", |_, _| Arc::new(Application)),
+        Err(CoreError::ToolNameConflict { name }) if name == "guide"
+    ));
     for (expected, host) in [
         ("application", Arc::new(Application) as Arc<dyn ToolHost>),
         ("nodes", Arc::new(AgentTools)),

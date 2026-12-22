@@ -1,5 +1,5 @@
 use crate::{GuideRegistry, Result};
-use module::{MOD_MANIFEST, Manifest};
+use module::{MOD_MANIFEST, Manifest, ResourceRegistry};
 use rule::{Operation, Rule};
 use schemars::{Schema, schema_for};
 use serde::Serialize;
@@ -31,9 +31,8 @@ struct ModelGuide {
     workflow: &'static [&'static str],
 }
 
-pub fn register(registry: &mut GuideRegistry) -> Result<()> {
-    let roots = registry
-        .resources()
+pub fn register(registry: &mut GuideRegistry, resources: &ResourceRegistry) -> Result<()> {
+    let roots = resources
         .iter()
         .map(|p| (p.resource_type().to_owned(), p.default_root()))
         .collect();
@@ -62,7 +61,7 @@ pub fn register(registry: &mut GuideRegistry) -> Result<()> {
         },
     )?;
     let models = module_models::RESOURCE_TYPE;
-    if registry.resources().contains(models) {
+    if resources.contains(models) {
         let guide = ModelGuide {
             provider: schema_for!(module_models::ProviderFile),
             rule_syntax: RULE_GUIDE,
@@ -79,7 +78,7 @@ pub fn register(registry: &mut GuideRegistry) -> Result<()> {
         registry.register_page(models, "Model provider JSON", guide)?;
     }
     let mcp = module_mcp::RESOURCE_TYPE;
-    if registry.resources().contains(mcp) {
+    if resources.contains(mcp) {
         registry.register_page(
             mcp,
             module_mcp::SERVERS_FILE,
@@ -87,7 +86,7 @@ pub fn register(registry: &mut GuideRegistry) -> Result<()> {
         )?;
     }
     let prompts = module_prompts::RESOURCE_TYPE;
-    if registry.resources().contains(prompts) {
+    if resources.contains(prompts) {
         registry.register_page(
             prompts,
             "Prompt file extensions",
@@ -95,7 +94,7 @@ pub fn register(registry: &mut GuideRegistry) -> Result<()> {
         )?;
     }
     let skills = module_skills::RESOURCE_TYPE;
-    if registry.resources().contains(skills) {
+    if resources.contains(skills) {
         let format = format!(
             "Each directory contains a {} with name and description in YAML front matter followed by instructions.",
             module_skills::SKILL_FILE

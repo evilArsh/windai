@@ -102,7 +102,7 @@ pub struct Current {
 
 pub struct Backend {
     allocator: Allocator,
-    guides: guide::GuideView,
+    guides: Arc<guide::GuideRegistry>,
     topic: Arc<TopicHandle>,
     cache: Cache,
 }
@@ -123,10 +123,9 @@ impl Backend {
         })?;
         let hash = Sha256::digest(work.as_os_str().as_encoded_bytes());
         let id = nanoid::nanoid!(21, &nanoid::alphabet::SAFE, |size| hash[..size].to_vec());
-        let mut guides = guide::GuideRegistry::builtin(module_builtin::registry())?;
-        guides.register_host(Arc::new(TuiTools))?;
-        let guides = Arc::new(guides);
-        let mut allocator = guides.open(dirs.clone(), Default::default())?;
+        let mut registry = guide::AppRegistry::builtin(module_builtin::registry())?;
+        registry.register_host(Arc::new(TuiTools))?;
+        let (mut allocator, guides) = registry.open(dirs.clone(), Default::default())?;
         let topic = match allocator.open_topic(&id).await {
             Err(TopicError::Io { path, source })
                 if source.kind() == ErrorKind::NotFound && path == dirs.topic_dir(&id) =>
@@ -135,7 +134,6 @@ impl Backend {
             }
             other => other?,
         };
-        let guides = guides.view(&topic.runtime().await?.resources);
         let snapshot = topic.snapshot().await?;
         if snapshot.work_directory != work {
             return Err(TopicError::TopicFile {

@@ -18,9 +18,9 @@ use utils::{client, dirs::AppDirs};
 const WAIT: Duration = Duration::from_secs(20);
 
 fn open(dirs: AppDirs) -> Allocator {
-    std::sync::Arc::new(guide::GuideRegistry::builtin(module_builtin::registry()).unwrap())
-        .open(dirs, Default::default())
-        .unwrap()
+    let registry = guide::AppRegistry::builtin(module_builtin::registry()).unwrap();
+    let (allocator, _) = registry.open(dirs, Default::default()).unwrap();
+    allocator
 }
 
 fn model(dirs: &AppDirs, listener: &TcpListener, source: &str, key: &str, temperature: f64) {
@@ -938,7 +938,11 @@ async fn model_manages_a_mod_in_its_topic_and_observes_the_changes_on_the_next_c
     let dirs = AppDirs::under(tmp.path().join("data"));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     model(&dirs, &listener, "one", "private-provider-token", 0.2);
-    let mut app = open(dirs.clone());
+    let mut registry = guide::AppRegistry::builtin(module_builtin::registry()).unwrap();
+    registry
+        .register_page("library", "Library guide", "Example")
+        .unwrap();
+    let (mut app, guides) = registry.open(dirs.clone(), Default::default()).unwrap();
     let topic = app.create_topic("work", tmp.path()).await.unwrap();
     let agent = topic.open_session("draft").await.unwrap();
     let mut events = agent.subscribe();
@@ -996,11 +1000,13 @@ async fn model_manages_a_mod_in_its_topic_and_observes_the_changes_on_the_next_c
         result(&second, "identity")["session"]["session_id"],
         "draft"
     );
-    assert_eq!(result(&second, "list")["mods"], "Mod format");
-    assert_eq!(
-        result(&second, "read")["content"]["roots"]["models"],
-        "models"
-    );
+    let pages = result(&second, "list");
+    assert_eq!(pages, json!(guides.index()));
+    assert_eq!(pages["mods"], "Mod format");
+    assert_eq!(pages["library"], "Library guide");
+    let page = result(&second, "read");
+    assert_eq!(page, json!(guides.read("mods").unwrap()));
+    assert_eq!(page["content"]["roots"]["models"], "models");
     assert_eq!(result(&second, "environment")["TopicId"], "work");
     assert_eq!(result(&second, "inspect")["enabled_mods"], json!(["one"]));
     let draft = json!({
