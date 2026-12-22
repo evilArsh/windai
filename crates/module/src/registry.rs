@@ -18,7 +18,7 @@ impl ResourceRegistry {
         if !is_name(resource_type) {
             return Err(Error::InvalidResourceType(resource_type.to_owned()));
         }
-        if self.get(resource_type).is_some() {
+        if self.contains(resource_type) {
             return Err(Error::DuplicateResourceType(resource_type.to_owned()));
         }
         let root = provider.default_root();
@@ -45,6 +45,10 @@ impl ResourceRegistry {
             || self
                 .iter()
                 .any(|p| path.starts_with(p.default_root()) && p.owns(path))
+    }
+
+    pub fn contains(&self, resource_type: &str) -> bool {
+        self.get(resource_type).is_some()
     }
 
     pub fn get(&self, resource_type: &str) -> Option<&Arc<dyn ResourceProvider>> {

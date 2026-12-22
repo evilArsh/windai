@@ -29,11 +29,7 @@ pub struct GuideTools {
 impl GuideTools {
     pub(crate) fn register(registry: &mut GuideRegistry) -> Result<()> {
         let mut routes = Self::management();
-        if registry
-            .resources()
-            .get(module_models::RESOURCE_TYPE)
-            .is_some()
-        {
+        if registry.resources().contains(module_models::RESOURCE_TYPE) {
             routes.merge(Self::rules())?;
         }
         let routes = Arc::new(routes);

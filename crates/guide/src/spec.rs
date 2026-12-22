@@ -62,7 +62,7 @@ pub fn register(registry: &mut GuideRegistry) -> Result<()> {
         },
     )?;
     let models = module_models::RESOURCE_TYPE;
-    if registry.resources().get(models).is_some() {
+    if registry.resources().contains(models) {
         let guide = ModelGuide {
             provider: schema_for!(module_models::ProviderFile),
             rule_syntax: RULE_GUIDE,
@@ -79,7 +79,7 @@ pub fn register(registry: &mut GuideRegistry) -> Result<()> {
         registry.register_page(models, "Model provider JSON", guide)?;
     }
     let mcp = module_mcp::RESOURCE_TYPE;
-    if registry.resources().get(mcp).is_some() {
+    if registry.resources().contains(mcp) {
         registry.register_page(
             mcp,
             module_mcp::SERVERS_FILE,
@@ -87,7 +87,7 @@ pub fn register(registry: &mut GuideRegistry) -> Result<()> {
         )?;
     }
     let prompts = module_prompts::RESOURCE_TYPE;
-    if registry.resources().get(prompts).is_some() {
+    if registry.resources().contains(prompts) {
         registry.register_page(
             prompts,
             "Prompt file extensions",
@@ -95,7 +95,7 @@ pub fn register(registry: &mut GuideRegistry) -> Result<()> {
         )?;
     }
     let skills = module_skills::RESOURCE_TYPE;
-    if registry.resources().get(skills).is_some() {
+    if registry.resources().contains(skills) {
         let format = format!(
             "Each directory contains a {} with name and description in YAML front matter followed by instructions.",
             module_skills::SKILL_FILE

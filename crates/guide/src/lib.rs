@@ -35,20 +35,12 @@ impl GuideRegistry {
                 context.runtime.environment().current_work_directory.clone(),
             ))
         })?;
-        if registry
-            .resources()
-            .get(module_skills::RESOURCE_TYPE)
-            .is_some()
-        {
+        if registry.resources().contains(module_skills::RESOURCE_TYPE) {
             registry.register_source(skills::Skills::SOURCE, |_, context| {
                 Arc::new(skills::Skills(context.runtime.resources.clone()))
             })?;
         }
-        if registry
-            .resources()
-            .get(module_mcp::RESOURCE_TYPE)
-            .is_some()
-        {
+        if registry.resources().contains(module_mcp::RESOURCE_TYPE) {
             registry.register_source(mcp::Mcp::SOURCE, |_, context| {
                 Arc::new(mcp::Mcp(context.runtime.registry().clone()))
             })?;

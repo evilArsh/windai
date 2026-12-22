@@ -26,7 +26,9 @@ pub struct GuidePage {
 type Factory = dyn Fn(&Arc<GuideRegistry>, &TopicContext) -> Arc<dyn ToolHost> + Send + Sync;
 
 pub struct GuideRegistry {
+    /// 保存已注册的资源提供者，例如 models、skills、mcp
     resources: ResourceRegistry,
+    /// 帮助文档
     pages: BTreeMap<String, GuidePage>,
     sources: BTreeMap<String, Box<Factory>>,
 }
