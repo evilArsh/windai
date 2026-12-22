@@ -19,10 +19,7 @@ futures = { workspace = true }
 guide = { workspace = true }
 module = { workspace = true }
 module-builtin = { workspace = true }
-module-mcp = { workspace = true }
 module-models = { workspace = true }
-module-prompts = { workspace = true }
-module-skills = { workspace = true }
 nanoid = { workspace = true }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
 rule = { workspace = true }

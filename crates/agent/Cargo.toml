@@ -10,7 +10,6 @@ tools = { workspace = true }
 ai = { workspace = true }
 rule = { workspace = true }
 utils = { workspace = true }
-async-stream = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
@@ -27,8 +26,8 @@ strum = { workspace = true }
 log = { workspace = true }
 
 [dev-dependencies]
+async-stream = { workspace = true }
 jsonschema = { workspace = true }
-dirs = { workspace = true }
 dotenvy = { workspace = true }
 env_logger = { workspace = true }
 tempfile = { workspace = true }
