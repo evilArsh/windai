@@ -255,8 +255,7 @@ impl ResourceProvider for ModelsProvider {
         let descriptors = catalog
             .iter()
             .map(|model| {
-                let key = ResourceKey::new(package.name(), RESOURCE_TYPE, model.name.clone())
-                    .expect("model names are non-empty");
+                let key = ResourceKey::new(package.name(), RESOURCE_TYPE, model.name.clone());
                 ResourceDescriptor::new(key, model.name.clone(), Some(model.description.clone()))
             })
             .collect();

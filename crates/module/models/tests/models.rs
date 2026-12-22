@@ -57,8 +57,28 @@ fn loads_models_and_keeps_mods_independently_addressable() {
     assert_eq!(models[0].source, "demo");
     assert_eq!(models[0].adapter, AdapterType::OpenAIResponses);
     assert_eq!(models[0].api_key, "secret");
-    let key = module::ResourceKey::new("demo", "models", "chat").unwrap();
+    let key = module::ResourceKey::new("demo", "models", "chat");
     assert_eq!(get(&view, &key).unwrap().name, "chat");
+}
+
+#[test]
+fn provider_rejects_empty_model_names() {
+    let (_temp, store) = setup(
+        r#"{
+          "provider":"demo", "adapter":"openai_completion", "base_url":"url", "api_key":"key",
+          "models":[{"name":""}]
+        }"#,
+    );
+    let snapshot = store.snapshot();
+    assert_eq!(
+        snapshot.status("demo", "models"),
+        Some(ResourceStatus::Failed)
+    );
+    assert!(
+        snapshot.diagnostics()[0]
+            .reason
+            .contains("invalid model name")
+    );
 }
 
 #[test]

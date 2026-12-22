@@ -61,7 +61,7 @@ async fn resource_pages_follow_each_topics_active_view() {
     let file = root.join("prompts/style.md");
     std::fs::write(&file, "style").unwrap();
     let demo = "demo";
-    let key = module::ResourceKey::new(demo, module_prompts::RESOURCE_TYPE, "style.md").unwrap();
+    let key = module::ResourceKey::new(demo, module_prompts::RESOURCE_TYPE, "style.md");
     let mut registry = GuideRegistry::builtin(module_builtin::registry()).unwrap();
     registry
         .register_resource_page(key, "style", "Style guide", "Example")

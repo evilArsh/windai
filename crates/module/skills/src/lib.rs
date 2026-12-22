@@ -149,15 +149,9 @@ fn walk(
                 .strip_prefix(root)
                 .unwrap_or(&skill_file)
                 .to_path_buf();
-            let key =
-                ResourceKey::new(package.name(), RESOURCE_TYPE, name.clone()).map_err(|error| {
-                    ScanError {
-                        path: skill_file.clone(),
-                        reason: error.to_string(),
-                    }
-                })?;
+            let key = ResourceKey::new(package.name(), RESOURCE_TYPE, name.clone());
             skills.insert(
-                name.clone(),
+                name,
                 Skill {
                     key,
                     description,

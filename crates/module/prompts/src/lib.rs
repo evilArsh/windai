@@ -136,14 +136,9 @@ fn scan_root(
         })?;
         update_digest(&mut digest, &path, package.root(), &content);
         let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-        let key = ResourceKey::new(package.name(), RESOURCE_TYPE, id.clone()).map_err(|error| {
-            ScanError {
-                path: path.clone(),
-                reason: error.to_string(),
-            }
-        })?;
+        let key = ResourceKey::new(package.name(), RESOURCE_TYPE, id.clone());
         prompts.insert(
-            id.clone(),
+            id,
             Prompt {
                 key,
                 content,

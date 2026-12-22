@@ -14,8 +14,6 @@ pub enum Error {
     InvalidModName,
     #[error("invalid resource type: {0}")]
     InvalidResourceType(String),
-    #[error("invalid resource identifier: {0}")]
-    InvalidResourceId(String),
     #[error("path escapes mod root: {0}")]
     UnsafePath(PathBuf),
     #[error("mod root is not a directory: {0}")]

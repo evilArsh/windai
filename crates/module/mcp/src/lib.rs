@@ -162,8 +162,7 @@ fn loaded_catalog(
     let descriptors = catalog
         .iter()
         .map(|definition| {
-            let key = ResourceKey::new(package.name(), RESOURCE_TYPE, definition.name.clone())
-                .expect("MCP server names are non-empty");
+            let key = ResourceKey::new(package.name(), RESOURCE_TYPE, definition.name.clone());
             ResourceDescriptor::new(key, definition.name.clone(), definition.description.clone())
         })
         .collect();

@@ -144,7 +144,7 @@ impl module::ResourceCatalog for TestCatalog {}
 fn active_view_filters_slots_and_downcasts_catalogs() {
     let mod_name = "demo".to_owned();
     let kind = "skills";
-    let key = ResourceKey::new(mod_name.clone(), kind, "one").unwrap();
+    let key = ResourceKey::new(mod_name.clone(), kind, "one");
     let descriptor = ResourceDescriptor::new(key, "One", None);
     let diagnostic = ResourceDiagnostic::new(
         mod_name.clone(),
