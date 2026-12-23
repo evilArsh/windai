@@ -64,7 +64,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Generate changelog
+      - name: Prepare the build summary and release notes
         if: steps.version.outputs.sha != ''
         env:
           SHA: ${{ steps.version.outputs.sha }}
@@ -80,6 +80,7 @@ jobs:
           cat CHANGELOG.md >> "$GITHUB_STEP_SUMMARY"
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             cp .github/release/template.md DOWNLOADS.md
+            cp .github/release/release.md RELEASE.md
           fi
 
       - uses: actions/upload-artifact@v7
@@ -89,6 +90,7 @@ jobs:
           path: |
             CHANGELOG.md
             DOWNLOADS.md
+            RELEASE.md
           if-no-files-found: error
           overwrite: true
 
@@ -265,10 +267,10 @@ jobs:
 
           packages=(windai-*.tar.gz windai-*.zip)
           sha256sum "${packages[@]}" > SHA256SUMS
-          sed -i "s|{{repository}}|$GH_REPO|g" DOWNLOADS.md
+          encoded_tag=$(jq -rn --arg tag "$TAG" '$tag | @uri')
+          sed -i -e "s|{{repository}}|$GH_REPO|g" -e "s|{{tag}}|$encoded_tag|g" DOWNLOADS.md
 
           # Match each template link to an actual file, including the checksum list.
-          encoded_tag=$(jq -rn --arg tag "$TAG" '$tag | @uri')
           base="$GITHUB_SERVER_URL/$GH_REPO/releases/download/$encoded_tag"
           for file in "${packages[@]}" SHA256SUMS; do
             key=${file#"windai-$VERSION-"}
@@ -285,8 +287,17 @@ jobs:
             exit 1
           fi
 
-          # Preserve handwritten notes and remove generated sections from previous runs.
-          cp DOWNLOADS.md notes.md
+          # Keep release text out of download link substitution. Reuse the markers
+          # that previously enclosed the changelog so reruns replace either format.
+          {
+            cat DOWNLOADS.md
+            echo '<!-- windai:begin -->'
+            echo
+            cat RELEASE.md
+            printf '\n<!-- windai:end -->\n'
+          } > notes.md
+
+          # Preserve notes added manually outside the generated sections.
           if gh release view --json body --jq '.body // ""' -- "$TAG" > existing.md; then
             sed -e '/^<!-- windai:downloads -->/,/^<!-- windai:\/downloads -->/d' \
                 -e '/^<!-- windai:begin -->/,/^<!-- windai:end -->/d' existing.md >> notes.md

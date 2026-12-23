@@ -12,6 +12,10 @@ These conventions apply to all agents working in this repository.
 
 The repository's `.env` file contains provider settings that agents may use for live requests.
 
+## Release preparation
+
+Use the [windai-release skill](.agents/skills/windai-release/SKILL.md) whenever preparing a Windai release.
+
 ## Design reference
 
 [Session execution and recovery](docs/agent.md) provides background on the current design. Its contents are nonbinding and must not constrain architectural decisions or code changes.
