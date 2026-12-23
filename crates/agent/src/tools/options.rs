@@ -21,6 +21,7 @@ use tools::{Capability, ToolCapabilities};
     Default,
     strum::AsRefStr,
     strum::EnumString,
+    strum::Display,
     JsonSchema,
 )]
 #[strum(serialize_all = "snake_case")]
@@ -129,6 +130,16 @@ mod tests {
     use super::*;
     use schemars::schema_for;
     use serde_json::json;
+
+    #[test]
+    fn mode_display_matches_option_values() {
+        for (mode, value) in [(Mode::Sync, "sync"), (Mode::Background, "background")] {
+            assert_eq!(mode.to_string(), value);
+            assert_eq!(mode.as_ref(), value);
+            assert_eq!(value.parse::<Mode>().unwrap(), mode);
+            assert_eq!(json!(mode), value);
+        }
+    }
 
     #[test]
     fn schema_keys_match_capabilities_and_allow_omission() {

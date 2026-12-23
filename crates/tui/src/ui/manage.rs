@@ -6,7 +6,7 @@ use super::layout::{centered, fit, inset};
 use super::text::Document;
 use super::theme::{GOLD, LINE, MINT, MUTED, PANEL, RED, TEXT, fg};
 use super::widgets::Buttons;
-use super::{Action, App, Reason};
+use super::{Action, App, Reason, model_name};
 use crate::backend::{Catalog, EditReply, EditRequest, Request, Resource};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
@@ -118,7 +118,7 @@ impl Management {
     pub(super) fn disable(item: Resource) -> Self {
         let name = match &item {
             Resource::Mod(name) => name.clone(),
-            Resource::Model(id) => format!("{}/{}", id.source, id.name),
+            Resource::Model(id) => model_name(&id.source, &id.name),
         };
         let body = format!("Disabling {name} leaves this topic without a chat model.");
         Self {
@@ -433,7 +433,8 @@ impl Management {
                 Target::Login(_) => "Add a model".into(),
                 Target::Files(files) => format!("Mod · {}", files.name),
                 Target::Rule(rule) => {
-                    format!("Model rule · {}/{}", rule.target.source, rule.target.model)
+                    let name = model_name(&rule.target.source, &rule.target.model);
+                    format!("Model rule · {name}")
                 }
                 Target::Disable(_) => return,
             }

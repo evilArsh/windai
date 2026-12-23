@@ -1,4 +1,3 @@
-use super::Action;
 use super::arguments::visible_text;
 use super::keys::scroll;
 use super::layout::{centered, inset};
@@ -6,7 +5,9 @@ use super::text::Document;
 use super::theme::{GOLD, MINT, MUTED, PANEL, SKY, TEXT, fg};
 use super::transcript::Pane;
 use super::widgets::Buttons;
+use super::{Action, model_name};
 use crate::backend::{Approval, ApprovalId, Current, Request};
+use agent::tools::ToolId;
 use ai::Content;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::Frame;
@@ -157,7 +158,7 @@ impl Approvals {
     }
 }
 
-fn details(item: &Approval, width: u16) -> Document {
+fn header(item: &Approval, width: u16, target_label: &str, target_name: &str) -> Document {
     let mut doc = Document::new(width);
     let mut field = |label: &str, value: &str| {
         doc.push(Line::from(vec![
@@ -178,52 +179,53 @@ fn details(item: &Approval, width: u16) -> Document {
         .join(" → ");
     field("Call path", &path);
     if let Some(model) = &item.model {
-        field("Caller", &format!("{}/{}", model.source, model.name));
+        field("Caller", &model_name(&model.source, &model.name));
     }
-    let spawn = &item.spawn;
-    let mode = if spawn.info.is_detached() {
-        "Background"
-    } else {
-        "Sync"
-    };
-    let inherit = if spawn.info.options.fork {
-        " · Inherits history"
-    } else {
-        ""
-    };
-    field("Node", &format!("#{} · {mode}{inherit}", item.id.node));
+    let options = item.spawn.info.options;
+    let mut node = format!("#{} · {}", item.id.node, options.mode);
+    if options.fork {
+        node.push_str(" · Inherits history");
+    }
+    field("Node", &node);
     field("Call ID", &item.id.call_id);
-    let id = &spawn.info.tool;
-    if id.is_model() {
-        field("Target model", &format!("{}/{}", id.source, id.tool_name));
-    } else {
-        let name = format!("{}/{}", id.server_name, id.tool_name);
-        if id.source == BUILTIN_SOURCE {
-            field("Tool", &name);
-            if let Some(scope) = guide::approval_scope(id) {
-                field("Scope", scope);
-            }
-        } else {
-            field("Tool", &format!("{}/{name}", id.source));
-        }
-    }
+    field(target_label, target_name);
     doc.push("");
     doc.raw("Arguments", fg(MINT).bold());
-    if id.is_model() {
-        for part in &spawn.input.content {
-            match part {
-                Content::Text { content } => doc.raw(&visible_text(content), fg(TEXT)),
-                Content::Image { .. } => doc.raw("Image", fg(MUTED)),
-                Content::File { source, .. } => doc.raw(
-                    &visible_text(source.as_deref().unwrap_or("Attachment")),
-                    fg(MUTED),
-                ),
-                Content::Audio { .. } => doc.raw("Audio", fg(MUTED)),
-                _ => doc.raw("Other content", fg(MUTED)),
-            }
+    doc
+}
+
+fn tool_path(id: &ToolId) -> String {
+    if id.source == BUILTIN_SOURCE {
+        format!("{}/{}", id.server_name, id.tool_name)
+    } else {
+        format!("{}/{}/{}", id.source, id.server_name, id.tool_name)
+    }
+}
+
+fn details(item: &Approval, width: u16) -> Document {
+    let spawn = &item.spawn;
+    let id = &spawn.info.tool;
+    if !id.is_model() {
+        let mut doc = header(item, width, "Tool", &tool_path(id));
+        if let Some(value) = spawn.params() {
+            doc.raw(&format!("{value:#}"), fg(TEXT));
         }
-    } else if let Some(value) = spawn.params() {
-        doc.raw(&format!("{value:#}"), fg(TEXT));
+        return doc;
+    }
+
+    let name = model_name(&id.source, &id.tool_name);
+    let mut doc = header(item, width, "Target model", &name);
+    for part in &spawn.input.content {
+        match part {
+            Content::Text { content } => doc.raw(&visible_text(content), fg(TEXT)),
+            Content::Image { .. } => doc.raw("Image", fg(MUTED)),
+            Content::File { source, .. } => doc.raw(
+                &visible_text(source.as_deref().unwrap_or("Attachment")),
+                fg(MUTED),
+            ),
+            Content::Audio { .. } => doc.raw("Audio", fg(MUTED)),
+            _ => doc.raw("Other content", fg(MUTED)),
+        }
     }
     doc
 }

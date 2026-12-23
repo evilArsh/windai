@@ -11,7 +11,7 @@ mod spec;
 
 pub use agent::error::{CoreError as GuideError, Result};
 pub use app::{AppRegistry, GuideContributor};
-pub use host::{GuideTools, approval_scope};
+pub use host::GuideTools;
 pub use nodes::AgentTools;
 pub use registry::{GuidePage, GuideRegistry};
 pub use scope::{SessionMessage, SessionPage, SessionReport, TopicTools};

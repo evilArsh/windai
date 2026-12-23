@@ -1,6 +1,5 @@
-use crate::{AppRegistry, GuidePage, GuideRegistry, TopicTools};
+use crate::{AppRegistry, GuidePage, GuideRegistry};
 use agent::error::Result;
-use agent::tools::ToolId;
 use module::{ModFiles, ModPackage, ResourceDiagnostic};
 use module_models::{ModelKey, ModelRule, RulePreview};
 use schemars::JsonSchema;
@@ -135,40 +134,11 @@ impl GuideTools {
     }
 }
 
-pub fn approval_scope(id: &ToolId) -> Option<&'static str> {
-    if id.source != tools::BUILTIN_SOURCE || id.host_source != id.server_name {
-        return None;
-    }
-    match (id.host_source.as_str(), id.tool_name.as_str()) {
-        (GuideTools::SOURCE, GuideTools::WRITE_RULE_TOOL_NAME) => {
-            Some("All topics using this model")
-        }
-        (GuideTools::SOURCE, GuideTools::UPDATE_TOOL_NAME) => Some("All topics using this Mod"),
-        (GuideTools::SOURCE, GuideTools::INSTALL_TOOL_NAME) => Some("Shared Mod directory"),
-        (TopicTools::SOURCE, _) => Some("This topic"),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{GuideTools, approval_scope};
-    use agent::tools::ToolId;
+    use super::GuideTools;
     use serde_json::json;
     use tools::{BUILTIN_SOURCE, ToolRequest};
-
-    #[test]
-    fn only_the_registered_host_can_supply_a_builtin_approval_scope() {
-        let mut id = ToolId::new(
-            GuideTools::SOURCE,
-            BUILTIN_SOURCE,
-            GuideTools::SOURCE,
-            GuideTools::WRITE_RULE_TOOL_NAME,
-        );
-        assert_eq!(approval_scope(&id), Some("All topics using this model"));
-        id.host_source = "mcp".into();
-        assert!(approval_scope(&id).is_none());
-    }
 
     #[test]
     fn rule_tools_reject_fields_outside_their_own_inputs() {
@@ -176,12 +146,9 @@ mod tests {
         let target = json!({"source":"demo","model":"chat"});
         let change = json!({"source":"demo","model":"chat","revision":"r","rule":null});
         for (tool, arguments) in [
-            (GuideTools::READ_RULE_TOOL_NAME, target),
-            (GuideTools::WRITE_RULE_TOOL_NAME, change.clone()),
-            (
-                GuideTools::PREVIEW_RULE_TOOL_NAME,
-                json!({"change": change, "body": {}}),
-            ),
+            ("read_rule", target),
+            ("write_rule", change.clone()),
+            ("preview_rule", json!({"change": change, "body": {}})),
         ] {
             let mut request = ToolRequest {
                 source: BUILTIN_SOURCE.into(),
@@ -204,7 +171,7 @@ mod tests {
         let mut request = ToolRequest {
             source: BUILTIN_SOURCE.into(),
             server_name: GuideTools::SOURCE.into(),
-            tool_name: GuideTools::WRITE_RULE_TOOL_NAME.into(),
+            tool_name: "write_rule".into(),
             arguments: json!({"source":"demo","model":"chat","revision":"r1"}),
         };
         assert!(routes.validate(&request).is_err());

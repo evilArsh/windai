@@ -127,6 +127,10 @@ struct Notice {
     until: Instant,
 }
 
+fn model_name(source: &str, name: &str) -> String {
+    format!("{source}/{name}")
+}
+
 fn tool_name(name: &str) -> String {
     ToolId::from_full_name(name).map_or_else(
         || name.rsplit(SEPARATOR).next().unwrap_or(name).to_owned(),

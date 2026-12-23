@@ -9,9 +9,10 @@ use ai::{Content, Message, Role};
 use crossterm::event::{Event, KeyCode};
 use serde_json::json;
 use std::sync::Arc;
+use tools::BUILTIN_SOURCE;
 use unicode_width::UnicodeWidthStr;
 
-fn request(session: &str) -> Arc<Approval> {
+fn request_for(session: &str, spawn: Spawn) -> Arc<Approval> {
     Arc::new(Approval {
         id: ApprovalId {
             topic: "workspace".into(),
@@ -25,7 +26,14 @@ fn request(session: &str) -> Arc<Approval> {
             source: "demo".into(),
             name: "chat".into(),
         }),
-        spawn: Spawn::new(
+        spawn,
+    })
+}
+
+fn request(session: &str) -> Arc<Approval> {
+    request_for(
+        session,
+        Spawn::new(
             ToolId::new("local", "demo", "fs", "edit"),
             "shared",
             json!({
@@ -41,7 +49,7 @@ fn request(session: &str) -> Arc<Approval> {
             },
         )
         .unwrap(),
-    })
+    )
 }
 
 fn update(app: &mut App, pending: &[Arc<Approval>]) {
@@ -50,6 +58,66 @@ fn update(app: &mut App, pending: &[Arc<Approval>]) {
         approvals: pending.to_vec(),
         ..Current::default()
     }));
+}
+
+#[test]
+fn approval_shows_model_input_and_inherited_history() {
+    let spawn = Spawn::new(
+        ToolId::model("other", "vision"),
+        "shared",
+        json!([
+            Content::new_text("Describe the attachments"),
+            Content::new_image("image-bytes"),
+            Content::new_file_source("report.pdf"),
+            Content::new_file("file-bytes", None),
+            Content::new_audio("audio-bytes", "wav"),
+        ]),
+        CallOptions {
+            approval: true,
+            fork: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut app = App::default();
+    update(&mut app, &[request_for("demo", spawn)]);
+    let frame = draw(&mut app, 84, 24);
+    let text = (0..24).map(|row| line(&frame, row)).collect::<String>();
+    for part in [
+        "Caller  demo/chat",
+        "#3 · sync · Inherits history",
+        "Target model  other/vision",
+        "Arguments",
+        "Describe the attachments",
+        "Image",
+        "report.pdf",
+        "Attachment",
+        "Audio",
+    ] {
+        assert!(text.contains(part), "missing {part} in {text}");
+    }
+    assert!(!text.contains("-bytes"));
+}
+
+#[test]
+fn builtin_approval_shows_server_and_tool_with_json_arguments() {
+    let spawn = Spawn::new(
+        ToolId::new("guide", BUILTIN_SOURCE, "guide", "update"),
+        "shared",
+        json!({"name": "demo"}),
+        CallOptions {
+            approval: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut app = App::default();
+    update(&mut app, &[request_for("demo", spawn)]);
+    let frame = draw(&mut app, 84, 24);
+    let text = (0..24).map(|row| line(&frame, row)).collect::<String>();
+    assert!(text.contains("Tool  guide/update"));
+    assert!(text.contains(r#""name": "demo""#));
+    assert!(!text.contains("Inherits history"));
 }
 
 #[test]
@@ -132,9 +200,8 @@ fn queue_uses_the_originating_session_and_preserves_the_interrupted_popup_and_dr
         "first",
         "#1 Root → #2 Child",
         "demo/chat",
-        "#3",
-        "Background",
-        "edit",
+        "#3 · background",
+        "Tool  demo/fs/edit",
         "/tmp/demo",
         "do-not-display",
     ] {

@@ -2,8 +2,8 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::parse::Parser;
 use syn::{
-    Attribute, Error, Expr, FnArg, ImplItemFn, Lit, LitStr, Meta, Path, Result, ReturnType, Type,
-    meta, parse2,
+    Attribute, Error, Expr, FnArg, Ident, ImplItemFn, Lit, LitStr, Meta, Path, Result, ReturnType,
+    Type, meta, parse2,
 };
 
 #[derive(Default)]
@@ -60,6 +60,10 @@ fn doc_comment(attrs: &[Attribute]) -> String {
         .join("\n")
 }
 
+pub(super) fn factory_ident(method: &Ident) -> Ident {
+    format_ident!("{method}_tool")
+}
+
 pub fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream> {
     let options = Options::parse(attr)?;
     let mut method: ImplItemFn = parse2(input)?;
@@ -80,8 +84,7 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream> {
         ));
     }
     let ident = &sig.ident;
-    let factory = format_ident!("{ident}_tool");
-    let tool_name = format_ident!("{}_TOOL_NAME", ident.to_string().to_uppercase());
+    let factory = factory_ident(ident);
     let name = options
         .name
         .map(|n| n.value())
@@ -157,12 +160,10 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream> {
     Ok(quote! {
         #method
 
-        const #tool_name: &'static str = #name;
-
         fn #factory(__server: &str, __defaults: ::tools::ToolCapabilities) -> ::tools::ToolRoute<Self> {
             ::tools::ToolRoute::new::<#ty>(
                 __server,
-                Self::#tool_name,
+                #name,
                 #description,
                 #capabilities,
                 |__host: &Self, #binding, __ctx| { #call },

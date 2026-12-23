@@ -1,6 +1,6 @@
-use super::tool::Options;
+use super::tool::{Options, factory_ident};
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::quote;
 use std::collections::HashSet;
 use syn::parse::Parser;
 use syn::{
@@ -65,7 +65,7 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> Result<TokenStream> {
                 format!("duplicate tool name: {name}"),
             ));
         }
-        let factory = format_ident!("{ident}_tool");
+        let factory = factory_ident(ident);
         let cfg = method.attrs.iter().filter(|a| a.path().is_ident("cfg"));
         factories.push(quote!(#(#cfg)* Self::#factory(__server, __defaults)));
     }

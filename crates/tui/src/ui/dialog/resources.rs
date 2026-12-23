@@ -1,6 +1,7 @@
 use super::{Dialog, Popup, Row, draw_list};
 use crate::backend::Catalog;
 use crate::ui::layout::fit;
+use crate::ui::model_name;
 use crate::ui::text::clean;
 use crate::ui::theme::{GOLD, MINT, MUTED, RED, SKY, TEXT, fg};
 use ai::Provider;
@@ -199,7 +200,7 @@ impl Popup {
             let name = if source.is_some() {
                 model.id.name.clone()
             } else {
-                format!("{}/{}", model.id.source, model.id.name)
+                model_name(&model.id.source, &model.id.name)
             };
             checkbox(
                 area.width,
