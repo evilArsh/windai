@@ -1,9 +1,9 @@
 use super::Transcript;
 use crate::ui::text::Document;
-use crate::ui::theme::{IRIS, REASONING_BG, TEXT, fg};
+use crate::ui::theme::{SECONDARY_BG, SECONDARY_TEXT, SECONDARY_TITLE, fg};
 use agent::context::Context;
 use agent::tree::NodeId;
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use std::collections::{BTreeMap, HashSet};
 
 #[derive(Hash, Eq, PartialEq, Clone)]
@@ -35,6 +35,14 @@ impl Headings {
     pub fn clear_from(&mut self, entry: usize) {
         while self.rows.last_key_value().is_some_and(|(&i, _)| i >= entry) {
             self.rows.pop_last();
+        }
+    }
+
+    pub fn shift(&mut self, entry: usize, offset: usize, diff: isize) {
+        if let Some(headings) = self.rows.get_mut(&entry) {
+            for heading in headings.iter_mut().filter(|h| h.offset > offset) {
+                heading.offset = heading.offset.saturating_add_signed(diff);
+            }
         }
     }
 
@@ -89,7 +97,7 @@ impl Transcript {
                     .map(|r| r.start)
                     .or(self.live_start)?;
                 headings.iter().rev().find_map(|heading| {
-                    let row = start + heading.offset;
+                    let row = start + heading.offset + 1;
                     let matches = at.map_or_else(
                         || (scroll.top..scroll.top + scroll.height).contains(&row),
                         |at| row == at,
@@ -109,15 +117,14 @@ impl Transcript {
 }
 
 pub(super) fn render(doc: &mut Document, content: &str, expanded: bool) {
-    let start = doc.len();
-    let label = if expanded {
-        "▾ thinking"
-    } else {
-        "▸ thinking"
-    };
-    doc.push(Span::styled(label, fg(IRIS).bold()));
-    if expanded {
-        doc.raw(content, fg(TEXT).italic());
-    }
-    doc.background(start, REASONING_BG);
+    let marker = if expanded { "▾ " } else { "▸ " };
+    doc.block(SECONDARY_BG, |doc| {
+        doc.push(Line::from(vec![
+            Span::styled(marker, fg(SECONDARY_TEXT)),
+            Span::styled("thinking", fg(SECONDARY_TITLE).bold()),
+        ]));
+        if expanded {
+            doc.prefixed(Span::raw("  "), content, fg(SECONDARY_TEXT).italic());
+        }
+    });
 }

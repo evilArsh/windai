@@ -1,3 +1,4 @@
+mod app;
 mod backend;
 mod logging;
 mod terminal;

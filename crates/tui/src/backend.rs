@@ -3,14 +3,16 @@ mod edit;
 mod resources;
 mod session;
 
-use crate::ui::{Reason, TuiTools};
+use crate::app::{Reason, TuiTools};
 use agent::context::Kind;
+use agent::handler::{CancelReport, CancelStatus};
 use agent::log::Log;
 use agent::tree::NodeId;
 use ai::{Content, Message, Role};
 use cache::Cache;
 use chrono::Local;
-pub use edit::{EditReply, EditRequest};
+pub use edit::{EditReply, EditRequest, Login, QUICKSTART, new_mod};
+use futures::FutureExt;
 pub use resources::{Catalog, Resource};
 pub use session::{Approval, ApprovalId, Stream, View};
 use sha2::{Digest, Sha256};
@@ -30,7 +32,7 @@ use utils::dirs::{AppDirs, canonical_directory};
 pub enum Request {
     New,
     Resume(String),
-    List,
+    List(u64),
     Send(String),
     NextReason,
     SetReason(Reason),
@@ -63,7 +65,7 @@ impl From<SessionInfo> for SessionRow {
                             Content::Text { content } => content.trim().lines().next(),
                             _ => None,
                         })
-                        .map(|line| line.chars().take(80).collect());
+                        .map(|line| line.to_owned());
                     break;
                 }
                 _ => {}
@@ -80,7 +82,11 @@ impl From<SessionInfo> for SessionRow {
 pub enum Update {
     Current(Current),
     Resources(Catalog, Refresh),
-    Sessions(Vec<SessionRow>),
+    Sessions(u64, std::result::Result<Vec<SessionRow>, String>),
+    Switched(std::result::Result<Current, String>),
+    ApprovalFailed(ApprovalId, String),
+    SelectionFailed(Resource, String),
+    Cancelled(Current, CancelReport),
     Notice(String),
     Edited(std::result::Result<EditReply, String>),
 }
@@ -141,7 +147,7 @@ impl Backend {
                 reason: "the topic belongs to another workspace".into(),
             });
         }
-        if Reason::selected(&snapshot.config).is_none() {
+        if !snapshot.config.contains_key(Reason::KEY) {
             topic.update_config(Reason::default().config()).await?;
         }
         tracing::info!(mods = %dirs.mods_root().display(), workspace = %work.display(), "Workspace opened");
@@ -155,28 +161,32 @@ impl Backend {
     }
 
     fn current(&self) -> Update {
+        Update::Current(self.snapshot())
+    }
+
+    fn snapshot(&self) -> Current {
         let cache = &self.cache;
         let mut approvals: Vec<_> = cache
-            .sessions
+            .sessions()
             .values()
             .flat_map(|s| s.approvals.values().cloned())
             .collect();
         approvals.sort_by_key(|item| item.at);
-        Update::Current(Current {
+        Current {
             approvals,
-            id: cache.current.clone(),
+            id: cache.id().to_owned(),
             view: cache
-                .sessions
-                .get(&cache.current)
+                .sessions()
+                .get(cache.id())
                 .map(|s| s.view.clone())
                 .unwrap_or_default(),
             busy: cache
-                .sessions
+                .sessions()
                 .iter()
                 .filter(|(_, session)| session.view.busy())
                 .map(|(id, _)| id.clone())
                 .collect(),
-        })
+        }
     }
 
     async fn set_reason(&self, reason: Reason) -> Result<Update> {
@@ -184,25 +194,34 @@ impl Backend {
         self.catalog(Refresh::Sync).await
     }
 
+    async fn list(topic: Arc<TopicHandle>, id: u64) -> Update {
+        let rows: Result<Vec<SessionRow>> = async {
+            let sessions = topic.list_sessions().await?;
+            Ok(
+                spawn_blocking(move || sessions.into_iter().map(SessionRow::from).collect())
+                    .await?,
+            )
+        }
+        .await;
+        Update::Sessions(id, rows.map_err(|e| e.to_string()))
+    }
+
     async fn request(&mut self, request: Request) -> Result<Update> {
         match request {
             Request::New => {
-                self.cache.current = session_id();
-                tracing::debug!(session = %self.cache.current, "New session");
-                return Ok(self.current());
+                self.cache.start(session_id());
+                return Ok(Update::Switched(Ok(self.snapshot())));
             }
             Request::Resume(id) => {
-                self.cache.resume(&self.topic, id).await?;
-                tracing::debug!(session = %self.cache.current, "Resumed session");
-                return Ok(self.current());
+                let result = self
+                    .cache
+                    .resume(&self.topic, id)
+                    .await
+                    .map(|()| self.snapshot())
+                    .map_err(|e| e.to_string());
+                return Ok(Update::Switched(result));
             }
-            Request::List => {
-                let sessions = self.topic.list_sessions().await?;
-                let rows =
-                    spawn_blocking(move || sessions.into_iter().map(SessionRow::from).collect())
-                        .await?;
-                return Ok(Update::Sessions(rows));
-            }
+            Request::List(id) => return Ok(Self::list(self.topic.clone(), id).await),
             Request::Reload => {
                 self.allocator.rescan().await?;
                 return self.catalog(Refresh::Reload).await;
@@ -215,15 +234,10 @@ impl Backend {
                 return Ok(Update::Edited(reply));
             }
             Request::SetEnabled(item, enabled) => {
-                match &item {
-                    Resource::Mod(name) => {
-                        self.topic.set_mod_enabled(name.clone(), enabled).await?
-                    }
-                    Resource::Model(id) => {
-                        self.topic.set_model_enabled(id.clone(), enabled).await?
-                    }
-                }
-                return self.catalog(Refresh::Selection(item)).await;
+                return Ok(self
+                    .set_enabled(item.clone(), enabled)
+                    .await
+                    .unwrap_or_else(|e| Update::SelectionFailed(item, e.to_string())));
             }
             Request::NextReason => {
                 let snapshot = self.topic.snapshot().await?;
@@ -234,26 +248,34 @@ impl Backend {
             }
             Request::SetReason(reason) => return self.set_reason(reason).await,
             Request::Send(text) => {
-                tracing::trace!(session = %self.cache.current, "Enqueuing task");
-                self.cache
-                    .load(&self.topic, &self.cache.current.clone())
-                    .await?;
+                tracing::trace!(session = %self.cache.id(), "Enqueuing task");
+                self.cache.load_current(&self.topic).await?;
                 let message = Message::new(Role::User, vec![Content::new_text(text)]);
                 let session = self.cache.current_mut()?;
                 session.handle.enqueue(None, message, None).await?;
             }
             Request::Decide { id, allow } => {
-                self.cache.decide(&self.topic, id, allow).await?;
-                return Ok(self.current());
+                return Ok(match self.cache.decide(&self.topic, &id, allow).await {
+                    Ok(()) => self.current(),
+                    Err(e) => Update::ApprovalFailed(id, e.to_string()),
+                });
             }
-            Request::CancelTask => {
-                let Some(session) = self.cache.sessions.get(&self.cache.current) else {
-                    return Ok(self.current());
+            Request::CancelTask | Request::Cancel(_) => {
+                let report = match request {
+                    Request::Cancel(node) => self.cache.current_mut()?.handle.cancel(node).await?,
+                    _ => match self.cache.sessions().get(self.cache.id()) {
+                        Some(session) => session.handle.cancel_task().await?,
+                        None => CancelReport {
+                            status: CancelStatus::Idle,
+                            target: None,
+                            cancelled: vec![],
+                        },
+                    },
                 };
-                session.handle.cancel_task().await?;
-            }
-            Request::Cancel(node) => {
-                self.cache.current_mut()?.handle.cancel(node).await?;
+                if self.cache.sessions().contains_key(self.cache.id()) {
+                    self.cache.sync(&self.topic).await?;
+                }
+                return Ok(Update::Cancelled(self.snapshot(), report));
             }
         }
         self.cache.sync(&self.topic).await?;
@@ -262,7 +284,32 @@ impl Backend {
 
     pub async fn run(mut self, mut requests: Receiver<Request>, updates: Sender<Update>) {
         self.serve(&mut requests, updates).await;
+        self.deny_pending().await;
         self.allocator.shutdown().await;
+    }
+
+    async fn deny_pending(&mut self) {
+        let _ = self.cache.resync(&self.topic).await;
+        for session in self.cache.sessions().values() {
+            if session.approvals.is_empty() {
+                continue;
+            }
+            for review in session.approvals.values() {
+                let id = &review.id;
+                if session
+                    .handle
+                    .deny(id.node, id.call_id.clone(), "denied on exit")
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(session = %id.session, node = id.node, "Failed to deny pending approval");
+                }
+            }
+            // The deny command is queued, so wait for the agent to consume it before shutdown
+            if session.handle.snapshot().await.is_err() {
+                tracing::warn!("Failed to verify pending denials on exit");
+            }
+        }
     }
 
     async fn serve(&mut self, requests: &mut Receiver<Request>, updates: Sender<Update>) {
@@ -271,7 +318,7 @@ impl Backend {
         let notify = |result: Result<Update>| {
             updates.send(result.unwrap_or_else(|e| {
                 let message = e.to_string();
-                tracing::error!("{message}");
+                tracing::error!("Backend operation failed");
                 Update::Notice(message)
             }))
         };
@@ -292,9 +339,17 @@ impl Backend {
         {
             return;
         }
+        let listing = futures::future::Fuse::terminated();
+        tokio::pin!(listing);
         loop {
             let next = tokio::select! {
+                _ = updates.closed() => break,
+                rows = &mut listing => Ok(rows),
                 request = requests.recv() => match request {
+                    Some(Request::List(id)) => {
+                        listing.set(Self::list(self.topic.clone(), id).fuse());
+                        continue;
+                    }
                     Some(request) => self.request(request).await,
                     None => break,
                 },
@@ -308,7 +363,7 @@ impl Backend {
                         if !self.cache.forget(&session_id) { continue; }
                         Ok(self.current())
                     }
-                    Ok(TopicEvent::Agent { session_id, context }) if matches!(context.data, Kind::Approve { .. }) => {
+                    Ok(TopicEvent::Agent { session_id, context }) if matches!(context.data, Kind::Approve { .. }) || self.cache.idle(&session_id) => {
                         self.cache.observe(&self.topic, &session_id).await.map(|_| self.current())
                     }
                     Err(RecvError::Lagged(_)) => {
@@ -319,7 +374,7 @@ impl Backend {
                     Err(RecvError::Closed) => break,
                     _ => continue,
                 },
-                _ = ticks.tick(), if self.cache.idle_count() < self.cache.sessions.len() => {
+                _ = ticks.tick(), if self.cache.idle_count() < self.cache.sessions().len() => {
                     match self.cache.refresh(&self.topic).await {
                         Ok(true) => Ok(self.current()),
                         Ok(false) => continue,
@@ -488,7 +543,7 @@ mod tests {
             Kind::message(Message::new(Role::User, vec![Content::new_text("later")])),
         ))
         .unwrap();
-        assert_eq!(row().title, Some("Ｗ".repeat(80)));
+        assert_eq!(row().title, Some("Ｗ".repeat(100)));
     }
 
     #[tokio::test]
@@ -564,21 +619,22 @@ mod tests {
         );
         app.request(Request::New).await.unwrap();
         assert!(app.topic.list_sessions().await.unwrap().is_empty());
-        let first = app.cache.current.clone();
+        let first = app.cache.id().to_owned();
         app.request(Request::Send("draft".into())).await.unwrap();
         app.request(Request::New).await.unwrap();
-        let second = app.cache.current.clone();
+        let second = app.cache.id().to_owned();
         app.request(Request::Send("resume me".into()))
             .await
             .unwrap();
-        let evicted = app.cache.sessions[&second].handle.clone();
+        let evicted = app.cache.sessions()[&second].handle.clone();
         app.request(Request::Resume(first.clone())).await.unwrap();
         app.request(Request::New).await.unwrap();
         app.request(Request::Send("third".into())).await.unwrap();
-        assert_eq!(app.cache.sessions.len(), 2);
+        assert_eq!(app.cache.sessions().len(), 2);
         assert!(evicted.is_stopped());
-        assert!(app.cache.sessions.contains_key(&first));
-        let Update::Current(state) = app.request(Request::Resume(second.clone())).await.unwrap()
+        assert!(app.cache.sessions().contains_key(&first));
+        let Update::Switched(Ok(state)) =
+            app.request(Request::Resume(second.clone())).await.unwrap()
         else {
             panic!()
         };
@@ -591,7 +647,8 @@ mod tests {
         app.allocator.shutdown().await;
         let mut reopened = open(tmp.path()).await.unwrap();
         assert_eq!(reopened.topic.id(), topic_id);
-        let Update::Sessions(list) = reopened.request(Request::List).await.unwrap() else {
+        let Update::Sessions(_, Ok(list)) = reopened.request(Request::List(1)).await.unwrap()
+        else {
             panic!()
         };
         assert!(
@@ -675,7 +732,11 @@ mod tests {
     async fn until(rx: &mut Receiver<Update>, done: impl Fn(&Current) -> bool) -> Current {
         loop {
             match rx.recv().await.unwrap() {
-                Update::Current(view) if done(&view) => return view,
+                Update::Current(view) | Update::Switched(Ok(view)) | Update::Cancelled(view, _)
+                    if done(&view) =>
+                {
+                    return view;
+                }
                 Update::Notice(message) => panic!("unexpected notice {message}"),
                 _ => (),
             }
@@ -712,7 +773,8 @@ mod tests {
 
             let mut backend = open().await.unwrap();
             for id in [first, second] {
-                let Update::Current(session) = backend.request(Request::Resume(id)).await.unwrap()
+                let Update::Switched(Ok(session)) =
+                    backend.request(Request::Resume(id)).await.unwrap()
                 else {
                     panic!("expected a session");
                 };
@@ -799,25 +861,50 @@ mod tests {
         .unwrap();
     }
 
+    async fn suspend(topic: &TopicHandle, listener: &TcpListener, id: &str) {
+        let handle = topic.open_session(id).await.unwrap();
+        let mut events = handle.subscribe();
+        let input = Message::new(Role::User, vec![Content::new_text("delegate")]);
+        handle.enqueue(None, input, None).await.unwrap();
+        let mut socket = next_request(listener).await;
+        let args = json!({"options":{"approval":true}, "params":[Content::new_text("task")]});
+        chunk(
+            &mut socket,
+            json!({"tool_calls":[{"index":0,"id":"shared","type":"function","function":{
+                "name":"agent_m_demo_m_model_m_chat","arguments":args.to_string()}}]}),
+        )
+        .await;
+        socket.shutdown().await.unwrap();
+        while !matches!(events.recv().await.unwrap().data, Kind::Approve { .. }) {}
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_denies_pending_approvals_before_closing_sessions() {
+        timeout(Duration::from_secs(10), async {
+            let tmp = TempDir::new().unwrap();
+            let dirs = AppDirs::under(tmp.path());
+            let listener = streaming_provider(&dirs, "demo").await;
+            let backend = Backend::open(dirs.clone(), tmp.path(), NonZeroUsize::MIN)
+                .await
+                .unwrap();
+            let path = dirs.session_file(backend.topic.id(), "review");
+            suspend(&backend.topic, &listener, "review").await;
+            let (tx, requests) = mpsc::channel(1);
+            let (updates, mut rx) = mpsc::channel(1);
+            let worker = tokio::spawn(backend.run(requests, updates));
+            until(&mut rx, |s| !s.approvals.is_empty()).await;
+            drop(rx);
+            drop(tx);
+            worker.await.unwrap();
+            assert!(Log::iter(&path).any(|entry| entry.node == 2
+                && entry.stop_reason() == Some(agent::context::StopReason::Denied)));
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn approvals_for_sessions_opened_outside_the_ui_stay_isolated() {
-        async fn suspend(topic: &TopicHandle, listener: &TcpListener, id: &str) {
-            let handle = topic.open_session(id).await.unwrap();
-            let mut events = handle.subscribe();
-            let input = Message::new(Role::User, vec![Content::new_text("delegate")]);
-            handle.enqueue(None, input, None).await.unwrap();
-            let mut socket = next_request(listener).await;
-            let args = json!({"options":{"approval":true}, "params":[Content::new_text("task")]});
-            chunk(
-                &mut socket,
-                json!({"tool_calls":[{"index":0,"id":"shared","type":"function","function":{
-                "name":"agent_m_demo_m_model_m_chat","arguments":args.to_string()}}]}),
-            )
-            .await;
-            socket.shutdown().await.unwrap();
-            while !matches!(events.recv().await.unwrap().data, Kind::Approve { .. }) {}
-        }
-
         timeout(Duration::from_secs(10), async {
             let tmp = TempDir::new().unwrap();
             let dirs = AppDirs::under(tmp.path());
@@ -826,7 +913,7 @@ mod tests {
                 .await
                 .unwrap();
             let topic = backend.topic.clone();
-            let foreground = backend.cache.current.clone();
+            let foreground = backend.cache.id().to_owned();
             suspend(&topic, &listener, "first").await;
             let (tx, requests) = mpsc::channel(16);
             let (updates, mut rx) = mpsc::channel(16);
@@ -882,8 +969,8 @@ mod tests {
             let listener = streaming_provider(&dirs, "demo").await;
             let mut backend = Backend::open(dirs, tmp.path(), NonZeroUsize::MIN).await.unwrap();
             backend.request(Request::Send("parent".into())).await.unwrap();
-            let id = backend.cache.current.clone();
-            let first = backend.cache.sessions[&id].handle.clone();
+            let id = backend.cache.id().to_owned();
+            let first = backend.cache.sessions()[&id].handle.clone();
             let (tx, requests) = mpsc::channel(16);
             let (updates, mut rx) = mpsc::channel(16);
             let worker = tokio::spawn(backend.run(requests, updates));
@@ -941,5 +1028,185 @@ mod tests {
             drop(tx);
             worker.await.unwrap();
         }).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod session_recovery {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn config_custom_reason_survives_restart() {
+        let dir = TempDir::new().unwrap();
+        let open = || Backend::open(AppDirs::under(dir.path()), dir.path(), NonZeroUsize::MIN);
+        for value in [json!("custom"), json!(null), json!("none"), json!("low")] {
+            let backend = open().await.unwrap();
+            let patch = [
+                ("reason".into(), value.clone()),
+                ("other".into(), json!(17)),
+            ]
+            .into_iter()
+            .collect();
+            backend.topic.update_config(patch).await.unwrap();
+            let expected = backend.topic.snapshot().await.unwrap().config;
+            assert_eq!(expected["reason"], value);
+            backend.allocator.shutdown().await;
+            for _ in 0..2 {
+                let reopened = open().await.unwrap();
+                let config = reopened.topic.snapshot().await.unwrap().config;
+                reopened.allocator.shutdown().await;
+                assert_eq!(config, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_reflects_external_enqueue() {
+        let dir = TempDir::new().unwrap();
+        let mut backend = Backend::open(AppDirs::under(dir.path()), dir.path(), NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        backend
+            .request(Request::Resume("old".into()))
+            .await
+            .unwrap();
+        backend.request(Request::New).await.unwrap();
+        let handle = backend.topic.open_session("old").await.unwrap();
+        handle
+            .enqueue(
+                None,
+                Message::new(Role::User, vec![Content::new_text("external")]),
+                None,
+            )
+            .await
+            .unwrap();
+        let snapshot = handle.snapshot().await.unwrap();
+        assert!(!snapshot.is_empty());
+        let Update::Switched(Ok(current)) = backend
+            .request(Request::Resume("old".into()))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        backend.allocator.shutdown().await;
+        assert_eq!(current.view.nodes.len(), snapshot.len());
+    }
+}
+
+#[cfg(test)]
+mod session_requests {
+    use super::*;
+    use crate::ui::{Action, App};
+    use crossterm::event::{Event, KeyCode};
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn failed_resume_must_not_send_to_previous_session() {
+        let dir = TempDir::new().unwrap();
+        let dirs = AppDirs::under(dir.path());
+        let mut backend = Backend::open(dirs.clone(), dir.path(), NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        let previous = backend.cache.id().to_owned();
+        let path = dirs.session_file(backend.topic.id(), "selected");
+        fs::write(&path, "").unwrap();
+        let mut app = App::default();
+        app.update(backend.current());
+        app.event(Event::Paste("/resume".into()));
+        let Action::Request(list) = app.event(Event::Key(KeyCode::Enter.into())) else {
+            panic!()
+        };
+        app.update(backend.request(list).await.unwrap());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let Action::Request(resume) = app.event(Event::Key(KeyCode::Enter.into())) else {
+            panic!("select the saved session")
+        };
+        assert_eq!(resume, Request::Resume("selected".into()));
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        fs::create_dir(&path).unwrap();
+        app.event(Event::Paste("for selected only".into()));
+        let send = app.event(Event::Key(KeyCode::Enter.into()));
+        let response = backend.request(resume).await.unwrap();
+        assert!(matches!(response, Update::Switched(Err(_))));
+        app.update(response);
+        assert_eq!(send, Action::None);
+        assert_eq!(backend.cache.id(), previous);
+        if let Action::Request(request) = send {
+            let _ = backend.request(request).await;
+        }
+        backend.allocator.shutdown().await;
+        let log = dirs.session_file(backend.topic.id(), &previous);
+        let contents = fs::read_to_string(log).unwrap_or_default();
+        assert!(
+            !contents.contains("for selected only"),
+            "wrote queued text to previous session"
+        );
+    }
+}
+
+#[cfg(test)]
+mod responsiveness {
+    use super::*;
+    use tempfile::TempDir;
+    use tokio::{sync::mpsc, time::timeout};
+
+    #[test]
+    fn a_blocked_title_reader_does_not_delay_cancellation_or_lose_receipts() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = TempDir::new().unwrap();
+            let backend = Backend::open(AppDirs::under(dir.path()), dir.path(), NonZeroUsize::MIN)
+                .await
+                .unwrap();
+            let (tx, requests) = mpsc::channel(1);
+            let (updates, mut rx) = mpsc::channel(1);
+            let worker = tokio::spawn(backend.run(requests, updates));
+            assert!(matches!(rx.recv().await, Some(Update::Resources(..))));
+            assert!(matches!(rx.recv().await, Some(Update::Current(_))));
+            // Occupy the only blocking thread until the cancel receipt reaches the UI
+            let (release, gate) = std::sync::mpsc::channel();
+            let (started, wait) = tokio::sync::oneshot::channel();
+            let blocker = spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = gate.recv();
+            });
+            wait.await.unwrap();
+            timeout(Duration::from_secs(3), async {
+                tx.send(Request::List(7)).await.unwrap();
+                tokio::task::yield_now().await;
+                tx.send(Request::CancelTask).await.unwrap();
+                tx.send(Request::New).await.unwrap();
+                tokio::task::yield_now().await;
+                assert_eq!(rx.len(), 1);
+                assert!(matches!(
+                    rx.recv().await,
+                    Some(Update::Cancelled(
+                        _,
+                        CancelReport {
+                            status: CancelStatus::Idle,
+                            ..
+                        }
+                    ))
+                ));
+                assert!(matches!(rx.recv().await, Some(Update::Switched(Ok(_)))));
+                release.send(()).unwrap();
+                assert!(matches!(rx.recv().await, Some(Update::Sessions(7, Ok(_)))));
+            })
+            .await
+            .unwrap();
+            blocker.await.unwrap();
+            drop(tx);
+            worker.await.unwrap();
+        });
     }
 }

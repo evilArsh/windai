@@ -1,6 +1,7 @@
 mod rules;
 
-use super::{Management, Target, new_mod, pretty};
+use super::{Management, Target};
+use crate::backend::{Login, QUICKSTART as NAME};
 use crate::ui::App;
 use crate::ui::input::Editor;
 use crate::ui::layout::fit;
@@ -9,8 +10,8 @@ use agent::tools::ToolId;
 use ai::AdapterType::{self, DeepSeekOcr, OpenAICompletion, OpenAIResponses};
 use ai::{PROVIDERS, Provider};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use module::ModFiles;
-use module_models::{ProviderFile, ProviderModel, provider_path};
+
+use module_models::{ProviderFile, ProviderModel};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Span;
@@ -19,7 +20,6 @@ use strum::VariantArray;
 use unicode_width::UnicodeWidthStr;
 use utils::client;
 
-const NAME: &str = "quickstart";
 const ADAPTERS: [AdapterType; AdapterType::VARIANTS.len()] =
     [OpenAIResponses, OpenAICompletion, DeepSeekOcr];
 
@@ -67,9 +67,9 @@ impl Setup {
         ADAPTERS[self.adapter_index]
     }
 
-    pub(super) fn files(&self) -> Result<ModFiles, String> {
+    pub(super) fn login(&self) -> Result<Login, String> {
         let base_url = self.base_url.value.trim();
-        if base_url.contains(char::is_whitespace) || client::endpoint_url(base_url, "").is_err() {
+        if client::endpoint_url(base_url, "").is_err() {
             return Err("Invalid API URL".into());
         }
         let model_id = self.model.value.trim();
@@ -121,9 +121,7 @@ impl Setup {
                     .then(|| rules::rules(self.provider, adapter)),
             }],
         };
-        let mut files = new_mod(NAME.to_owned(), true);
-        files.files.insert(provider_path(1), pretty(&provider));
-        Ok(files)
+        Ok(Login::new(&provider))
     }
 
     pub(super) fn summary(&self) -> String {
@@ -333,7 +331,7 @@ mod tests {
         let model_id = "Pro/deepseek-ai/DeepSeek-V4-Flash";
         form.model.insert(model_id);
         assert!(form.summary().contains(model_id));
-        store.install(form.files().unwrap()).unwrap();
+        store.install(form.login().unwrap().files(None)).unwrap();
         let snapshot = store.snapshot();
         let selected = snapshot.modules().map(|(id, _)| id.clone()).collect();
         let active = snapshot.active(&selected);
@@ -366,9 +364,9 @@ mod tests {
             assert_eq!(form.adapter(), preferred, "{}", preset.name);
             assert!(form.model.value.is_empty());
             form.api_key.insert("example-key");
-            assert_eq!(form.files().unwrap_err(), "Model is required");
+            assert_eq!(form.login().unwrap_err(), "Model is required");
             form.model.insert("   ");
-            assert_eq!(form.files().unwrap_err(), "Model is required");
+            assert_eq!(form.login().unwrap_err(), "Model is required");
             form.model.insert("example-model");
             form.key(KeyCode::Tab.into());
             let mut seen = Vec::new();
@@ -376,7 +374,7 @@ mod tests {
                 let adapter = form.adapter();
                 assert!(!seen.contains(&adapter));
                 seen.push(adapter);
-                let files = form.files().unwrap();
+                let files = form.login().unwrap().files(None);
                 let data: Value =
                     serde_json::from_str(&files.files["models/provider.json"]).unwrap();
                 assert_eq!(data["provider"], provider.as_ref());

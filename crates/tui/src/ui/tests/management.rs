@@ -51,7 +51,6 @@ async fn refresh(app: &mut App, topic: &TopicHandle) {
 }
 
 fn confirm(app: &mut App) -> Action {
-    assert_eq!(key(app, KeyCode::Enter), Action::None);
     key(app, KeyCode::Left);
     key(app, KeyCode::Enter)
 }
@@ -526,4 +525,152 @@ fn login_reports_partial_failure_without_offering_to_save_again() {
     let notice = app.notice.as_ref().unwrap();
     assert_eq!(notice.color, RED);
     assert_eq!(notice.text, "Saved. Activation failed · offline");
+}
+
+#[tokio::test]
+async fn mod_editor_crlf() {
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let mut allocator = Allocator::open(dirs.clone(), Default::default()).unwrap();
+    let topic = allocator.create_topic("work", tmp.path()).await.unwrap();
+    let modules = allocator.modules();
+    modules
+        .install(module::ModFiles {
+            name: "demo".into(),
+            revision: None,
+            files: [
+                (
+                    "mod.json".into(),
+                    json!({"name":"demo","version":"1","default_enabled":false}).to_string(),
+                ),
+                ("prompts/demo.md".into(), "a\r\n中文\te\u{301}".into()),
+            ]
+            .into(),
+        })
+        .await
+        .unwrap();
+    let mut app = App::default();
+    refresh(&mut app, &topic).await;
+    key(&mut app, KeyCode::F(2));
+    draw(&mut app, 94, 34);
+    let edit = key(&mut app, KeyCode::Char('e'));
+    apply(&mut app, &modules, &topic, edit).await;
+    key(&mut app, KeyCode::Tab);
+    contains_text(&mut app, "prompts/demo.md");
+    for _ in 0..2 {
+        key(&mut app, KeyCode::Right);
+        draw(&mut app, 100, 36);
+    }
+    key(&mut app, KeyCode::Up);
+    key(&mut app, KeyCode::Down);
+    app.event(Event::Key(KeyEvent::new(
+        KeyCode::Right,
+        KeyModifiers::SHIFT,
+    )));
+    key(&mut app, KeyCode::Delete);
+    app.event(Event::Paste("改".into()));
+    let preview = ctrl(&mut app, 's');
+    apply(&mut app, &modules, &topic, preview).await;
+    assert_eq!(key(&mut app, KeyCode::Enter), Action::None);
+    contains_text(&mut app, "改文");
+    let preview = ctrl(&mut app, 's');
+    apply(&mut app, &modules, &topic, preview).await;
+    let save = confirm(&mut app);
+    apply(&mut app, &modules, &topic, save).await;
+    let files = modules.read_mod("demo".to_owned()).await.unwrap();
+    assert_eq!(files.files["prompts/demo.md"], "a\r\n改文\te\u{301}");
+    allocator.shutdown().await;
+}
+
+#[tokio::test]
+async fn preview_of_description_only_change() {
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let mut allocator = Allocator::open(dirs.clone(), Default::default()).unwrap();
+    let topic = allocator.create_topic("work", tmp.path()).await.unwrap();
+    let modules = allocator.modules();
+    let provider = |desc| {
+        json!({"provider":"test_host","adapter":"openai_completion","base_url":"https://example.invalid","api_key":"test","models":[{"name":"chat","description":desc}]}).to_string()
+    };
+    modules
+        .install(module::ModFiles {
+            name: "demo".into(),
+            revision: None,
+            files: [
+                (
+                    "mod.json".into(),
+                    json!({"name":"demo","version":"1","default_enabled":true}).to_string(),
+                ),
+                ("models/example.json".into(), provider("old")),
+            ]
+            .into(),
+        })
+        .await
+        .unwrap();
+    topic.set_mod_enabled("demo", true).await.unwrap();
+    let mut app = App::default();
+    refresh(&mut app, &topic).await;
+    assert_eq!(app.catalog.usable_llms(), 1);
+    key(&mut app, KeyCode::F(2));
+    draw(&mut app, 100, 36);
+    let edit = key(&mut app, KeyCode::Char('e'));
+    apply(&mut app, &modules, &topic, edit).await;
+    key(&mut app, KeyCode::Tab);
+    ctrl(&mut app, 'u');
+    app.event(Event::Paste(provider("new")));
+    let preview = ctrl(&mut app, 's');
+    apply(&mut app, &modules, &topic, preview).await;
+    let buf = draw(&mut app, 100, 36);
+    let warning = (0..36).any(|r| line(&buf, r).contains("This topic will have no chat model"));
+    let save = confirm(&mut app);
+    apply(&mut app, &modules, &topic, save).await;
+    refresh(&mut app, &topic).await;
+    assert_eq!(app.catalog.usable_llms(), 1);
+    assert_eq!(app.catalog.snapshot.models[0].description, "new");
+    allocator.shutdown().await;
+    assert!(
+        !warning,
+        "preview claimed no chat model, one usable after save"
+    );
+}
+
+#[tokio::test]
+async fn login_unsupported_scheme() {
+    let tmp = TempDir::new().unwrap();
+    let dirs = AppDirs::under(tmp.path());
+    let mut allocator = Allocator::open(dirs, Default::default()).unwrap();
+    let topic = allocator.create_topic("work", tmp.path()).await.unwrap();
+    let modules = allocator.modules();
+    let mut app = App::default();
+    refresh(&mut app, &topic).await;
+    command(&mut app, "/login");
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Tab);
+    ctrl(&mut app, 'u');
+    app.event(Event::Paste("ftp://example.invalid/v1".into()));
+    key(&mut app, KeyCode::Tab);
+    app.event(Event::Paste("chat".into()));
+    key(&mut app, KeyCode::Tab);
+    app.event(Event::Paste("sample".into()));
+    let action = key(&mut app, KeyCode::Enter);
+    assert_eq!(action, Action::None);
+    contains_text(&mut app, "Invalid API URL");
+    assert!(modules.list_mods().unwrap().is_empty());
+    modules.install(module::ModFiles {
+        name:"demo".into(), revision:None, files:[
+            ("mod.json".into(),json!({"name":"demo","version":"1","default_enabled":true}).to_string()),
+            ("models/provider.json".into(),json!({"provider":"demo","adapter":"openai_completion","base_url":"ftp://example.invalid/v1","api_key":"test","models":[{"name":"chat"}]}).to_string()),
+        ].into(),
+    }).await.unwrap();
+    modules.rescan().await.unwrap();
+    topic.set_mod_enabled("demo", true).await.unwrap();
+    refresh(&mut app, &topic).await;
+    assert_eq!(app.catalog.usable_llms(), 0);
+    let model = &app.catalog.snapshot.models[0];
+    assert!(model.enabled && !model.available);
+    assert_eq!(model.unavailable_reason, Some("invalid API URL"));
+    let session = topic.open_session("check").await.unwrap();
+    let router = session.router().await.unwrap();
+    assert!(!router.route_views().iter().any(|route| route.id.is_model()));
+    allocator.shutdown().await;
 }

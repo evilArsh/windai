@@ -40,7 +40,7 @@ fn reported(entry: &Context) -> Option<Usage> {
 
 impl Totals {
     pub(super) fn of(node: &Node) -> Option<Self> {
-        // Forked histories include entries already counted on the parent.
+        // Forked histories include entries already counted on the parent
         node.contexts()
             .entries()
             .iter()
@@ -75,7 +75,7 @@ impl Totals {
     }
 }
 
-// Context occupancy is a snapshot. Previous requests already contributed to its input.
+// Context occupancy is a snapshot that includes previous requests
 fn context_window(view: &View, catalog: &Catalog) -> Option<(u64, u64)> {
     let entry = view.root()?.latest_model_reply()?;
     let usage = reported(entry)?;
@@ -105,7 +105,8 @@ pub(super) fn draw(
 ) {
     let input = screen.input_box;
     let row = Rect::new(input.x + 2, input.y - 1, input.width - 3, 1);
-    let level = catalog.reason();
+    let level = catalog.configured_reason();
+    let label = level.as_ref().map_or("unknown", super::Reason::label);
     let total = totals
         .map(|t| short(t.input + t.output))
         .unwrap_or_default();
@@ -115,7 +116,7 @@ pub(super) fn draw(
     } else {
         "[▴ Models]"
     };
-    let button = if usize::from(row.width) >= full.width() + 1 + level.label().len() + suffix {
+    let button = if usize::from(row.width) >= full.width() + 1 + label.len() + suffix {
         full
     } else if expanded {
         "[▾]"
@@ -125,8 +126,8 @@ pub(super) fn draw(
     let mut line = Line::from(Span::styled(button, fg(SKY).bold()));
     screen.models = Rect::new(row.x, row.y, line.width() as u16, 1);
     line.push_span(Span::styled(
-        format!(" {}", level.label()),
-        fg(level.color()).bold(),
+        format!(" {label}"),
+        fg(level.map_or(super::theme::GOLD, super::Reason::color)).bold(),
     ));
     if let Some(totals) = totals {
         let room = usize::from(row.width).saturating_sub(line.width() + suffix);

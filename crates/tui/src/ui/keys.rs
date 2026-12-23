@@ -95,10 +95,6 @@ impl App {
         {
             return self.execute(Command::Help);
         }
-        if key.code == KeyCode::F(6) {
-            self.approvals.reopen(&self.current.approvals);
-            return Action::None;
-        }
         if key.code == KeyCode::F(5) {
             let transcript = match &mut self.popup {
                 Some(popup) if matches!(popup.kind, Dialog::Node(_)) => &mut popup.transcript,

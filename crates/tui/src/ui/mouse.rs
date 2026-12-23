@@ -182,6 +182,7 @@ impl App {
                             if popup
                                 .transcript
                                 .toggle_reasoning(&mut self.reasoning, Some(row))
+                                || popup.transcript.toggle_tool_at(row)
                             {
                                 return Action::None;
                             }

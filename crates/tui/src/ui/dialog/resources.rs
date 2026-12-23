@@ -94,21 +94,40 @@ impl Popup {
     }
 
     pub fn refresh_models(&mut self, previous: &Catalog, catalog: &Catalog) {
-        if !matches!(self.kind, Dialog::Models) {
+        if !self.models() {
+            if matches!(self.kind, Dialog::Manage)
+                && let Some(selected) = previous.snapshot.installed.get(self.list.selected)
+            {
+                let items = &catalog.snapshot.installed;
+                self.list.update(items.len(), self.body.height);
+                self.list.select(
+                    items
+                        .iter()
+                        .position(|item| item.name() == selected.name())
+                        .unwrap_or(0),
+                );
+            }
             return;
         }
         let selected = self
             .visible
             .get(self.list.selected)
             .and_then(|row| previous.snapshot.models.get(row.index));
-        self.group_models(catalog);
+        if matches!(self.kind, Dialog::Models) {
+            self.group_models(catalog);
+        } else {
+            self.flat_models(catalog);
+        }
+        self.list.update(self.visible.len(), self.body.height);
         if let Some(selected) = selected
             && let Some(index) = self.visible.iter().position(|row| {
                 !row.heading && catalog.snapshot.models[row.index].id == selected.id
             })
         {
-            self.list.update(self.visible.len(), self.body.height);
             self.list.select(index);
+        } else {
+            self.list
+                .select(self.visible.iter().position(|r| !r.heading).unwrap_or(0));
         }
     }
 
@@ -168,7 +187,7 @@ impl Popup {
         });
     }
 
-    pub(super) fn draw_models(&mut self, frame: &mut Frame, catalog: &Catalog) {
+    fn flat_models(&mut self, catalog: &Catalog) {
         let source = match &self.kind {
             Dialog::Module(name) => Some(name),
             _ => None,
@@ -180,6 +199,12 @@ impl Popup {
             .filter(|(_, model)| source.is_none_or(|id| id.as_str() == model.id.source))
             .map(|(i, _)| Row::item(i))
             .collect();
+    }
+
+    pub(super) fn draw_models(&mut self, frame: &mut Frame, catalog: &Catalog) {
+        self.flat_models(catalog);
+        let models = &catalog.snapshot.models;
+        let single = matches!(self.kind, Dialog::Module(_));
         if self.visible.is_empty() {
             self.list.update(0, self.body.height);
             frame.render_widget(Span::styled("No models", fg(GOLD)), self.body);
@@ -197,7 +222,7 @@ impl Popup {
         let area = self.body;
         draw_list(frame, area, &mut self.list, self.visible.len(), |i| {
             let model = &models[self.visible[i].index];
-            let name = if source.is_some() {
+            let name = if single {
                 model.id.name.clone()
             } else {
                 model_name(&model.id.source, &model.id.name)

@@ -7,10 +7,11 @@ use super::scroll::Scroll;
 use super::tests::MARKDOWN_PARSES;
 use super::text::{Document, clean};
 use super::theme::{
-    GOLD, MINT, MUTED, Markdown, RED, SKY, TEXT, TOOL_REQUEST_BG, TOOL_RESULT_BG, USER_BG, fg,
+    GOLD, MINT, MUTED, Markdown, RED, SECONDARY_BG, SECONDARY_TEXT, SECONDARY_TITLE, SKY, TEXT,
+    USER_BG, fg,
 };
 use super::tool_name;
-use crate::backend::Stream;
+use crate::backend::{Stream, View};
 use agent::block::Block;
 use agent::context::{Context, Contexts, Kind, StopReason};
 use agent::tree::{Node, NodeId};
@@ -28,8 +29,6 @@ use std::ops::Range;
 use std::sync::Arc;
 use tools::Tools;
 use tui_markdown::{Options, from_str_with_options};
-
-const TOOL_RESULT_ICON: &str = "📄";
 
 #[derive(Clone, Copy)]
 pub struct DisplayOptions<'a> {
@@ -97,13 +96,7 @@ impl Transcript {
         }
     }
 
-    pub fn sync(
-        &mut self,
-        area: Rect,
-        node: &Node,
-        stream: Option<&Stream>,
-        options: DisplayOptions<'_>,
-    ) {
+    pub fn sync(&mut self, area: Rect, node: &Node, view: &View, options: DisplayOptions<'_>) {
         let DisplayOptions { details, reasoning } = options;
         let toggled = self.headings.revision != reasoning.revision;
         let width = area.width.saturating_sub(1).max(1);
@@ -114,7 +107,10 @@ impl Transcript {
         }
         let contexts = node.share_contexts();
         let entries = contexts.entries();
-        let stream = stream.filter(|_| !node.phase().is_suspended());
+        let stream = view
+            .live
+            .get(&node.id())
+            .filter(|_| !node.phase().is_suspended());
         let same_history = Arc::ptr_eq(&self.contexts, &contexts);
         let changed = !same_history
             && (entries.len() < self.context_rows.len()
@@ -130,6 +126,7 @@ impl Transcript {
             && stream.is_some()
             && self.live_start.is_some();
         if continued
+            && self.tools.is_empty()
             && same_history
             && !self.pane.scroll.follow
             && self.pane.scroll.top + usize::from(area.height) <= self.history_rows()
@@ -144,21 +141,25 @@ impl Transcript {
         let saved = (!switched && !changed)
             .then(|| self.pane.selection.clone())
             .flatten()
-            .filter(|r| rebuild || r.end > self.history_bytes)
+            .filter(|r| rebuild || r.end > self.history_bytes || !self.tools.is_empty())
             .and_then(|r| Some((r.start, self.pane.selected()?.to_owned())));
         let top = (reflow && !switched && !self.pane.scroll.follow)
             .then(|| self.pane.doc.hit(self.pane.scroll.top, 0).start);
         if switched {
             self.pane.scroll = Scroll::tail();
         }
-        if !self.popup && !same_history {
-            let start = if switched || changed {
-                self.tools = Tools::default();
-                0
-            } else {
-                self.contexts.len()
-            };
-            self.tools.append(entries, start);
+        if switched || changed {
+            self.tools = Tools::default();
+        }
+        if switched || !same_history {
+            self.tools.index(
+                &contexts,
+                if switched || changed {
+                    0
+                } else {
+                    self.contexts.len()
+                },
+            );
         }
         if switched || reflow {
             self.live.clear();
@@ -180,6 +181,7 @@ impl Transcript {
         self.details = details;
         self.headings.revision = reasoning.revision;
         self.dirty = false;
+        self.refresh_tools(node, view);
         self.render_tail(node, stream, reasoning);
         let doc = &self.pane.doc;
         if let Some((start, selected)) = saved {
@@ -226,7 +228,11 @@ impl Transcript {
                 let expandable =
                     matches!(entry.data, Kind::Prompt { .. }) || !entry.prompts().is_empty();
                 if (self.details == details || !expandable)
-                    && !(changed && entry.message_data().is_some_and(|m| m.role.is_tool()))
+                    && !entry.message_data().is_some_and(|m| {
+                        m.content.iter().any(|p| {
+                            matches!(p, Content::ToolCallReq { .. } | Content::ToolCallRes { .. })
+                        })
+                    })
                     && self.headings.reusable(index, reasoning, changed)
                 {
                     cached.insert(&entry.id, rows);
@@ -244,13 +250,18 @@ impl Transcript {
             let before = &entries[..self.context_rows.len()];
             if let Some(rows) = cached.remove(&context.id) {
                 doc.append_rows(&old, rows);
-            } else if let Some(tool) = self.tools.items.get(&self.context_rows.len()) {
-                tool.render(doc, context);
             } else {
-                render_message(doc, context, details, &self.live, |part, row| {
-                    self.headings
-                        .register(reasoning, node, before, part, row - start)
-                });
+                render_message(
+                    doc,
+                    context,
+                    details,
+                    &self.live,
+                    |part, row| {
+                        self.headings
+                            .register(reasoning, node, before, part, row - start)
+                    },
+                    |doc, part| self.tools.render(doc, start, entries, (before.len(), part)),
+                );
             }
             self.context_rows.push(start..doc.len());
         }
@@ -260,6 +271,7 @@ impl Transcript {
     fn render_tail(&mut self, node: &Node, stream: Option<&Stream>, reasoning: &Reasoning) {
         let doc = &mut self.pane.doc;
         self.headings.clear_from(self.context_rows.len());
+        self.tools.begin_tail(stream);
         if node.phase().is_suspended() {
             doc.push(Span::styled("◆ Needs approval", fg(GOLD).bold()));
             if let Some(call) = node.spawn() {
@@ -279,21 +291,40 @@ impl Transcript {
                         id as usize,
                         offset - start,
                     );
-                cached.sync(block, doc.width() as u16, expanded);
+                if matches!(block.content, Content::ToolCallReq { .. }) {
+                    cached.doc = Document::new(doc.width() as u16);
+                    cached.source = None;
+                    self.tools.render_live(
+                        &mut cached.doc,
+                        id as usize,
+                        &block.content,
+                        offset - start,
+                    );
+                } else {
+                    cached.sync(block, doc.width() as u16, expanded);
+                }
                 doc.sync_rows(offset, &cached.doc);
                 offset += cached.doc.len();
             }
             doc.truncate(offset);
-            if !live.output.is_empty() {
-                doc.raw(&live.output, fg(TEXT));
+            if !self.tools.has_running_call()
+                && (live.truncated || !live.output.is_empty() || live.progress.is_some())
+            {
+                doc.block(SECONDARY_BG, |doc| {
+                    if live.truncated {
+                        doc.raw("Earlier output removed · last 64 KiB", fg(SECONDARY_TEXT));
+                    }
+                    if !live.output.is_empty() {
+                        doc.raw(&live.output, fg(SECONDARY_TEXT));
+                    }
+                    if let Some(progress) = &live.progress {
+                        doc.raw(progress, fg(SECONDARY_TEXT));
+                    }
+                });
             }
-            if let Some(progress) = &live.progress {
-                doc.raw(progress, fg(GOLD));
-            }
-            doc.background(offset, TOOL_RESULT_BG);
-        } else if self.popup && node.phase().is_running() {
+        } else if self.popup && node.phase().is_running() && !self.tools.has_running_call() {
             doc.push(Span::styled("◌ Requesting…", fg(MINT)));
-        } else if self.popup && node.phase().is_awaiting() {
+        } else if self.popup && node.phase().is_awaiting() && !self.tools.has_running_call() {
             doc.push(Span::styled("◷ Waiting for children…", fg(GOLD)));
         }
         if !node.pending().is_empty() {
@@ -386,6 +417,7 @@ fn render_message(
     details: bool,
     live: &HashMap<i64, LiveBlock>,
     mut expanded: impl FnMut(usize, usize) -> bool,
+    mut tool: impl FnMut(&mut Document, usize),
 ) {
     let Some(message) = context.message_data() else {
         return;
@@ -425,28 +457,54 @@ fn render_message(
         }
     }
     let start = doc.len();
-    for (index, part) in message.content.iter().enumerate() {
-        if let Content::Reasoning { content, .. } = part {
-            reasoning::render(doc, content, expanded(index, doc.len()));
-        } else if message.role.is_assistant()
-            && let Some(cached) = live.get(&(index as i64))
-            && cached
-                .source
-                .as_ref()
-                .is_some_and(|block| &block.content == part)
-        {
-            doc.append_rows(&cached.doc, 0..cached.doc.len());
-        } else {
-            render_part(doc, part, message.role.is_assistant());
+    let mut render = |doc: &mut Document| {
+        for (index, part) in message.content.iter().enumerate() {
+            if !message.role.is_system()
+                && matches!(
+                    part,
+                    Content::ToolCallReq { .. } | Content::ToolCallRes { .. }
+                )
+            {
+                tool(doc, index);
+            } else if let Content::Reasoning { content, .. } = part {
+                reasoning::render(doc, content, expanded(index, doc.len()));
+            } else if message.role.is_assistant()
+                && let Some(cached) = live.get(&(index as i64))
+                && cached
+                    .source
+                    .as_ref()
+                    .is_some_and(|block| &block.content == part)
+            {
+                doc.append_rows(&cached.doc, 0..cached.doc.len());
+            } else {
+                render_part(doc, part, message.role.is_assistant());
+            }
+        }
+    };
+    if message.role.is_user() {
+        doc.block(USER_BG, render);
+    } else {
+        render(doc);
+    }
+    if doc.len() == start
+        && message
+            .content
+            .iter()
+            .any(|p| matches!(p, Content::ToolCallRes { .. }))
+    {
+        return;
+    }
+    if !message.role.is_tool() {
+        match context.stop_reason() {
+            Some(StopReason::Aborted) => doc.push(Span::styled("Stopped", fg(RED))),
+            Some(StopReason::Failed) => doc.push(Span::styled("Failed", fg(RED))),
+            Some(StopReason::Denied) => doc.push(Span::styled("Denied", fg(GOLD))),
+            _ => (),
         }
     }
-    if message.role.is_user() {
-        doc.background(start, USER_BG);
+    if !doc.ends_with_block() {
+        doc.push("");
     }
-    if aborted {
-        doc.push(Span::styled("Stopped", fg(RED)));
-    }
-    doc.push("");
 }
 
 fn pretty(value: &Value) -> Cow<'_, str> {
@@ -470,18 +528,17 @@ fn render_part(doc: &mut Document, part: &Content, markdown: bool) {
             call_arguments,
             ..
         } => {
-            let start = doc.len();
-            doc.raw(&format!("🔧 {}", tool_name(call_name)), fg(GOLD).bold());
-            if let Some(args) = call_arguments.as_deref().and_then(display_arguments) {
-                doc.raw(&args, fg(MUTED));
-            }
-            doc.background(start, TOOL_REQUEST_BG);
+            doc.block(SECONDARY_BG, |doc| {
+                doc.raw(&tool_name(call_name), fg(SECONDARY_TITLE).bold());
+                if let Some(args) = call_arguments.as_deref().and_then(display_arguments) {
+                    tools::detail(doc, "Args", &args);
+                }
+            });
         }
-        Content::ToolCallRes { call_id, content } => {
-            let start = doc.len();
-            doc.raw(&format!("{TOOL_RESULT_ICON} {call_id}"), fg(MINT).bold());
-            doc.raw(&pretty(content), fg(TEXT));
-            doc.background(start, TOOL_RESULT_BG);
+        Content::ToolCallRes { content, .. } => {
+            doc.block(SECONDARY_BG, |doc| {
+                tools::detail(doc, "Out", &pretty(content))
+            });
         }
         Content::Image { .. } => doc.raw("▧ Image", fg(MUTED)),
         Content::File { source, .. } => doc.raw(

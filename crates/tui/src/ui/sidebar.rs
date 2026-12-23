@@ -2,7 +2,7 @@ use super::layout::{Stack, fit};
 use super::scroll::List;
 use super::theme::{GOLD, IRIS, LINE, MINT, MUTED, PANEL, RED, SKY, SURFACE, TEXT, fg};
 use crate::backend::{Catalog, View};
-use agent::tree::{Node, NodeId, Phase};
+use agent::tree::{Node, NodeId, Outcome, Phase};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -10,7 +10,36 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Block;
 use unicode_width::UnicodeWidthStr;
 
-pub fn status(phase: Phase) -> (&'static str, &'static str, Color) {
+const FAILED: (&str, &str, Color) = ("✖", "Failed", RED);
+const DENIED: (&str, &str, Color) = ("⊘", "Denied", GOLD);
+
+pub fn status(node: &Node) -> (&'static str, &'static str, Color) {
+    match node.outcome() {
+        Some(Outcome::Failed) => FAILED,
+        Some(Outcome::Denied) => DENIED,
+        Some(Outcome::Cancelled) => phase_status(Phase::Aborted),
+        _ => phase_status(node.phase()),
+    }
+}
+
+pub fn legend() -> String {
+    [
+        Phase::Idle,
+        Phase::Running,
+        Phase::Awaiting,
+        Phase::Suspended,
+        Phase::Done,
+        Phase::Aborted,
+    ]
+    .map(phase_status)
+    .into_iter()
+    .chain([FAILED, DENIED])
+    .map(|(icon, label, _)| format!("{icon} {label}"))
+    .collect::<Vec<_>>()
+    .join("  ")
+}
+
+fn phase_status(phase: Phase) -> (&'static str, &'static str, Color) {
     match phase {
         Phase::Idle => ("○", "Idle", MUTED),
         Phase::Running => ("▶", "Running", MINT),
@@ -144,7 +173,7 @@ impl Sidebar {
             } else {
                 "├─"
             };
-            let (icon, _, color) = status(node.phase());
+            let (icon, _, color) = status(node);
             let detached = if node.spawn().is_some_and(|s| s.is_detached()) {
                 "↗"
             } else {

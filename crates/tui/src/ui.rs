@@ -18,6 +18,7 @@ mod transcript;
 mod usage;
 mod widgets;
 
+use crate::app::{REASONS, Reason};
 use crate::backend::{Catalog, Current, Refresh, Request, Resource, Update};
 use crate::logging::History;
 use activity::Activity;
@@ -25,66 +26,24 @@ use agent::tools::{SEPARATOR, ToolId};
 use approval::Approvals;
 use command::Command;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+pub(crate) use dialog::help_text;
 use dialog::{Dialog, Popup};
 use input::Editor;
 use layout::Screen;
 use manage::Management;
 use mouse::Mouse;
 use ratatui::style::Color;
-use serde_json::{Map, Value};
 use sidebar::{Sidebar, Target};
 use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use strum::{AsRefStr, EnumString, VariantArray};
+
 use theme::{GOLD, MINT, RED};
-use tools::{tool, tool_router};
+
 use tracing::level_filters::LevelFilter;
 use transcript::{Reasoning, Transcript};
 
-pub struct TuiTools;
-
-#[tool_router(host, source = "tui")]
-impl TuiTools {
-    #[tool(description = "Show Windai terminal commands, shortcuts and setup help.")]
-    pub fn help(&self) -> String {
-        dialog::help_text()
-    }
-}
-
-const REASONS: &[Reason] = Reason::VARIANTS;
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, AsRefStr, EnumString, VariantArray)]
-#[strum(serialize_all = "lowercase")]
-pub enum Reason {
-    None,
-    Low,
-    #[default]
-    Medium,
-    High,
-    XHigh,
-    Max,
-}
-
 impl Reason {
-    const KEY: &'static str = "reason";
-
-    pub fn selected(config: &Map<String, Value>) -> Option<Self> {
-        config.get(Self::KEY)?.as_str()?.parse().ok()
-    }
-
-    pub fn next(self) -> Self {
-        REASONS[(self as usize + 1) % REASONS.len()]
-    }
-
-    pub fn config(self) -> Map<String, Value> {
-        Map::from_iter([(Self::KEY.into(), self.label().into())])
-    }
-
-    pub fn label(&self) -> &str {
-        self.as_ref()
-    }
-
     fn color(self) -> Color {
         theme::REASON_COLORS[self as usize]
     }
@@ -99,10 +58,21 @@ pub enum Action {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputContext {
+    EmptyPrompt,
+    Confirmation,
+    Other,
+}
+
 #[derive(Default)]
 pub struct App {
     pub logs: History,
     current: Current,
+    switching: bool,
+    selection_pending: Option<Resource>,
+    list_sequence: u64,
+    listing: Option<u64>,
     approvals: Approvals,
     management: Option<Management>,
     catalog: Catalog,
@@ -162,7 +132,12 @@ impl App {
     pub fn tick(&mut self) -> bool {
         let now = Instant::now();
         let expired = self.notice.take_if(|n| n.until <= now).is_some();
-        self.auto_scroll() || expired || !self.screen.activity.is_empty()
+        self.auto_scroll()
+            || self.main.animated()
+            || self.popup.as_ref().is_some_and(|p| p.transcript.animated())
+            || self.approvals.animating()
+            || expired
+            || !self.screen.activity.is_empty()
     }
 
     fn clear_active_input(&mut self) -> bool {
@@ -186,7 +161,7 @@ impl App {
 
     fn interrupt(&mut self, now: Instant) -> Action {
         let previous = self.interrupt.take();
-        let modal = self.approvals.visible() || self.management.is_some();
+        let modal = self.switching || self.approvals.visible() || self.management.is_some();
         if !modal && self.clear_active_input() {
             return Action::None;
         }
@@ -199,6 +174,30 @@ impl App {
 
     pub fn update(&mut self, update: Update) {
         match update {
+            Update::Switched(result) => {
+                self.switching = false;
+                match result {
+                    Ok(current) => self.update(Update::Current(current)),
+                    Err(message) => self.error(message),
+                }
+            }
+            Update::Cancelled(current, report) => {
+                use agent::handler::CancelStatus;
+                self.update(Update::Current(current));
+                let status = match report.status {
+                    CancelStatus::Cancelled => "Cancellation requested",
+                    CancelStatus::Idle => "No active task",
+                    CancelStatus::NotFound => "Task not found",
+                    CancelStatus::AlreadyFinished => "Already finished",
+                    CancelStatus::Forbidden => "Cancellation forbidden",
+                    CancelStatus::StaleCaller => "Caller expired",
+                };
+                let target = report
+                    .target
+                    .map(|id| format!(" · #{id}"))
+                    .unwrap_or_default();
+                self.feedback(format!("{status}{target}"), GOLD);
+            }
             Update::Current(current) => {
                 if self.approvals.sync(&current.approvals) {
                     self.mouse = Mouse::default();
@@ -229,6 +228,11 @@ impl App {
             }
             Update::Edited(result) => self.edit_result(result),
             Update::Resources(catalog, change) => {
+                if let Refresh::Selection(item) = &change
+                    && self.selection_pending.as_ref() == Some(item)
+                {
+                    self.selection_pending = None;
+                }
                 let lost = self.catalog.usable_llms() > 0 && catalog.usable_llms() == 0;
                 if self
                     .management
@@ -268,11 +272,23 @@ impl App {
                     }
                 }
             }
-            Update::Sessions(items) => self.open(Dialog::Sessions(items)),
-            Update::Notice(message) => {
-                self.approvals.retry();
-                self.error(message);
+            Update::Sessions(id, result) => {
+                if self.listing == Some(id) {
+                    self.listing = None;
+                    match result {
+                        Ok(items) => self.open(Dialog::Sessions(items)),
+                        Err(message) => self.error(message),
+                    }
+                }
             }
+            Update::ApprovalFailed(id, message) => self.approvals.failed(&id, message),
+            Update::SelectionFailed(item, message) => {
+                if self.selection_pending.as_ref() == Some(&item) {
+                    self.selection_pending = None;
+                    self.error(message);
+                }
+            }
+            Update::Notice(message) => self.error(message),
         }
     }
 
@@ -289,6 +305,18 @@ impl App {
         matches!(self.popup.as_ref().map(|p| &p.kind), Some(Dialog::Logs(_)))
     }
 
+    pub fn input_context(&self) -> InputContext {
+        if self.approvals.visible() || self.management.as_ref().is_some_and(Management::confirming)
+        {
+            InputContext::Confirmation
+        } else if self.popup.is_none() && self.management.is_none() && self.editor.value.is_empty()
+        {
+            InputContext::EmptyPrompt
+        } else {
+            InputContext::Other
+        }
+    }
+
     fn activate(&mut self, i: usize) {
         match self.sidebar.layers[i].target() {
             Some(Target::Node(id)) => self.open(Dialog::Node(id)),
@@ -301,6 +329,10 @@ impl App {
         let Some(request) = self.popup.as_ref().and_then(|p| p.action(&self.catalog)) else {
             return Action::None;
         };
+        if matches!(request, Request::SetEnabled(..)) && self.selection_pending.is_some() {
+            self.notice("Updating selection…");
+            return Action::None;
+        }
         if let Request::SetEnabled(item, false) = &request
             && self.catalog.removes_last_llm(item)
         {
@@ -344,22 +376,63 @@ impl App {
     }
 
     pub fn event(&mut self, event: Event) -> Action {
-        if self.approvals.visible() && !matches!(&event, Event::Key(key) if is_interrupt(*key)) {
-            self.interrupt = None;
-            return self.approvals.event(event, &self.current.approvals);
+        if matches!(&event, Event::Key(k) if k.kind == KeyEventKind::Press)
+            || matches!(
+                &event,
+                Event::Paste(_)
+                    | Event::Mouse(crossterm::event::MouseEvent {
+                        kind: MouseEventKind::Down(_),
+                        ..
+                    })
+            )
+        {
+            self.listing = None;
         }
-        if self.management.is_some() && !matches!(&event, Event::Key(key) if is_interrupt(*key)) {
+        let action = self.dispatch(event);
+        match &action {
+            Action::Request(Request::New | Request::Resume(_)) => {
+                self.switching = true;
+                self.mouse = Mouse::default();
+            }
+            Action::Request(Request::SetEnabled(item, _)) => {
+                self.selection_pending = Some(item.clone())
+            }
+            Action::Request(Request::List(id)) => self.listing = Some(*id),
+            _ => (),
+        }
+        action
+    }
+
+    fn dispatch(&mut self, event: Event) -> Action {
+        if let Event::Key(key) = &event
+            && is_interrupt(*key)
+        {
+            return if key.kind == KeyEventKind::Press {
+                self.interrupt(Instant::now())
+            } else {
+                Action::None
+            };
+        }
+        if self.approvals.visible() {
+            self.interrupt = None;
+            return self.approvals.event(event);
+        }
+        if self.switching {
+            return match event {
+                Event::Key(key)
+                    if key.kind == KeyEventKind::Press
+                        && Command::shortcut(key) == Some(Command::Quit) =>
+                {
+                    Action::Quit
+                }
+                _ => Action::None,
+            };
+        }
+        if self.management.is_some() {
             self.interrupt = None;
             return self.edit_event(event);
         }
         match event {
-            Event::Key(key) if is_interrupt(key) => {
-                if key.kind == KeyEventKind::Press {
-                    self.interrupt(Instant::now())
-                } else {
-                    Action::None
-                }
-            }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 self.interrupt = None;
                 self.key(key)

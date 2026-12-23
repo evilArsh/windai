@@ -30,7 +30,13 @@ impl LogView {
         } else {
             format!("Paused +{}", history.total.saturating_sub(self.shown.total))
         };
-        format!("Logs · {} · {state}", history.level)
+        let removed = history.total.saturating_sub(history.entries.len() as u64);
+        let suffix = if removed == 0 {
+            String::new()
+        } else {
+            format!(" · {removed} evicted")
+        };
+        format!("Logs · {} · {state}{suffix}", history.level)
     }
 
     pub fn sync(&mut self, pane: &mut Pane, width: u16, history: &History) {

@@ -51,7 +51,22 @@ pub async fn ensure_success(response: Response) -> Result<Response, StatusError>
     Err(StatusError { code, body })
 }
 
-pub fn endpoint_url(base_url: &str, path: &str) -> Result<String, ParseError> {
+#[derive(Debug, thiserror::Error)]
+pub enum EndpointError {
+    #[error(transparent)]
+    Parse(#[from] ParseError),
+    #[error("expected an HTTP or HTTPS service URL with a host")]
+    InvalidService,
+}
+
+pub fn endpoint_url(base_url: &str, path: &str) -> Result<String, EndpointError> {
+    let url = Url::parse(base_url)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || base_url.contains(char::is_whitespace)
+    {
+        return Err(EndpointError::InvalidService);
+    }
     let base = base_url.trim_end_matches('/');
     let path = if path.starts_with('/') {
         path.to_string()
@@ -71,6 +86,26 @@ pub struct StatusError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_urls_require_http_with_a_host() {
+        for url in [
+            "ftp://example.org",
+            "file:///tmp/path",
+            "https://",
+            "http://example.org/path with spaces",
+        ] {
+            assert!(endpoint_url(url, "v1").is_err());
+        }
+        assert_eq!(
+            endpoint_url("http://127.0.0.1:8080/", "/v1").unwrap(),
+            "http://127.0.0.1:8080/v1"
+        );
+        assert_eq!(
+            endpoint_url("https://example.org/api", "v1").unwrap(),
+            "https://example.org/api/v1"
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires HTTPS access to example.com"]

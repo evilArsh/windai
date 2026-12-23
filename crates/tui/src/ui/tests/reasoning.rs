@@ -1,10 +1,12 @@
-use super::{Action, App, DOWN, DRAG, Dialog, UP, draw, key, line, mouse, present, running};
+use super::{
+    Action, App, DOWN, DRAG, Dialog, UP, assert_edge, draw, key, line, mouse, present, running,
+};
 use crate::backend::{Current, Stream, Update, View};
-use crate::ui::theme::{BG, IRIS, REASONING_BG, SELECTED, TEXT};
+use crate::ui::theme::{BG, SECONDARY_BG, SECONDARY_TEXT, SECONDARY_TITLE, SELECTED};
 use agent::block::Block;
 use agent::context::{Context, Kind, TurnId};
 use agent::log::fold;
-use agent::tree::{Tree, event};
+use agent::tree::{Plan, Step, Tree, event};
 use ai::{Content, Message, Role};
 use crossterm::event::KeyCode;
 use std::sync::Arc;
@@ -32,6 +34,75 @@ fn streaming(app: &mut App, tree: &Tree, node: i64, text: &str) {
 }
 
 #[test]
+fn thinking_and_tools_keep_one_gap_and_their_click_targets_through_completion() {
+    let mut app = App::default();
+    let mut tree = running("Inspect", 0);
+    let parts = vec![
+        reasoning("First thought"),
+        Content::new_tool_req("call", "read", Some("{}")),
+        reasoning("Second thought"),
+    ];
+    let mut stream = Stream::default();
+    for (index, part) in parts.iter().enumerate() {
+        let id = index as i64;
+        stream
+            .blocks
+            .insert(id, Arc::new(Block::new(id, part.clone())));
+    }
+    present(&mut app, &tree, None);
+    app.current.view.live.insert(1, stream);
+    let frame = draw(&mut app, 90, 36);
+    let x = app.screen.main.x;
+    let first = (0..36)
+        .find(|&row| line(&frame, row).contains("▸ thinking"))
+        .unwrap();
+    let tool = first + 3;
+    let last = tool + 4;
+    for row in [first, tool, last] {
+        assert_eq!(frame[(x, row)].symbol(), " ");
+        assert_eq!(frame[(x + 1, row)].symbol(), "▸");
+    }
+    for gap in [first + 1, tool + 2] {
+        assert_edge(&frame, x, gap, "▀", SECONDARY_BG);
+        assert_edge(&frame, x, gap + 1, "▄", SECONDARY_BG);
+        for row in [gap, gap + 1] {
+            mouse(&mut app, DOWN, x + 1, row);
+            mouse(&mut app, UP, x + 1, row);
+        }
+    }
+    assert!(!app.main.dirty);
+    mouse(&mut app, DOWN, x + 1, tool);
+    let frame = draw(&mut app, 90, 36);
+    assert!(line(&frame, tool).contains("▾ read"));
+    let last = (tool..36)
+        .find(|&row| line(&frame, row).contains("▸ thinking"))
+        .unwrap();
+    mouse(&mut app, DOWN, x + 1, last);
+    let frame = draw(&mut app, 90, 36);
+    assert!(line(&frame, last + 1).contains("Second thought"));
+    tree.reduce(event::Event::Completed {
+        job: 1,
+        node: 1,
+        result: Kind::message(Message::new(Role::Assistant, parts)),
+        plan: Some(Plan {
+            steps: vec![Step::Deny {
+                call_id: "call".into(),
+                reason: "denied".into(),
+            }],
+        }),
+    });
+    present(&mut app, &tree, None);
+    let frame = draw(&mut app, 90, 36);
+    assert!(line(&frame, tool).contains("▾ read"));
+    assert!(line(&frame, last).contains("▾ thinking"));
+    mouse(&mut app, DOWN, x + 1, tool);
+    let frame = draw(&mut app, 32, 36);
+    assert!(line(&frame, tool).contains("▸ read"));
+    assert!(line(&frame, tool + 4).contains("▾ thinking"));
+    assert!(!app.main.pane.doc.text().contains("First thought"));
+}
+
+#[test]
 fn reasoning_is_independent_per_block_and_remains_open_when_the_stream_finishes() {
     let mut app = App::default();
     let mut tree = running("Please reply", 0);
@@ -42,14 +113,19 @@ fn reasoning_is_independent_per_block_and_remains_open_when_the_stream_finishes(
         .find(|&y| line(&screen, y).contains("▸ thinking"))
         .unwrap();
     let x = app.screen.main.x;
-    assert_eq!(screen[(x, row)].fg, IRIS);
-    assert_eq!(screen[(x, row)].bg, REASONING_BG);
-    assert_eq!(screen[(x, row + 1)].bg, BG);
+    assert_eq!(screen[(x, row)].symbol(), " ");
+    assert_eq!(screen[(x + 1, row)].symbol(), "▸");
+    assert_eq!(screen[(x + 3, row)].fg, SECONDARY_TITLE);
+    assert_eq!(screen[(x, row)].bg, SECONDARY_BG);
+    assert_edge(&screen, x, row - 1, "▄", SECONDARY_BG);
+    assert_edge(&screen, x, row + 1, "▀", SECONDARY_BG);
+    assert_eq!(screen[(x, row + 2)].bg, BG);
     mouse(&mut app, DOWN, x, row);
     let screen = draw(&mut app, 100, 24);
     assert!(line(&screen, row).contains("▾ thinking"));
-    assert_eq!(screen[(x, row + 1)].fg, TEXT);
-    assert_eq!(screen[(x, row + 1)].bg, REASONING_BG);
+    assert!(line(&screen, row + 1).contains("Idea"));
+    assert_eq!(screen[(x + 3, row + 1)].fg, SECONDARY_TEXT);
+    assert_eq!(screen[(x, row + 1)].bg, SECONDARY_BG);
     assert!(app.main.pane.doc.text().contains("Idea"));
     streaming(&mut app, &tree, 1, "Idea in progress");
     draw(&mut app, 100, 24);
@@ -91,10 +167,10 @@ fn child_popup_can_expand_streamed_reasoning_and_keep_it_across_reopening() {
         .find(|&y| line(&screen, y).contains("▸ thinking"))
         .unwrap();
     let x = app.popup.as_ref().unwrap().body.x;
-    assert_eq!(screen[(x, row)].bg, REASONING_BG);
+    assert_eq!(screen[(x, row)].bg, SECONDARY_BG);
     mouse(&mut app, DOWN, x, row);
     let screen = draw(&mut app, 100, 26);
-    assert_eq!(screen[(x, row + 1)].bg, REASONING_BG);
+    assert_eq!(screen[(x, row + 1)].bg, SECONDARY_BG);
     assert!(
         app.popup
             .as_ref()
@@ -195,10 +271,11 @@ fn restored_reasoning_starts_collapsed_and_toggling_never_changes_the_message() 
     let heading = row("▾ thinking");
     let answer = row("Answer");
     assert!(answer - heading >= 5);
-    assert_eq!(frame[(area.x, heading - 1)].bg, BG);
-    for y in heading..answer {
-        assert_eq!(frame[(area.x, y)].bg, REASONING_BG);
-        assert_eq!(frame[(area.right() - 2, y)].bg, REASONING_BG);
+    assert_edge(&frame, area.x, heading - 1, "▄", SECONDARY_BG);
+    assert_edge(&frame, area.x, answer - 1, "▀", SECONDARY_BG);
+    for y in heading..answer - 1 {
+        assert_eq!(frame[(area.x, y)].bg, SECONDARY_BG);
+        assert_eq!(frame[(area.right() - 2, y)].bg, SECONDARY_BG);
     }
     assert_eq!(frame[(area.x, answer)].bg, BG);
     mouse(&mut app, DOWN, area.x, heading + 1);
@@ -208,11 +285,12 @@ fn restored_reasoning_starts_collapsed_and_toggling_never_changes_the_message() 
         Action::Copy(thought.into())
     );
     let frame = draw(&mut app, 30, 24);
-    assert_eq!(frame[(area.x, heading + 1)].bg, SELECTED.bg.unwrap());
+    assert_eq!(frame[(area.x, heading + 1)].bg, SECONDARY_BG);
+    assert_eq!(frame[(area.x + 3, heading + 1)].bg, SELECTED.bg.unwrap());
     key(&mut app, KeyCode::F(5));
     let frame = draw(&mut app, 30, 24);
-    assert!(line(&frame, heading + 1).contains("Answer"));
-    assert_eq!(frame[(area.x, heading + 1)].bg, BG);
+    assert!(line(&frame, heading + 2).contains("Answer"));
+    assert_eq!(frame[(area.x, heading + 2)].bg, BG);
     assert_eq!(
         nodes[0]
             .contexts()

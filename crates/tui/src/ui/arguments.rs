@@ -1,15 +1,4 @@
 use serde_json::Value;
-use std::borrow::Cow;
-
-pub(super) fn visible_text(raw: &str) -> Cow<'_, str> {
-    if raw.trim_start().starts_with(['{', '['])
-        && let Ok(value) = serde_json::from_str::<Value>(raw)
-    {
-        return Cow::Owned(value.to_string());
-    }
-    Cow::Borrowed(raw)
-}
-
 pub(super) fn display_arguments(raw: &str) -> Option<String> {
     serde_json::from_str::<Value>(raw)
         .ok()
@@ -18,7 +7,7 @@ pub(super) fn display_arguments(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{display_arguments, visible_text};
+    use super::display_arguments;
     use serde_json::json;
 
     #[test]
@@ -49,14 +38,5 @@ mod tests {
         assert!(shown.contains("sensitive-value"));
         assert!(shown.contains("/tmp/demo") && shown.contains("models"));
         assert!(display_arguments(r#"{"api_key":"sensitive-value""#).is_none());
-        assert_eq!(visible_text("Task incomplete"), "Task incomplete");
-        assert_eq!(
-            visible_text("[Task] Read directory"),
-            "[Task] Read directory"
-        );
-        assert_eq!(
-            visible_text("run --token sensitive-value"),
-            "run --token sensitive-value"
-        );
     }
 }

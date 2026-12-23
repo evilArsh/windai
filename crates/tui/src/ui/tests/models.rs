@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::InputContext;
 
 fn model(source: &str, provider: &str, name: &str, enabled: bool) -> ModelInfo {
     ModelInfo {
@@ -160,7 +161,10 @@ fn drawer_matches_provider_ids_across_mods_and_tracks_the_selected_model_on_relo
         model("custom", "openai", "chat", true),
         model("quickstart", "huawei_maas", "chat", true),
     ];
-    app.update(Update::Resources(refreshed, Refresh::Reload));
+    app.update(Update::Resources(
+        refreshed,
+        Refresh::Selection(target.clone()),
+    ));
     let frame = draw(&mut app, 86, 24);
     let body = app.popup.as_ref().unwrap().body;
     let row = body
@@ -174,4 +178,49 @@ fn drawer_matches_provider_ids_across_mods_and_tracks_the_selected_model_on_relo
         key(&mut app, KeyCode::Enter),
         Action::Request(Request::SetEnabled(target, false))
     );
+}
+
+#[test]
+fn management_reload_keeps_model_id() {
+    let mut app = App::default();
+    app.update(Update::Resources(catalog(false), Refresh::Sync));
+    key(&mut app, KeyCode::F(2));
+    key(&mut app, KeyCode::Tab);
+    draw(&mut app, 86, 24);
+    key(&mut app, KeyCode::End);
+    draw(&mut app, 86, 24);
+    let target = app.popup.as_ref().unwrap().action(&app.catalog).unwrap();
+    let mut next = catalog(false);
+    next.snapshot
+        .models
+        .insert(0, model("aaa", "openai", "chat", false));
+    app.update(Update::Resources(next, Refresh::Sync));
+    draw(&mut app, 86, 24);
+    assert_eq!(key(&mut app, KeyCode::Enter), Action::Request(target));
+}
+
+#[test]
+fn last_model_confirmation_with_two_queued_changes() {
+    let mut app = App::default();
+    app.update(Update::Resources(catalog(true), Refresh::Sync));
+    assert_eq!(app.catalog.usable_llms(), 2);
+    key(&mut app, KeyCode::F(8));
+    draw(&mut app, 86, 24);
+    let first = Resource::Model(model("mod_a", "deepseek", "chat", true).id);
+    assert_eq!(
+        key(&mut app, KeyCode::Enter),
+        Action::Request(Request::SetEnabled(first.clone(), false))
+    );
+    key(&mut app, KeyCode::End);
+    draw(&mut app, 86, 24);
+    assert_eq!(key(&mut app, KeyCode::Enter), Action::None);
+    let mut updated = catalog(true);
+    updated.snapshot.models[0].enabled = false;
+    app.update(Update::Resources(updated, Refresh::Selection(first)));
+    draw(&mut app, 86, 24);
+    assert_eq!(key(&mut app, KeyCode::Enter), Action::None);
+    assert_eq!(app.input_context(), InputContext::Confirmation);
+    assert_eq!(key(&mut app, KeyCode::Enter), Action::None);
+    assert!(app.management.is_none());
+    assert_eq!(app.input_context(), InputContext::Other);
 }

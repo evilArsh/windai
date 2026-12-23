@@ -1,4 +1,6 @@
-use super::theme::{BG, GOLD, MINT, MUTED, SKY};
+#[cfg(test)]
+use super::theme::MINT;
+use super::theme::{BG, MUTED};
 use agent::tree::{Node, Phase};
 use chrono::Utc;
 use ratatui::Frame;
@@ -14,12 +16,13 @@ pub(super) struct Activity {
 
 impl Activity {
     pub(super) fn of(node: &Node) -> Option<Self> {
-        let (label, accent) = match node.phase() {
-            Phase::Running => ("Running", MINT),
-            Phase::Awaiting => ("Waiting", SKY),
-            Phase::Suspended => ("Approval", GOLD),
-            Phase::Idle | Phase::Done | Phase::Aborted => return None,
-        };
+        if !matches!(
+            node.phase(),
+            Phase::Running | Phase::Awaiting | Phase::Suspended
+        ) {
+            return None;
+        }
+        let (_, label, accent) = super::sidebar::status(node);
         Some(Self {
             label,
             accent,
@@ -60,7 +63,7 @@ impl Activity {
             .set_char('✦')
             .set_fg(mix(BG, self.accent, pulse));
 
-        // Start and finish outside the label so the sweep loops without a flash.
+        // Start and finish outside the label so the sweep loops without a flash
         const RADIUS: f32 = 4.0;
         let center = cycle * (text.len() as f32 - 1.0 + 2.0 * RADIUS) - RADIUS;
         for (x, ch) in (area.x + 2..area.right()).zip(text.chars()) {
@@ -74,7 +77,7 @@ impl Activity {
     }
 }
 
-fn mix(from: Color, to: Color, weight: f32) -> Color {
+pub(super) fn mix(from: Color, to: Color, weight: f32) -> Color {
     let (Color::Rgb(r, g, b), Color::Rgb(red, green, blue)) = (from, to) else {
         return to;
     };

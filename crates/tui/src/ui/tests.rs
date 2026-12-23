@@ -6,8 +6,8 @@ mod reasoning;
 use super::command::Command;
 use super::dialog::Dialog;
 use super::theme::{
-    BG, CORAL, GOLD, LINE, MINT, MUTED, ORANGE, RED, SELECTED, SKY, SURFACE, TOOL_REQUEST_BG,
-    TOOL_RESULT_BG,
+    BG, CORAL, GOLD, LINE, MINT, MUTED, ORANGE, RED, SECONDARY_BG, SECONDARY_TEXT, SECONDARY_TITLE,
+    SELECTED, SKY, SURFACE, TEXT, USER_BG,
 };
 use super::{Action, App, REASONS, Reason};
 use crate::backend::{Catalog, Current, Refresh, Request, Resource, Stream, Update, View};
@@ -24,11 +24,12 @@ use chrono::NaiveTime;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use crossterm::style::Colored;
 use module::ModPackage;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::style::Modifier;
+use ratatui::style::{Color, Modifier};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::sync::Arc;
@@ -51,7 +52,7 @@ thread_local! {
 fn draw(app: &mut App, width: u16, height: u16) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
-        .draw(|frame| app.draw(frame))
+        .draw(|frame| app.draw_at(frame, Instant::now() + Duration::from_millis(300)))
         .unwrap()
         .buffer
         .clone()
@@ -66,6 +67,17 @@ fn line(buffer: &Buffer, row: u16) -> String {
         x += symbol.width().max(1) as u16;
     }
     text
+}
+
+fn assert_edge(buffer: &Buffer, x: u16, y: u16, symbol: &str, color: Color) {
+    let cell = &buffer[(x, y)];
+    assert_eq!(cell.bg, BG);
+    if Colored::ansi_color_disabled_memoized() {
+        assert_eq!(cell.symbol(), " ");
+    } else {
+        assert_eq!(cell.symbol(), symbol);
+        assert_eq!(cell.fg, color);
+    }
 }
 
 fn key(app: &mut App, code: KeyCode) -> Action {
@@ -433,8 +445,15 @@ fn enter_executes_the_highlighted_command_and_tab_only_completes_it() {
         mouse(&mut app, DOWN, menu.x + 3, menu.y + 1),
         Action::Request(Request::New)
     );
+    app.update(Update::Switched(Ok(Current::default())));
     app.event(Event::Paste("Hello\ntask".into()));
     assert_eq!(ctrl(&mut app, 'l'), Action::Request(Request::New));
+    app.event(Event::Paste("ignored".into()));
+    app.update(Update::Current(Current::default()));
+    assert_eq!(key(&mut app, KeyCode::Esc), Action::None);
+    assert_eq!(key(&mut app, KeyCode::Backspace), Action::None);
+    assert_eq!(key(&mut app, KeyCode::Enter), Action::None);
+    app.update(Update::Switched(Err("failed".into())));
     assert_eq!(
         key(&mut app, KeyCode::Enter),
         Action::Request(Request::Send("Hello\ntask".into()))
@@ -560,7 +579,7 @@ fn command_menu_leaves_the_conversation_visible_and_supports_paging_and_narrow_k
     let frame = draw(&mut app, 110, 30);
     assert_eq!(app.screen.menu.width, app.screen.input_box.width);
     assert!(app.screen.menu.height <= 15);
-    assert!(line(&frame, app.screen.main.y).contains("Earlier"));
+    assert!(line(&frame, app.screen.main.y + 1).contains("Earlier"));
     let page = app.screen.menu.height - 2;
     key(&mut app, KeyCode::PageDown);
     assert_eq!(app.editor.choice, usize::from(page));
@@ -621,7 +640,7 @@ fn help_lists_the_same_commands_as_the_menu_and_explains_stopping() {
         assert!(text.contains(command.description(false).1));
     }
     assert!(text.contains("2 seconds") && text.contains("force quit"));
-    assert!(text.contains("F6") && text.contains("Esc to defer"));
+    assert!(text.contains("Deny by default") && !text.contains("Esc to defer"));
     assert!(text.contains("Shift+Enter") && text.contains("Ctrl+A"));
     for key in ["Ctrl+N", "Ctrl+S", "F1", "D / R", "null", "← →", "/close"] {
         assert!(text.contains(key), "missing {key} in help");
@@ -630,7 +649,7 @@ fn help_lists_the_same_commands_as_the_menu_and_explains_stopping() {
     assert!(text.contains("Shift+Tab"));
     assert!(text.contains("⚡  Tokens used = input + output − cache reads"));
     assert!(text.contains("⛁  Total tokens = input + output"));
-    let help = super::TuiTools.help();
+    let help = crate::app::TuiTools.help();
     assert!(help.contains("Shift+Tab") && help.contains("/login"));
     assert!(!help.contains("/open") && !help.contains("/tools"));
 }
@@ -669,7 +688,9 @@ fn clicking_or_selecting_outside_the_input_keeps_the_ime_cursor_on_the_draft() {
     app.event(Event::Paste("keep".into()));
     let mut terminal = Terminal::new(TestBackend::new(108, 25)).unwrap();
     let mut cursor = |app: &mut App| {
-        terminal.draw(|frame| app.draw(frame)).unwrap();
+        terminal
+            .draw(|frame| app.draw_at(frame, Instant::now() + Duration::from_millis(300)))
+            .unwrap();
         assert!(terminal.backend().cursor_visible());
         terminal.backend().cursor_position()
     };
@@ -1188,16 +1209,16 @@ fn releasing_a_mouse_selection_copies_it_without_feedback() {
     present(&mut app, &running("demo", 0), None);
     draw(&mut app, 110, 24);
     let area = app.screen.main;
-    mouse(&mut app, DOWN, area.x, area.y);
-    assert_eq!(mouse(&mut app, DRAG, area.x + 3, area.y), Action::None);
+    mouse(&mut app, DOWN, area.x, area.y + 1);
+    assert_eq!(mouse(&mut app, DRAG, area.x + 4, area.y + 1), Action::None);
     assert_eq!(
-        mouse(&mut app, UP, area.x + 3, area.y),
+        mouse(&mut app, UP, area.x + 4, area.y + 1),
         Action::Copy("demo".into())
     );
     assert!(app.notice.is_none());
     assert_eq!(ctrl(&mut app, 'c'), Action::Copy("demo".into()));
-    mouse(&mut app, DOWN, area.x, area.y + 1);
-    assert_eq!(mouse(&mut app, UP, area.x, area.y + 1), Action::None);
+    mouse(&mut app, DOWN, area.x, area.y + 2);
+    assert_eq!(mouse(&mut app, UP, area.x, area.y + 2), Action::None);
 }
 
 #[test]
@@ -1490,6 +1511,24 @@ fn node_popup_tracks_live_context_while_the_root_stays_pinned() {
 }
 
 #[test]
+fn composer_uses_just_the_text_rows_and_its_border_at_every_height() {
+    let mut app = App::default();
+    draw(&mut app, 70, 24);
+    assert_eq!(app.screen.input_box.height, 3);
+    app.event(Event::Paste("first\nsecond".into()));
+    for height in [24, 12, 18] {
+        let frame = draw(&mut app, 70, height);
+        let input = app.screen.input;
+        let outer = app.screen.input_box;
+        assert_eq!(input.height, 2);
+        assert_eq!(input.y, outer.y + 1);
+        assert_eq!(input.bottom() + 1, outer.bottom());
+        assert!(line(&frame, input.y).contains("first"));
+        assert!(line(&frame, input.y + 1).contains("second"));
+    }
+}
+
+#[test]
 fn user_text_has_a_full_width_background_without_role_labels() {
     let mut app = App::default();
     let input = format!("{}\n\nLast line", "ＡＢＣＤ".repeat(10));
@@ -1504,12 +1543,21 @@ fn user_text_has_a_full_width_background_without_role_labels() {
     let last = doc.position(doc.text().find("Last line").unwrap()).0 as u16;
     let answer = doc.position(doc.text().find("reply").unwrap()).0 as u16;
     assert!(last >= 3);
-    let bg = frame[(area.x, area.y)].bg;
-    assert_ne!(bg, BG);
-    for y in area.y..=area.y + last {
+    let bg = USER_BG;
+    assert_eq!(frame[(area.x + 1, area.y + 1)].symbol(), "Ａ");
+    assert_eq!(frame[(area.x + 1, area.y + 1)].fg, TEXT);
+    assert_eq!(doc.position(0), (1, 1));
+    assert_eq!(answer, last + 2);
+    for x in area.x..area.right() - 1 {
+        assert_edge(&frame, x, area.y, "▄", bg);
+        assert_edge(&frame, x, area.y + last + 1, "▀", bg);
+    }
+    for y in area.y + 1..=area.y + last {
         assert_eq!(frame[(area.x - 1, y)].symbol(), "▎");
-        assert_eq!(frame[(area.x, y)].bg, bg);
-        assert_eq!(frame[(area.right() - 2, y)].bg, bg);
+        for x in [area.x, area.right() - 2] {
+            assert_eq!(frame[(x, y)].bg, bg);
+            assert_eq!(frame[(x, y)].symbol(), " ");
+        }
     }
     assert_eq!(frame[(area.x, area.y + answer)].bg, BG);
     assert_eq!(frame[(area.x - 1, area.y + answer)].symbol(), " ");
@@ -1530,8 +1578,13 @@ fn abort_displays_one_status_instead_of_repeating_the_agent_marker() {
 
 fn toggle_result(app: &mut App, number: usize) {
     let doc = &app.main.pane.doc;
-    let at = doc.text().find(&format!("#{number} ")).unwrap();
-    let (row, _) = doc.position(at);
+    let row = doc
+        .text()
+        .match_indices(['▸', '▾'])
+        .map(|(at, _)| doc.position(at).0)
+        .filter(|&row| doc.background_at(row) == Some(SECONDARY_BG))
+        .nth(number - 1)
+        .unwrap();
     assert!(app.main.toggle_tool_at(row));
 }
 
@@ -1572,9 +1625,12 @@ fn tool_headers_toggle_independently_without_reformatting_markdown() {
     let frame = draw(&mut app, 110, 30);
     let area = app.screen.main;
     let text = app.main.pane.doc.text();
-    assert!(!text.contains("File list") && !text.contains("File contents"));
-    assert!(text.contains("🔧 list_files"));
-    assert!(text.contains("▸ 📄 #1 list_files"));
+    assert_eq!(text.matches("File list").count(), 1);
+    assert!(
+        text.contains("▸ list_files  Denied\n  File list…\n▸ read_file  Denied\n  File contents"),
+        "{text}"
+    );
+    assert!(!text.contains("{}") && !text.contains("#1"));
     assert!(!text.contains("result"));
     assert!(!text.contains("_m_"));
     assert!(app.main.pane.doc.len() < 20);
@@ -1584,25 +1640,41 @@ fn tool_headers_toggle_independently_without_reformatting_markdown() {
             row.contains('▸') && row.contains("list_files")
         })
         .unwrap();
-    let request = (area.y..y)
-        .find(|&row| line(&frame, row).contains("🔧 list_files"))
-        .unwrap();
     for x in [area.x, area.right() - 2] {
-        assert_eq!(frame[(x, request)].bg, TOOL_REQUEST_BG);
-        assert_eq!(frame[(x, request + 1)].bg, TOOL_REQUEST_BG);
-        assert_eq!(frame[(x, y - 1)].bg, BG);
-        assert_eq!(frame[(x, y)].bg, TOOL_RESULT_BG);
+        assert_eq!(frame[(x, y)].bg, SECONDARY_BG);
+        assert_eq!(frame[(x, y + 1)].bg, SECONDARY_BG);
+        assert_edge(&frame, x, y - 1, "▄", SECONDARY_BG);
+        assert_edge(&frame, x, y + 2, "▀", SECONDARY_BG);
+        assert_edge(&frame, x, y + 3, "▄", SECONDARY_BG);
     }
+    assert_eq!(frame[(area.x + 1, y)].symbol(), "▸");
+    assert!(line(&frame, y - 2).contains("Looking up"));
+    assert!(line(&frame, y + 4).contains("▸ read_file"));
+    let name = &frame[(area.x + 3, y)];
+    let summary = &frame[(area.x + 3, y + 1)];
+    assert_eq!(name.fg, SECONDARY_TITLE);
+    assert!(name.modifier.contains(Modifier::BOLD));
+    assert_eq!(summary.fg, SECONDARY_TEXT);
+    assert!(!summary.modifier.contains(Modifier::BOLD));
+    assert_eq!(frame[(area.x + 15, y)].fg, SECONDARY_TEXT);
     MARKDOWN_PARSES.set(0);
     ROW_RENDERS.set(0);
-    mouse(&mut app, DOWN, area.x + 2, y);
-    mouse(&mut app, UP, area.x + 2, y);
+    mouse(&mut app, DOWN, area.x + 2, y + 1);
+    mouse(&mut app, UP, area.x + 2, y + 1);
     let frame = draw(&mut app, 110, 30);
-    assert!(line(&frame, y).contains("▾ 📄 #1"));
-    assert_eq!(frame[(area.right() - 2, y + 1)].bg, TOOL_RESULT_BG);
-    assert_eq!(ROW_RENDERS.get(), usize::from(area.bottom() - y));
+    assert!(line(&frame, y).contains("▾ list_files"));
+    assert!(line(&frame, y + 1).contains("Args  {}"));
+    assert!(line(&frame, y + 2).contains("Out   File list"));
+    assert!(!app.main.pane.doc.text().contains("_m_"));
+    for row in y + 1..=y + 3 {
+        assert_eq!(frame[(area.right() - 2, row)].bg, SECONDARY_BG);
+        let value = &frame[(area.x + 9, row)];
+        assert_eq!(value.fg, SECONDARY_TEXT);
+        assert!(!value.modifier.contains(Modifier::BOLD));
+    }
+    assert_eq!(ROW_RENDERS.get(), usize::from(area.bottom() - y + 1));
     assert!(app.main.pane.doc.text().contains("File list"));
-    assert!(!app.main.pane.doc.text().contains("File contents"));
+    assert!(!app.main.pane.doc.text().contains("▾ read_file"));
     assert_eq!(MARKDOWN_PARSES.get(), 0);
     present(&mut app, &tree, Some((1, "Summarizing")));
     draw(&mut app, 110, 30);
@@ -1610,7 +1682,7 @@ fn tool_headers_toggle_independently_without_reformatting_markdown() {
     mouse(&mut app, DOWN, area.x + 2, y);
     mouse(&mut app, UP, area.x + 2, y);
     draw(&mut app, 110, 30);
-    assert!(!app.main.pane.doc.text().contains("File list"));
+    assert_eq!(app.main.pane.doc.text().matches("File list").count(), 1);
     assert!(app.main.pane.doc.text().contains("Summarizing"));
     assert!(app.main.pane.scroll.follow);
     assert_eq!(MARKDOWN_PARSES.get(), 1);
@@ -1618,16 +1690,16 @@ fn tool_headers_toggle_independently_without_reformatting_markdown() {
     draw(&mut app, 110, 30);
     let text = app.popup.as_ref().unwrap().transcript.pane.doc.text();
     assert!(text.contains("File list") && text.contains("File contents"));
-    assert!(text.contains("📄 a") && !text.contains("Tool result"));
+    assert!(text.contains("▸ list_files") && !text.contains("{}"));
     let doc = &app.popup.as_ref().unwrap().transcript.pane.doc;
-    for label in ["📄 a", "File list", "📄 b", "File contents"] {
+    for label in ["File list", "File contents"] {
         let row = doc.position(text.find(label).unwrap()).0;
-        assert_eq!(doc.background_at(row), Some(TOOL_RESULT_BG));
+        assert_eq!(doc.background_at(row), Some(SECONDARY_BG));
     }
 }
 
 #[test]
-fn repeated_tool_calls_have_distinct_headers_even_on_narrow_screens() {
+fn repeated_tool_calls_toggle_independently_by_output_on_narrow_screens() {
     let mut app = App::default();
     let mut tree = running("List", 0);
     let name = "long_tool_name".repeat(10);
@@ -1661,14 +1733,23 @@ fn repeated_tool_calls_have_distinct_headers_even_on_narrow_screens() {
         .filter(|s| s.contains('▸'))
         .collect();
     assert_eq!(rows.len(), 2);
-    assert_ne!(rows[0], rows[1]);
     assert!(
         rows.iter()
-            .all(|row| row.contains("📄") && row.contains("long") && !row.contains("Expand"))
+            .all(|row| row.contains("long") && !row.contains('#'))
     );
-    toggle_result(&mut app, 1);
-    assert!(app.main.pane.doc.text().contains("first result"));
-    assert!(!app.main.pane.doc.text().contains("second result"));
+    let area = app.screen.main;
+    let second = (area.y..area.bottom())
+        .find(|&y| line(&frame, y).contains("second result"))
+        .unwrap();
+    mouse(&mut app, DOWN, area.x + 4, second);
+    mouse(&mut app, UP, area.x + 4, second);
+    draw(&mut app, 22, 14);
+    let text = app.main.pane.doc.text();
+    assert!(
+        text.contains("▸ long") && text.contains("first result\n▾ long"),
+        "{text}"
+    );
+    assert_eq!(text.matches(&name).count(), 1);
 }
 
 #[test]
@@ -1681,11 +1762,23 @@ fn expanded_result_survives_reflow() {
     key(&mut app, KeyCode::F(3));
     draw(&mut app, 44, 18);
     let text = app.main.pane.doc.text();
-    assert!(text.contains("File contents") && !text.contains("File list"));
+    assert!(
+        text.contains("▾ read_file")
+            && text.contains("▸ list_files")
+            && text.contains("File contents")
+    );
     let doc = &app.main.pane.doc;
     let row = doc.position(text.find("File contents").unwrap()).0;
-    assert_eq!(doc.background_at(row), Some(TOOL_RESULT_BG));
+    assert_eq!(doc.background_at(row), Some(SECONDARY_BG));
     assert_eq!(doc.background_at(row + 1), None);
+    let frame = draw(&mut app, 22, 24);
+    let row = (0..24)
+        .find(|&y| line(&frame, y).contains("▾ read_file"))
+        .unwrap();
+    assert!(line(&frame, row + 1).contains("Args"));
+    assert!(line(&frame, row + 2).contains("{}"));
+    assert!(line(&frame, row + 3).contains("Out"));
+    assert!(line(&frame, row + 4).contains("File contents"));
 }
 
 #[test]
@@ -1693,6 +1786,12 @@ fn streamed_tool_blocks_keep_their_background_without_coloring_adjacent_text() {
     let mut app = App::default();
     let mut tree = running("read", 0);
     let parts = vec![
+        Content::new_text("Before"),
+        Content::Reasoning {
+            content: "Inspect the file".into(),
+            signature: None,
+        },
+        Content::new_text("Between"),
         Content::new_tool_req(
             "one",
             "read",
@@ -1724,15 +1823,39 @@ fn streamed_tool_blocks_keep_their_background_without_coloring_adjacent_text() {
             });
             present(&mut app, &tree, None);
         }
-        draw(&mut app, 28, 25);
+        let frame = draw(&mut app, 28, 25);
+        let x = app.screen.main.x;
+        let first = (0..25)
+            .find(|&y| line(&frame, y).contains("Before"))
+            .unwrap();
+        assert_edge(&frame, x, first + 1, "▄", SECONDARY_BG);
+        assert!(line(&frame, first + 2).contains("▸ thinking"));
+        assert_edge(&frame, x, first + 3, "▀", SECONDARY_BG);
+        assert!(line(&frame, first + 4).contains("Between"));
+        assert_edge(&frame, x, first + 5, "▄", SECONDARY_BG);
+        let last = (0..25)
+            .find(|&y| line(&frame, y).contains("Following text"))
+            .unwrap();
+        assert_edge(&frame, x, last - 1, "▀", SECONDARY_BG);
         let doc = &app.main.pane.doc;
-        assert!(doc.text().contains("secret"));
-        let from = doc.position(doc.text().find("🔧 read").unwrap()).0;
-        let to = doc.position(doc.text().find("Following text").unwrap()).0;
-        assert!(to > from + 2);
-        for row in from..to {
-            assert_eq!(doc.background_at(row), Some(TOOL_REQUEST_BG));
+        assert!(!doc.text().contains(['▀', '▄']));
+        if !completed {
+            assert!(!doc.text().contains("secret"));
+            let from = doc.position(doc.text().find("▸ read").unwrap()).0;
+            let to = doc.position(doc.text().find("Following text").unwrap()).0;
+            assert_eq!(to, from + 3);
+            assert_eq!(doc.background_at(from), Some(SECONDARY_BG));
+            assert_eq!(doc.background_at(from + 1), Some(SECONDARY_BG));
+            assert!(app.main.toggle_tool_at(from));
+            draw(&mut app, 28, 25);
         }
+        let doc = &app.main.pane.doc;
+        assert!(
+            doc.text().contains("secret") && doc.text().contains("▾ read"),
+            "{}",
+            doc.text()
+        );
+        let to = doc.position(doc.text().find("Following text").unwrap()).0;
         assert_eq!(doc.background_at(to), None);
     }
 }
@@ -1755,8 +1878,8 @@ fn tool_replacement_keeps_following_results_and_live_content_aligned() {
         key(&mut app, KeyCode::End);
         draw(&mut app, 100, 24);
         let doc = &app.main.pane.doc;
-        assert_eq!(doc.text().contains("File list"), first);
-        assert_eq!(doc.text().contains("File contents"), second);
+        assert_eq!(doc.text().contains("▾ list_files"), first);
+        assert_eq!(doc.text().contains("▾ read_file"), second);
         assert_eq!(doc.text().matches("Live").count(), 1);
         assert!(doc.text().ends_with(&tail[3..]));
         let at = doc.text().find("Live").unwrap();
@@ -1770,7 +1893,7 @@ fn tool_replacement_keeps_following_results_and_live_content_aligned() {
     }));
     present(&mut app, &tree, None);
     draw(&mut app, 100, 24);
-    assert!(!app.main.pane.doc.text().contains("File contents"));
+    assert!(!app.main.pane.doc.text().contains("▾ read_file"));
 }
 
 #[test]
@@ -2045,29 +2168,30 @@ fn drag_highlights_and_copies_wide_text_in_both_directions_and_selects_words() {
     present(&mut app, &tree, None);
     draw(&mut app, 100, 22);
     let a = app.screen.main;
-    let y = a.y;
-    mouse(&mut app, DOWN, a.x + 1, y);
-    mouse(&mut app, DRAG, a.x + 3, y);
-    mouse(&mut app, UP, a.x + 3, y);
+    let y = a.y + 1;
+    let x = a.x + 1;
+    mouse(&mut app, DOWN, x + 1, y);
+    mouse(&mut app, DRAG, x + 3, y);
+    mouse(&mut app, UP, x + 3, y);
     let buffer = draw(&mut app, 100, 22);
-    assert_eq!(buffer[(a.x, y)].bg, SELECTED.bg.unwrap());
-    assert_eq!(buffer[(a.x + 3, y)].bg, SELECTED.bg.unwrap());
-    assert_ne!(buffer[(a.x + 4, y)].bg, SELECTED.bg.unwrap());
+    assert_eq!(buffer[(x, y)].bg, SELECTED.bg.unwrap());
+    assert_eq!(buffer[(x + 3, y)].bg, SELECTED.bg.unwrap());
+    assert_ne!(buffer[(x + 4, y)].bg, SELECTED.bg.unwrap());
     assert_eq!(ctrl(&mut app, 'c'), Action::Copy("ＯＫ".into()));
-    mouse(&mut app, DOWN, a.x + 2, y + 1);
-    mouse(&mut app, DRAG, a.x + 5, y);
-    mouse(&mut app, UP, a.x + 5, y);
+    mouse(&mut app, DOWN, x + 2, y + 1);
+    mouse(&mut app, DRAG, x + 5, y);
+    mouse(&mut app, UP, x + 5, y);
     assert_eq!(
         ctrl(&mut app, 'c'),
         Action::Copy("example ＡＢ\nＮＥ".into())
     );
     for _ in 0..2 {
-        mouse(&mut app, DOWN, a.x + 7, y);
-        mouse(&mut app, UP, a.x + 7, y);
+        mouse(&mut app, DOWN, x + 7, y);
+        mouse(&mut app, UP, x + 7, y);
     }
     assert_eq!(ctrl(&mut app, 'c'), Action::Copy("example".into()));
-    mouse(&mut app, DOWN, a.x + 7, y);
-    mouse(&mut app, UP, a.x + 7, y);
+    mouse(&mut app, DOWN, x + 7, y);
+    mouse(&mut app, UP, x + 7, y);
     assert_eq!(
         ctrl(&mut app, 'c'),
         Action::Copy("ＯＫ example ＡＢ".into())
@@ -2235,7 +2359,6 @@ fn management_and_mod_tabs_toggle_the_right_resource_and_show_feedback_in_place(
             .any(|y| line(&frame, y)
                 .contains("Disabling one leaves this topic without a chat model"))
     );
-    assert_eq!(key(&mut app, KeyCode::Enter), Action::None);
     key(&mut app, KeyCode::Left);
     let action = key(&mut app, KeyCode::Enter);
     assert_eq!(
@@ -2328,7 +2451,7 @@ fn small_terminal_and_resize_keep_the_sidebar_accessible() {
         key(&mut app, KeyCode::Esc);
     }
     let frame = draw(&mut app, 52, 15);
-    assert!(line(&frame, 0).contains("Ｗｉｄｅ"));
+    assert!(line(&frame, 1).contains("Ｗｉｄｅ"));
     assert!(app.screen.sidebar.is_empty());
     key(&mut app, KeyCode::F(7));
     draw(&mut app, 52, 15);
@@ -2419,7 +2542,7 @@ fn denying_a_fork_keeps_the_inherited_history_in_the_open_popup() {
     assert_eq!(key(&mut app, KeyCode::Char('n')), Action::None);
     assert_eq!(key(&mut app, KeyCode::Esc), Action::None);
     present(&mut app, &tree, None);
-    assert!(!app.approvals.visible());
+    assert!(app.approvals.visible());
     app.open(Dialog::Node(2));
     draw(&mut app, 110, 24);
     assert!(
@@ -2432,9 +2555,7 @@ fn denying_a_fork_keeps_the_inherited_history_in_the_open_popup() {
             .text()
             .contains("Inherited result")
     );
-    key(&mut app, KeyCode::F(6));
     assert!(app.approvals.visible());
-    assert_eq!(key(&mut app, KeyCode::Right), Action::None);
     assert_eq!(
         key(&mut app, KeyCode::Enter),
         Action::Request(Request::Decide {
@@ -2481,4 +2602,360 @@ fn multiline_input_scrolls_and_can_be_edited_after_dragging_the_thumb() {
     );
     key(&mut app, KeyCode::Char('A'));
     assert_eq!(app.editor.value, original.replacen("Line0", "A", 1));
+}
+
+#[test]
+fn failed_reply_is_distinguishable_from_success() {
+    let mut failed = running("example", 0);
+    failed.reduce(event::Event::Failed {
+        node: 1,
+        job: Some(1),
+        error: "same".into(),
+    });
+    let mut good = running("example", 0);
+    good.reduce(event::Event::Completed {
+        node: 1,
+        job: 1,
+        result: Kind::message(Message::new(
+            Role::Assistant,
+            vec![Content::new_text("same")],
+        )),
+        plan: None,
+    });
+    let mut a = App::default();
+    let mut b = App::default();
+    present(&mut a, &failed, None);
+    present(&mut b, &good, None);
+    let failure_frame = draw(&mut a, 80, 20);
+    let success_frame = draw(&mut b, 80, 20);
+    assert!(
+        failure_frame != success_frame,
+        "distinguish failed and successful replies with the same text"
+    );
+}
+
+#[test]
+fn incomplete_tool_batches() {
+    use agent::context::StopReason;
+    let turn = TurnId::generate();
+    let ctx = |data| Context::new(1, turn.clone(), data);
+    let request = |id: &str, name: &str| {
+        ctx(Kind::message_with(
+            Message::new(
+                Role::Assistant,
+                vec![Content::new_tool_req(id, name, Some("{}"))],
+            ),
+            StopReason::ToolCalls,
+        ))
+    };
+    let history = fold([
+        ctx(Kind::Spawn {
+            parent: None,
+            data: None,
+        }),
+        ctx(Kind::message(Message::new(
+            Role::User,
+            vec![Content::new_text("test")],
+        ))),
+        request("a", "old_tool"),
+        request("b", "new_tool"),
+        ctx(Kind::message(Message::new(
+            Role::Tool,
+            vec![Content::new_tool_result("a", json!("unmatched"))],
+        ))),
+    ]);
+    assert_eq!(history[0].contexts().len(), 4);
+    let mut app = App::default();
+    app.update(Update::Current(Current {
+        id: "x".into(),
+        view: View {
+            nodes: Arc::new(history),
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    draw(&mut app, 80, 20);
+    let text = app.main.pane.doc.text();
+    assert!(
+        text.contains("▸ Unmatched output\n  unmatched") && !text.contains("▸ a "),
+        "{text}"
+    );
+}
+
+#[test]
+fn late_session_list_does_not_replace_newer_panel() {
+    let mut app = App::default();
+    assert_eq!(
+        command(&mut app, "/resume"),
+        Action::Request(Request::List(1))
+    );
+    key(&mut app, KeyCode::F(1));
+    draw(&mut app, 80, 20);
+    assert!(matches!(app.popup.as_ref().unwrap().kind, Dialog::Help));
+    app.update(Update::Sessions(1, Ok(vec![])));
+    assert!(matches!(app.popup.as_ref().unwrap().kind, Dialog::Help));
+}
+
+#[test]
+fn title_suffix_is_searchable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("example.jsonl");
+    let turn = TurnId::generate();
+    let mut log = agent::log::Log::open(&path);
+    log.append(&Context::new(
+        1,
+        turn.clone(),
+        Kind::Spawn {
+            parent: None,
+            data: None,
+        },
+    ))
+    .unwrap();
+    log.append(&Context::new(
+        1,
+        turn,
+        Kind::message(Message::new(
+            Role::User,
+            vec![Content::new_text(format!("{}needle", "a".repeat(80)))],
+        )),
+    ))
+    .unwrap();
+    let mut app = App::default();
+    let row = crate::backend::SessionRow::from(topic::SessionInfo {
+        id: "example".to_owned(),
+        path,
+        modified_ms: 0,
+        open: false,
+    });
+    app.open(Dialog::Sessions(vec![row]));
+    app.event(Event::Paste("needle".into()));
+    let frame = draw(&mut app, 100, 20);
+    assert!(
+        !(0..20).any(|r| line(&frame, r).contains("No matches")),
+        "cannot find title after character 80"
+    );
+    assert_eq!(
+        key(&mut app, KeyCode::Enter),
+        Action::Request(Request::Resume("example".to_owned()))
+    );
+}
+
+#[test]
+fn pending_tool_stream_becomes_one_final_card_in_both_views() {
+    let mut app = App::default();
+    let mut tree = running("task", 0);
+    tree.reduce(event::Event::Completed {
+        job: 1,
+        node: 1,
+        result: Kind::message(Message::new(
+            Role::Assistant,
+            vec![Content::new_tool_req("a", "read", Some("{}"))],
+        )),
+        plan: Some(Plan {
+            steps: vec![tool_step("a")],
+        }),
+    });
+    present(&mut app, &tree, None);
+    app.current.view.live.insert(
+        2,
+        Stream {
+            output: "first\nlast line".into(),
+            truncated: true,
+            ..Default::default()
+        },
+    );
+    draw(&mut app, 100, 30);
+    let text = app.main.pane.doc.text();
+    assert!(text.contains("▸ read\n… last line"), "{text}");
+    assert!(app.main.animated());
+    toggle_result(&mut app, 1);
+    draw(&mut app, 100, 30);
+    let text = app.main.pane.doc.text();
+    assert!(text.contains("last 64 KiB") && text.contains("first\nlast line"));
+    app.open(Dialog::Node(2));
+    draw(&mut app, 100, 30);
+    let popup = app.popup.as_ref().unwrap();
+    let text = popup.transcript.pane.doc.text();
+    assert_eq!(text.matches("last line").count(), 1, "{text}");
+    let row = popup
+        .transcript
+        .pane
+        .doc
+        .position(text.find("▸ read").unwrap())
+        .0;
+    let x = popup.body.x;
+    let y = popup.body.y + row as u16;
+    mouse(&mut app, DOWN, x, y);
+    let frame = draw(&mut app, 100, 30);
+    assert!(line(&frame, y + 1).contains("Args  "));
+    tree.reduce(event::Event::Completed {
+        job: 2,
+        node: 2,
+        result: Kind::message(Message::new(
+            Role::Tool,
+            vec![Content::new_tool_result("a", json!("complete\noutput"))],
+        )),
+        plan: None,
+    });
+    present(&mut app, &tree, None);
+    draw(&mut app, 100, 30);
+    for doc in [
+        &app.main.pane.doc,
+        &app.popup.as_ref().unwrap().transcript.pane.doc,
+    ] {
+        let text = doc.text();
+        assert_eq!(text.matches("complete\noutput").count(), 1, "{text}");
+        assert!(text.contains("▾ read"), "{text}");
+        assert!(
+            !text.contains("Unmatched")
+                && !text.contains("last line")
+                && !text.contains("Done")
+                && text.matches("▾ read").count() == 1
+        );
+    }
+}
+
+#[test]
+fn parallel_results_match_by_id_within_their_own_batch() {
+    let mut app = App::default();
+    let mut tree = running("task", 0);
+    tree.reduce(event::Event::Completed {
+        job: 1,
+        node: 1,
+        result: Kind::message(Message::new(
+            Role::Assistant,
+            vec![
+                Content::new_tool_req("a", "one", Some("{}")),
+                Content::new_tool_req("b", "two", Some("{}")),
+            ],
+        )),
+        plan: Some(Plan {
+            steps: vec![tool_step("a"), tool_step("b")],
+        }),
+    });
+    for (node, id, value) in [(3, "b", "second"), (2, "a", "first")] {
+        tree.reduce(event::Event::Completed {
+            node,
+            job: node as _,
+            result: Kind::message(Message::new(
+                Role::Tool,
+                vec![Content::new_tool_result(id, json!(value))],
+            )),
+            plan: None,
+        });
+        present(&mut app, &tree, None);
+        draw(&mut app, 90, 26);
+        let text = app.main.pane.doc.text();
+        assert!(text.contains("▸ two\n  second"), "{text}");
+    }
+    let text = app.main.pane.doc.text();
+    assert!(text.contains("▸ one\n  first\n▸ two"), "{text}");
+}
+
+#[test]
+fn session_queries_only_open_for_the_latest_request() {
+    let mut app = App::default();
+    assert_eq!(
+        command(&mut app, "/resume"),
+        Action::Request(Request::List(1))
+    );
+    assert_eq!(
+        command(&mut app, "/resume"),
+        Action::Request(Request::List(2))
+    );
+    app.update(Update::Sessions(1, Err("obsolete error".into())));
+    assert!(app.popup.is_none() && app.notice.is_none());
+    app.update(Update::Sessions(2, Ok(vec![])));
+    assert!(matches!(
+        app.popup.as_ref().map(|p| &p.kind),
+        Some(Dialog::Sessions(_))
+    ));
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(
+        command(&mut app, "/resume"),
+        Action::Request(Request::List(3))
+    );
+    key(&mut app, KeyCode::Esc);
+    app.update(Update::Sessions(3, Ok(vec![])));
+    assert!(app.popup.is_none());
+}
+
+#[test]
+fn unknown_reason_does_not_claim_medium_in_the_status_line() {
+    let mut app = App::default();
+    let mut catalog = Catalog::default();
+    catalog
+        .snapshot
+        .config
+        .insert(Reason::KEY.into(), json!("future"));
+    app.update(Update::Resources(catalog, Refresh::Sync));
+    let screen = draw(&mut app, 80, 20);
+    assert!(line(&screen, app.screen.models.y).contains("unknown"));
+    assert!(line(&screen, 19).contains("Unknown effort"));
+}
+
+#[test]
+fn cancellation_reports_distinguish_outcomes_and_targets() {
+    use agent::handler::{CancelReport, CancelStatus};
+    let mut app = App::default();
+    for (status, text) in [
+        (CancelStatus::Idle, "No active task"),
+        (CancelStatus::NotFound, "Task not found"),
+        (CancelStatus::AlreadyFinished, "Already finished"),
+        (CancelStatus::Cancelled, "Cancellation requested"),
+    ] {
+        let report = CancelReport {
+            status,
+            target: Some(12),
+            cancelled: vec![],
+        };
+        app.update(Update::Cancelled(Current::default(), report));
+        let screen = draw(&mut app, 80, 20);
+        assert!(line(&screen, 19).contains(&format!("{text} · #12")));
+    }
+}
+
+#[test]
+fn repeated_call_ids_do_not_share_results_across_turns() {
+    let mut log = Vec::new();
+    for (index, value) in ["first", "second"].into_iter().enumerate() {
+        let turn = TurnId::generate();
+        let mut push = |data| log.push(Context::new(1, turn.clone(), data));
+        if index == 0 {
+            push(Kind::Spawn {
+                parent: None,
+                data: None,
+            })
+        }
+        push(Kind::message(Message::new(
+            Role::User,
+            vec![Content::new_text("check")],
+        )));
+        push(Kind::message_with(
+            Message::new(
+                Role::Assistant,
+                vec![Content::new_tool_req("shared", value, Some("{}"))],
+            ),
+            agent::context::StopReason::ToolCalls,
+        ));
+        push(Kind::message(Message::new(
+            Role::Tool,
+            vec![Content::new_tool_result(
+                "shared",
+                json!(format!("{value} output")),
+            )],
+        )));
+    }
+    let mut app = App::default();
+    app.update(Update::Current(Current {
+        view: View {
+            nodes: Arc::new(fold(log)),
+            ..View::default()
+        },
+        ..Current::default()
+    }));
+    draw(&mut app, 80, 24);
+    let text = app.main.pane.doc.text();
+    assert!(text.contains("▸ first\n  first output"), "{text}");
+    assert!(text.contains("▸ second\n  second output"), "{text}");
 }

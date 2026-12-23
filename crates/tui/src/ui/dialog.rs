@@ -23,7 +23,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear};
 use unicode_width::UnicodeWidthStr;
 
-pub(super) fn help_text() -> String {
+pub(crate) fn help_text() -> String {
     let mut doc = Document::new(100);
     pages::help(&mut doc);
     doc.text().to_owned()
@@ -272,7 +272,7 @@ impl Popup {
                 let Some(node) = current.view.node(*id) else {
                     return;
                 };
-                let (icon, phase, _) = status(node.phase());
+                let (icon, phase, _) = status(node);
                 format!("#{id}  {}   {icon} {phase}", name(node))
             }
         };
@@ -319,7 +319,7 @@ impl Popup {
                 frame.render_widget(label, row);
                 let input = Rect::new(row.x + offset, row.y, row.width.saturating_sub(offset), 1);
                 self.filter.layout(input.width.saturating_sub(1));
-                self.filter.draw(frame, input, true);
+                self.filter.draw(frame, input, current.approvals.is_empty());
                 self.body.y += 1;
                 self.body.height = self.body.height.saturating_sub(1);
                 let filter = self.filter.value.to_lowercase();
@@ -379,7 +379,7 @@ impl Popup {
             Dialog::Node(id) => {
                 if let Some(node) = current.view.node(*id) {
                     self.transcript
-                        .sync(self.body, node, current.view.live.get(id), options);
+                        .sync(self.body, node, &current.view, options);
                 }
             }
             Dialog::Module(_) | Dialog::Help | Dialog::Usage | Dialog::Diagnostics => {
@@ -399,7 +399,7 @@ impl Popup {
                 }
             }
         }
-        self.transcript.pane.draw(frame, self.body);
+        self.transcript.draw(frame, self.body);
     }
 }
 

@@ -28,6 +28,7 @@ pub struct Approval {
 pub struct Stream {
     pub blocks: BTreeMap<i64, Arc<Block>>,
     pub output: String,
+    pub truncated: bool,
     pub progress: Option<String>,
 }
 
@@ -67,6 +68,7 @@ impl Stream {
         if self.output.len() > LIMIT {
             let start = self.output.ceil_char_boundary(self.output.len() - LIMIT);
             self.output.drain(..start);
+            self.truncated = true;
         }
     }
 }
@@ -190,5 +192,23 @@ impl Session {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_stream_marks_eviction_and_keeps_complete_characters() {
+        let mut stream = Stream::default();
+        stream.tool(vec![ToolDelta::Text {
+            text: "中".repeat(22000),
+        }]);
+        assert!(stream.truncated);
+        assert!(stream.output.len() <= 64 * 1024);
+        assert!(stream.output.starts_with('中'));
+        stream.tool(vec![ToolDelta::Text { text: "end".into() }]);
+        assert!(stream.truncated && stream.output.ends_with("end"));
     }
 }

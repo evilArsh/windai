@@ -173,7 +173,10 @@ impl App {
             Command::Usage => self.open(Dialog::Usage),
             Command::Sidebar => self.toggle_sidebar(),
             Command::New => return Action::Request(Request::New),
-            Command::Resume => return Action::Request(Request::List),
+            Command::Resume => {
+                self.list_sequence += 1;
+                return Action::Request(Request::List(self.list_sequence));
+            }
             Command::Reload => return Action::Request(Request::Reload),
             Command::Efforts | Command::LogLevel => self.complete(command),
             Command::SetReason(reason) => return Action::Request(Request::SetReason(reason)),

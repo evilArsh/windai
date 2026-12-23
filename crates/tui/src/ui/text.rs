@@ -1,10 +1,12 @@
 #[cfg(test)]
 use super::tests::ROW_RENDERS;
 use super::theme::SELECTED;
+use crossterm::style::Colored;
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
+use ratatui::symbols::half_block;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use std::borrow::Cow;
@@ -17,6 +19,23 @@ use unicode_width::UnicodeWidthStr;
 struct Row {
     line: Arc<Line<'static>>,
     bytes: Range<usize>,
+    inset: usize,
+    edge: Option<(char, Color)>,
+}
+
+impl Row {
+    fn edge(at: usize, symbol: char, color: Color) -> Self {
+        Self {
+            bytes: at..at,
+            edge: Some((symbol, color)),
+            ..Self::default()
+        }
+    }
+
+    fn prepend(&mut self, prefix: Span<'static>) {
+        self.inset += prefix.width();
+        Arc::make_mut(&mut self.line).spans.insert(0, prefix);
+    }
 }
 
 #[derive(Default)]
@@ -26,7 +45,8 @@ struct PaintedRow {
 }
 
 impl PaintedRow {
-    fn draw(&mut self, line: &Arc<Line<'static>>, area: Rect, buffer: &mut Buffer) {
+    fn draw(&mut self, row: &Row, area: Rect, buffer: &mut Buffer) {
+        let line = &row.line;
         let start = buffer.index_of(area.x, area.y);
         let width = usize::from(area.width);
         let cells = start..start + width;
@@ -37,9 +57,18 @@ impl PaintedRow {
         }
         #[cfg(test)]
         ROW_RENDERS.with(|n| n.set(n.get() + 1));
-        line.as_ref().render(area, buffer);
-        if let Some(bg) = line.style.bg {
-            buffer.set_style(area, Style::new().bg(bg));
+        if let Some((symbol, color)) = row.edge {
+            // The uncovered half of each cell inherits the surrounding pane's background
+            if !Colored::ansi_color_disabled_memoized() {
+                for cell in &mut buffer.content[cells.clone()] {
+                    cell.set_char(symbol).set_fg(color);
+                }
+            }
+        } else {
+            line.as_ref().render(area, buffer);
+            if let Some(bg) = line.style.bg {
+                buffer.set_style(area, Style::new().bg(bg));
+            }
         }
         self.line = Some(Arc::clone(line));
         self.cells.clear();
@@ -99,11 +128,36 @@ impl Document {
         self.rows.get(index)?.line.style.bg
     }
 
-    pub fn background(&mut self, start: usize, color: Color) {
+    pub fn ends_with_block(&self) -> bool {
+        self.rows.last().is_some_and(|row| row.edge.is_some())
+    }
+
+    pub fn block_padding(&self) -> usize {
+        usize::from(self.width >= 8)
+    }
+
+    pub fn block(&mut self, color: Color, render: impl FnOnce(&mut Self)) {
+        let start = self.len();
+        let padding = self.block_padding();
+        self.width -= padding * 2;
+        render(self);
+        self.width += padding * 2;
+        if start == self.len() {
+            return;
+        }
         for row in &mut self.rows[start..] {
+            if padding != 0 {
+                row.prepend(Span::raw(" "));
+            }
             let line = Arc::make_mut(&mut row.line);
             line.style = line.style.bg(color);
         }
+        // Visual padding must not introduce newlines into copied text
+        let first = self.rows[start].bytes.start;
+        self.rows
+            .insert(start, Row::edge(first, half_block::LOWER, color));
+        self.rows
+            .push(Row::edge(self.plain.len(), half_block::UPPER, color));
     }
 
     // Soft wraps add no bytes
@@ -121,6 +175,8 @@ impl Document {
         self.rows.extend(rows.iter().map(|row| Row {
             line: Arc::clone(&row.line),
             bytes: (row.bytes.start - start + offset)..(row.bytes.end - start + offset),
+            inset: row.inset,
+            edge: row.edge,
         }));
     }
 
@@ -180,6 +236,10 @@ impl Document {
     }
 
     pub fn push_line(&mut self, line: &Line<'_>) {
+        self.wrap_line(line, self.width);
+    }
+
+    fn wrap_line(&mut self, line: &Line<'_>, columns: usize) {
         if !self.rows.is_empty() {
             self.plain.push('\n');
         }
@@ -189,7 +249,7 @@ impl Document {
         for span in &line.spans {
             let style = line.style.patch(span.style);
             let width = span.width();
-            if used + width <= self.width && !span.content.chars().any(char::is_control) {
+            if used + width <= columns && !span.content.chars().any(char::is_control) {
                 self.plain.push_str(&span.content);
                 push_span(&mut row, &span.content, style);
                 used += width;
@@ -197,10 +257,7 @@ impl Document {
             }
             for word in span.content.split_word_bounds() {
                 let width = word.width();
-                if used > 0
-                    && used + width > self.width
-                    && width <= self.width
-                    && !word.trim().is_empty()
+                if used > 0 && used + width > columns && width <= columns && !word.trim().is_empty()
                 {
                     self.finish_row(row, start);
                     row = Line::default();
@@ -212,7 +269,7 @@ impl Document {
                         continue;
                     }
                     let width = unit.width();
-                    if used > 0 && used + width > self.width {
+                    if used > 0 && used + width > columns {
                         self.finish_row(row, start);
                         row = Line::default();
                         start = self.plain.len();
@@ -231,6 +288,8 @@ impl Document {
         self.rows.push(Row {
             line: Arc::new(line),
             bytes: start..self.plain.len(),
+            inset: 0,
+            edge: None,
         });
     }
 
@@ -240,11 +299,32 @@ impl Document {
         }
     }
 
+    // Keep labels and continuation padding out of selection and clipboard text
+    pub fn prefixed(&mut self, label: Span<'static>, text: &str, style: Style) {
+        let inset = label.width();
+        if self.width < inset + 2 {
+            self.raw(text, style);
+            return;
+        }
+        let start = self.len();
+        for line in clean(text).split('\n') {
+            self.wrap_line(&Line::styled(line, style), self.width - inset);
+        }
+        let mut first = Some(label);
+        for row in &mut self.rows[start..] {
+            let prefix = first.take().unwrap_or_else(|| Span::raw(" ".repeat(inset)));
+            row.prepend(prefix);
+        }
+    }
+
     pub fn hit(&self, row: usize, col: usize) -> Range<usize> {
         let Some(row) = self.rows.get(row) else {
             return self.plain.len()..self.plain.len();
         };
-        let mut x = 0;
+        if col < row.inset {
+            return row.bytes.start..row.bytes.start;
+        }
+        let mut x = row.inset;
         let mut start = row.bytes.start;
         for unit in self.plain[row.bytes.clone()].graphemes(true) {
             x += unit.width();
@@ -265,7 +345,7 @@ impl Document {
             return (0, 0);
         };
         let end = byte.min(row.bytes.end);
-        (index, self.plain[row.bytes.start..end].width())
+        (index, row.inset + self.plain[row.bytes.start..end].width())
     }
 
     pub fn word(&self, byte: usize) -> Range<usize> {
@@ -304,13 +384,13 @@ impl Document {
         for (y, index) in (area.top()..area.bottom()).zip(top..self.rows.len()) {
             let row = &self.rows[index];
             let rect = Rect::new(area.x, y, area.width, 1);
-            self.viewport[index % height].draw(&row.line, rect, frame.buffer_mut());
+            self.viewport[index % height].draw(row, rect, frame.buffer_mut());
             let Some(range) = &selection else { continue };
             let start = range.start.max(row.bytes.start);
             let end = range.end.min(row.bytes.end);
             if start < end && self.plain.is_char_boundary(start) && self.plain.is_char_boundary(end)
             {
-                let left = self.plain[row.bytes.start..start].width() as u16;
+                let left = (row.inset + self.plain[row.bytes.start..start].width()) as u16;
                 let width = self.plain[start..end].width() as u16;
                 let rect = Rect::new(area.x.saturating_add(left), y, width, 1).intersection(area);
                 frame.buffer_mut().set_style(rect, SELECTED);
@@ -322,12 +402,37 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Modifier;
+    use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
     fn clean_borrows_plain_markdown_and_normalizes_control_characters() {
         let text = "**Body**\n\nHello 👩‍💻";
         assert!(matches!(clean(text), Cow::Borrowed(_)));
         assert_eq!(clean("a\r\nb\rc\t\x1b\u{85}"), "a\nb\nc    ");
+    }
+
+    #[test]
+    fn prefixed_rows_keep_selection_on_the_original_text_after_reflow_and_copy() {
+        let text = "中文ab\nnext";
+        let mut source = Document::new(9);
+        source.prefixed(Span::raw("Out  "), text, Style::new());
+        assert_eq!(source.len(), 3);
+        let mut doc = Document::new(9);
+        doc.append_rows(&source, 0..source.len());
+        assert_eq!(doc.text(), text);
+        assert!(doc.hit(0, 2).is_empty());
+        assert_eq!(&doc.text()[doc.hit(0, 6)], "中");
+        assert_eq!(doc.position(doc.hit(1, 5).start), (1, 5));
+        assert_eq!(&doc.text()[doc.hit(0, 5).start..doc.hit(2, 8).end], text);
+        let mut terminal = Terminal::new(TestBackend::new(9, 3)).unwrap();
+        let frame = terminal
+            .draw(|f| doc.draw(f, f.area(), 0, Some(0..text.len())))
+            .unwrap();
+        for row in 0..3 {
+            assert!(!frame.buffer[(4, row)].modifier.contains(Modifier::REVERSED));
+            assert!(frame.buffer[(5, row)].modifier.contains(Modifier::REVERSED));
+        }
     }
 
     #[test]

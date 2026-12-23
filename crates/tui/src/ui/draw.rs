@@ -10,14 +10,20 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear};
+use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
 impl App {
     pub fn draw(&mut self, frame: &mut Frame) {
+        self.draw_at(frame, Instant::now());
+    }
+
+    pub(super) fn draw_at(&mut self, frame: &mut Frame, now: Instant) {
         let area = frame.area();
         frame.render_widget(Block::new().style(fg(TEXT).bg(BG)), area);
         if area.width < 20 || area.height < 6 {
             self.screen = Screen::default();
+            self.approvals.hide();
             frame.render_widget(Span::styled("Terminal too small", fg(GOLD)), area);
             return;
         }
@@ -78,10 +84,12 @@ impl App {
                 self.composer(frame);
             }
         }
-        if let Some(panel) = &mut self.management {
+        if let Some(panel) = &mut self.management
+            && !self.approvals.visible()
+        {
             panel.draw(frame);
         }
-        self.approvals.draw(frame, &self.current);
+        self.approvals.draw(frame, &self.current, now);
     }
 
     fn content(&mut self, frame: &mut Frame) {
@@ -91,13 +99,13 @@ impl App {
             self.main.sync(
                 area,
                 node,
-                view.live.get(&node.id()),
+                view,
                 DisplayOptions {
                     details: self.details,
                     reasoning: &self.reasoning,
                 },
             );
-            self.main.pane.draw(frame, area);
+            self.main.draw(frame, area);
         } else {
             let ready = self.catalog.usable_llms();
             let (status, color) = if ready > 0 {
@@ -116,7 +124,8 @@ impl App {
     }
 
     fn composer(&mut self, frame: &mut Frame) {
-        let focused = self.management.is_none()
+        let focused = !self.switching
+            && self.management.is_none()
             && !self.approvals.visible()
             && (self.draft.is_some()
                 || !self
@@ -138,10 +147,14 @@ impl App {
             .is_none_or(|p| matches!(p.kind, Dialog::Models))
             || self.draft.is_some()
         {
-            let feedback = if let Some(notice) = self.notice.as_ref() {
+            let feedback = if self.switching {
+                Some(("Switching session…", GOLD))
+            } else if let Some(notice) = self.notice.as_ref() {
                 Some((notice.text.as_str(), notice.color))
             } else if !self.current.approvals.is_empty() {
                 Some(("Needs approval", GOLD))
+            } else if self.catalog.configured_reason().is_none() {
+                Some(("Unknown effort", GOLD))
             } else {
                 None
             };
@@ -167,7 +180,13 @@ impl App {
         let commands = self.editor.commands();
         let argument = self.editor.argument();
         let title = match argument {
-            Some((Command::Efforts, _)) => format!(" Effort · {} ", level.label()),
+            Some((Command::Efforts, _)) => format!(
+                " Effort · {} ",
+                self.catalog
+                    .configured_reason()
+                    .as_ref()
+                    .map_or("unknown", super::Reason::label)
+            ),
             Some((Command::LogLevel, _)) => format!(" Logs · {} ", self.logs.level),
             _ => format!(" Commands {}/{} ", self.editor.choice + 1, commands.len()),
         };

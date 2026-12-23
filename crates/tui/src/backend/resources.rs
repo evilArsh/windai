@@ -1,5 +1,5 @@
 use super::{Backend, Refresh, Update};
-use crate::ui::Reason;
+use crate::app::Reason;
 use agent::context::ModelId;
 use module::{ModPackage, ResourceDescriptor};
 use topic::{Result, TopicSnapshot};
@@ -21,8 +21,16 @@ pub struct ModResources<'a> {
 }
 
 impl Catalog {
+    pub fn configured_reason(&self) -> Option<Reason> {
+        if self.snapshot.config.contains_key(Reason::KEY) {
+            Reason::selected(&self.snapshot.config)
+        } else {
+            Some(Reason::default())
+        }
+    }
+
     pub fn reason(&self) -> Reason {
-        Reason::selected(&self.snapshot.config).unwrap_or_default()
+        self.configured_reason().unwrap_or_default()
     }
 
     pub fn module(&self, name: &str) -> Option<ModResources<'_>> {
@@ -78,6 +86,14 @@ impl Catalog {
 }
 
 impl Backend {
+    pub(super) async fn set_enabled(&self, item: Resource, enabled: bool) -> Result<Update> {
+        match &item {
+            Resource::Mod(name) => self.topic.set_mod_enabled(name.clone(), enabled).await?,
+            Resource::Model(id) => self.topic.set_model_enabled(id.clone(), enabled).await?,
+        }
+        self.catalog(Refresh::Selection(item)).await
+    }
+
     pub(super) async fn catalog(&self, change: Refresh) -> Result<Update> {
         let snapshot = self.topic.snapshot().await?;
         let catalog = Catalog { snapshot };
@@ -158,8 +174,7 @@ mod tests {
             toggle(&mut app, model("two"), false).await.usable_models(),
             0
         );
-        let Err(topic::TopicError::UnknownModel(id)) =
-            app.request(Request::SetEnabled(model("one"), true)).await
+        let Err(topic::TopicError::UnknownModel(id)) = app.set_enabled(model("one"), true).await
         else {
             panic!("expected an unknown model error")
         };
@@ -254,7 +269,7 @@ mod tests {
         drop(tx);
         backend.run(requests, updates).await;
         while let Some(update) = rx.recv().await {
-            if let Update::Notice(message) = update {
+            if let Update::SelectionFailed(_, message) = update {
                 assert_eq!(message, expected);
                 return;
             }

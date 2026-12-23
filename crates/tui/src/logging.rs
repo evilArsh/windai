@@ -100,6 +100,24 @@ impl Fields {
         if !self.after_message {
             write!(self, "{name}=")?;
         }
+        if matches!(
+            name.to_ascii_lowercase().replace('-', "_").as_str(),
+            "api_key"
+                | "authorization"
+                | "password"
+                | "secret"
+                | "token"
+                | "access_token"
+                | "refresh_token"
+                | "cookie"
+                | "base_url"
+                | "url"
+                | "headers"
+                | "request_body"
+                | "response_body"
+        ) {
+            return self.write_str("[redacted]");
+        }
         self.write_fmt(value)
     }
 }
@@ -127,6 +145,15 @@ impl<S: Subscriber> Layer<S> for Capture {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         let metadata = event.normalized_metadata();
         let metadata = metadata.as_ref().unwrap_or_else(|| event.metadata());
+        // Transport debug messages may already contain formatted service URLs or headers
+        if *metadata.level() >= Level::DEBUG
+            && matches!(
+                metadata.target().split("::").next(),
+                Some("reqwest" | "hyper" | "hyper_util" | "h2" | "rustls")
+            )
+        {
+            return;
+        }
         let mut fields = Fields::default();
         event.record(&mut fields);
         let entry = Entry {
@@ -222,7 +249,13 @@ mod tests {
         let dispatcher = tracing::dispatcher::get_default(Clone::clone);
         thread::spawn(move || {
             tracing::dispatcher::with_default(&dispatcher, || {
-                tracing::trace!(api_key = "secret-value", "from worker");
+                log::debug!(target: "reqwest::connect", "connecting to https://private.invalid/");
+                tracing::trace!(target: "hyper::client", "private address");
+                tracing::trace!(
+                    api_key = "secret-value",
+                    base_url = "https://private.invalid/",
+                    "from worker"
+                );
                 log::trace!("worker log");
             });
         })
@@ -231,7 +264,7 @@ mod tests {
         logger.refresh(&mut history);
         assert_eq!(
             history.entries[7].message,
-            "from worker\napi_key=secret-value"
+            "from worker\napi_key=[redacted] base_url=[redacted]"
         );
         assert_eq!(history.entries[8].message, "worker log");
         assert!(!logger.refresh(&mut history));

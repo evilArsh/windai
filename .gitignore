@@ -15,3 +15,4 @@ windai-bak*
 *.png
 !docs/image/*.png
 .DS_Store
+zzz

@@ -1,4 +1,5 @@
 mod clipboard;
+mod paste;
 
 use crate::backend::{Backend, Request, Update};
 use crate::logging::Logger;
@@ -18,6 +19,7 @@ use crossterm::event::{
 use crossterm::style::Print;
 use crossterm::terminal::EndSynchronizedUpdate;
 use crossterm::{SynchronizedUpdate, execute};
+use futures::future::ready;
 use futures::stream::FuturesUnordered;
 use futures::{Stream, StreamExt};
 use ratatui::DefaultTerminal;
@@ -175,6 +177,16 @@ async fn run_app(
 ) -> io::Result<()> {
     let mut app = App::default();
     logger.refresh(&mut app.logs);
+    let mut input = input
+        .filter(|event| {
+            ready(match event {
+                Ok(Event::Key(key)) => key.kind != KeyEventKind::Release,
+                Ok(Event::Mouse(mouse)) => mouse.kind != MouseEventKind::Moved,
+                _ => true,
+            })
+        })
+        .peekable();
+    let mut burst = paste::PasteBurst::default();
     let mut pending = VecDeque::new();
     let mut copies = FuturesUnordered::new();
     let mut ticks = interval(Duration::from_millis(55));
@@ -186,21 +198,18 @@ async fn run_app(
             logger.refresh(&mut app.logs);
         }
         stdout().sync_update(|_| terminal.draw(|frame| app.draw(frame)))??;
-        let mut scrolling = false;
+        let mut redraw_pending = false;
         loop {
             tokio::select! {
-                _ = sleep_until(next_frame), if scrolling => break,
+                _ = sleep_until(next_frame), if redraw_pending => break,
                 event = input.next() => {
                     let Some(event) = event else {return Ok(())};
-                    let event = event?;
-                    let motion = match &event {
-                        Event::Mouse(MouseEvent { kind: MouseEventKind::Moved, .. }) => continue,
-                        Event::Mouse(MouseEvent {
+                    let event = burst.filter(event?, Instant::now(), &mut input, app.input_context()).await;
+                    let Some(event) = event else { continue };
+                    let motion = matches!(&event, Event::Mouse(MouseEvent {
                             kind: MouseEventKind::ScrollUp | MouseEventKind::ScrollDown | MouseEventKind::Drag(_),
                             ..
-                        }) => true,
-                        _ => false,
-                    };
+                        }));
                     match app.event(event) {
                         Action::Quit => return Ok(()),
                         Action::Request(request) => pending.push_back(request),
@@ -214,8 +223,8 @@ async fn run_app(
                             }
                             Err(error) => app.error(error.to_string()),
                         },
-                        Action::None if motion => {
-                            scrolling = true;
+                        Action::None if motion || burst.active() => {
+                            redraw_pending = true;
                             continue;
                         }
                         Action::None => (),

@@ -52,7 +52,7 @@ pub fn module(doc: &mut Document, name: &str, catalog: &Catalog, tab: usize) {
             }
         }
         2 => resources(doc, &module.resources),
-        _ => unreachable!("module tab index is bounded by TABS"),
+        _ => unreachable!("invalid module tab"),
     }
     if doc.len() == 0 {
         doc.raw("No resources", fg(MUTED));
@@ -73,15 +73,18 @@ fn resources(doc: &mut Document, items: &[&module::ResourceDescriptor]) {
 }
 
 pub fn help(doc: &mut Document) {
+    let help = Command::Help.name();
+    let example = format!("Send a command as text, e.g. /{help} sends {help}");
+    let legend = crate::ui::sidebar::legend();
     doc.raw("Basics", fg(MINT).bold());
     for (key, hint) in [
         ("Enter", "Send a message or run a command"),
         ("Shift+Enter / Alt+Enter / Ctrl+J", "New line"),
         ("/", "Open commands. Use ↑ ↓ to choose and Tab to complete"),
         ("Paths", "Send paths such as /tmp/example directly"),
-        ("//", "Send a command as text, e.g. //help sends /help"),
+        ("//", example.as_str()),
         ("?", "Open help at an empty prompt"),
-        ("Shift+Tab", "Change reasoning effort for the next request"),
+        ("Shift+Tab", "Save reasoning effort for this topic"),
     ] {
         instruction(doc, key, hint);
     }
@@ -102,7 +105,10 @@ pub fn help(doc: &mut Document) {
     instruction(
         doc,
         TOTAL_ICON,
-        "Total tokens = input + output. Click for /usage",
+        &format!(
+            "Total tokens = input + output. Click for {}",
+            Command::Usage.name()
+        ),
     );
     instruction(
         doc,
@@ -155,18 +161,18 @@ pub fn help(doc: &mut Document) {
             "F5",
             "Toggle the last visible thinking block or click its title",
         ),
-        ("F6", "Review approvals. Esc to defer"),
-        ("F9", "Toggle tools in the sidebar"),
         (
-            "Tree",
-            "○ Idle  ▶ Running  ◷ Waiting  ◆ Approval  ✔ Done  ✘ Stopped",
+            "Approval",
+            "Deny by default. Select Allow once and press Enter to approve. Esc resets to Deny",
         ),
+        ("F9", "Toggle tools in the sidebar"),
+        ("Tree", legend.as_str()),
         (
             "Alt+↑ / Alt+↓",
             "Select an instance. Enter opens it with an empty prompt",
         ),
         ("Click", "Inspect an instance, a Mod or token usage"),
-        ("Click 📄", "Toggle tool output"),
+        ("Click tool", "Expand or collapse arguments and output"),
         (
             "Models",
             "Click a model or press Enter or Space to toggle it",
@@ -191,7 +197,10 @@ pub fn help(doc: &mut Document) {
     doc.push("");
     doc.raw("Model setup and Mods", fg(MINT).bold());
     for (key, hint) in [
-        ("/login", "Add a model to quickstart. Repeat to add more"),
+        (
+            Command::Login.name().as_ref(),
+            "Add a model to quickstart. Repeat to add more",
+        ),
         ("Fields", "Use ↑ ↓ or Tab for fields and ← → for choices"),
         (
             "Provider / Adapter",

@@ -43,6 +43,14 @@ tools-macros = { path = "crates/tools-macros" }
 topic = { path = "crates/topic" }
 utils = { path = "crates/utils" }
 
+crossterm = { version = "0.29", features = ["event-stream", "use-dev-tty"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
+tracing = { version = "0.1" }
+tracing-log = { version = "0.2" }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "tracing-log"] }
+tui-markdown = { version = "0.3.13", default-features = false }
+unicode-width = { version = "0.2" }
+
 arc-swap = "1"
 futures = "0.3"
 tokio = { version = "1", features = ["full"] }

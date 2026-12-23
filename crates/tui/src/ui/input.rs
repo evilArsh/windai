@@ -24,6 +24,8 @@ const LEVELS: [LevelFilter; 6] = [
 pub struct Editor {
     pub value: String,
     cursor: usize,
+    // Only file buffers with control characters need a raw-to-display map
+    offsets: Vec<(usize, usize)>,
     anchor: Option<usize>,
     pub choice: usize,
     pub options: Option<Vec<Command>>,
@@ -165,7 +167,7 @@ impl Editor {
 
     fn line_end(&self) -> usize {
         self.value[self.cursor..]
-            .find('\n')
+            .find(['\r', '\n'])
             .map_or(self.value.len(), |i| i + self.cursor)
     }
 
@@ -241,18 +243,23 @@ impl Editor {
             KeyCode::Left => self.jump(self.previous(), shift),
             KeyCode::Right => self.jump(self.next(), shift),
             KeyCode::Home => self.jump(
-                self.value[..self.cursor].rfind('\n').map_or(0, |i| i + 1),
+                self.value[..self.cursor]
+                    .rfind(['\n', '\r'])
+                    .map_or(0, |i| i + 1),
                 shift,
             ),
             KeyCode::End => self.jump(self.line_end(), shift),
             KeyCode::Up | KeyCode::Down => {
-                let (row, col) = self.doc.position(self.cursor);
+                if self.dirty {
+                    self.layout(self.doc.width() as u16);
+                }
+                let (row, col) = self.doc.position(self.display_offset(self.cursor));
                 let next = if code == KeyCode::Up {
                     row.saturating_sub(1)
                 } else {
                     row + 1
                 };
-                self.jump(self.doc.hit(next, col).start, shift);
+                self.jump(self.raw_offset(self.doc.hit(next, col).start), shift);
             }
             KeyCode::Esc if self.selection().is_some() => self.clear_selection(),
             KeyCode::Esc if self.value.starts_with('/') && !self.value.starts_with("//") => {
@@ -262,10 +269,34 @@ impl Editor {
         }
     }
 
+    fn display_offset(&self, raw: usize) -> usize {
+        let n = self.offsets.partition_point(|&(at, _)| at <= raw);
+        self.offsets
+            .get(n.saturating_sub(1))
+            .map_or(raw, |&(_, display)| display)
+    }
+
+    fn raw_offset(&self, display: usize) -> usize {
+        let n = self.offsets.partition_point(|&(_, at)| at <= display);
+        self.offsets
+            .get(n.saturating_sub(1))
+            .map_or(display, |&(raw, _)| raw)
+    }
+
     pub fn layout(&mut self, width: u16) -> usize {
         if self.dirty || self.doc.width() != usize::from(width.max(1)) {
             self.doc = Document::new(width);
-            self.doc.raw(&format!("{} ", self.value), fg(TEXT));
+            self.offsets.clear();
+            let text = clean(&self.value);
+            if matches!(text, std::borrow::Cow::Owned(_)) {
+                let mut display = 0;
+                for (at, unit) in self.value.grapheme_indices(true) {
+                    self.offsets.push((at, display));
+                    display += clean(unit).len();
+                }
+                self.offsets.push((self.value.len(), display));
+            }
+            self.doc.raw(&format!("{text} "), fg(TEXT));
             self.dirty = false;
             self.reveal = true;
         }
@@ -292,7 +323,7 @@ impl Editor {
         if area.is_empty() {
             return;
         }
-        let (row, col) = self.doc.position(self.cursor);
+        let (row, col) = self.doc.position(self.display_offset(self.cursor));
         self.scroll.update(self.doc.len(), area.height);
         if self.reveal {
             self.scroll.reveal(row);
@@ -300,7 +331,10 @@ impl Editor {
         }
         let top = self.scroll.top;
         if !self.value.is_empty() {
-            self.doc.draw(frame, area, top, self.selection());
+            let selected = self
+                .selection()
+                .map(|r| self.display_offset(r.start)..self.display_offset(r.end));
+            self.doc.draw(frame, area, top, selected);
             self.scroll.draw(frame, area);
         }
         if focused && (top..top + self.scroll.height).contains(&row) {

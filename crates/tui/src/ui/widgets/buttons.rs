@@ -9,15 +9,15 @@ use unicode_width::UnicodeWidthStr;
 pub struct Buttons<const N: usize> {
     labels: [&'static str; N],
     areas: [Rect; N],
-    selected: Option<usize>,
+    selected: usize,
 }
 
 impl<const N: usize> Buttons<N> {
-    pub fn new(labels: [&'static str; N]) -> Self {
+    pub fn new(labels: [&'static str; N], selected: usize) -> Self {
         Self {
             labels,
             areas: [Rect::ZERO; N],
-            selected: None,
+            selected,
         }
     }
 
@@ -26,13 +26,15 @@ impl<const N: usize> Buttons<N> {
             return None;
         }
         match code {
-            KeyCode::Left | KeyCode::BackTab => {
-                self.selected = Some(self.selected.map_or(0, |i| (i + N - 1) % N));
+            KeyCode::Left => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Right => self.selected = (self.selected + 1).min(N - 1),
+            KeyCode::BackTab => {
+                self.selected = (self.selected + N - 1) % N;
             }
-            KeyCode::Right | KeyCode::Tab => {
-                self.selected = Some(self.selected.map_or(1 % N, |i| (i + 1) % N));
+            KeyCode::Tab => {
+                self.selected = (self.selected + 1) % N;
             }
-            KeyCode::Enter => return self.selected,
+            KeyCode::Enter => return Some(self.selected),
             _ => (),
         }
         None
@@ -42,7 +44,7 @@ impl<const N: usize> Buttons<N> {
         let Some(index) = self.areas.iter().position(|area| area.contains(pos)) else {
             return false;
         };
-        self.selected = Some(index);
+        self.selected = index;
         true
     }
 
@@ -77,7 +79,7 @@ impl<const N: usize> Buttons<N> {
         }
         let left = area.x + (area.width - (columns * width + space) as u16) / 2;
         for (i, label) in self.labels.iter().enumerate() {
-            let style = if self.selected == Some(i) {
+            let style = if self.selected == i {
                 fg(BG).bg(MINT).bold()
             } else {
                 fg(TEXT).bg(SURFACE)
