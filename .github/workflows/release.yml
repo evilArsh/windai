@@ -285,31 +285,11 @@ jobs:
             exit 1
           fi
 
-          # Keep handwritten notes between the downloads and the changelog on reruns.
+          # Preserve handwritten notes and remove generated sections from previous runs.
+          cp DOWNLOADS.md notes.md
           if gh release view --json body --jq '.body // ""' -- "$TAG" > existing.md; then
             sed -e '/^<!-- windai:downloads -->/,/^<!-- windai:\/downloads -->/d' \
-                -e '/^<!-- windai:begin -->/,/^<!-- windai:end -->/d' existing.md > manual.md
-          fi
-          count=$(wc -l < CHANGELOG.md)
-          {
-            cat DOWNLOADS.md
-            if [[ -f manual.md ]]; then cat manual.md; fi
-            echo '<!-- windai:begin -->'
-            echo '## Changelog'
-            echo
-            if (( count > 12 )); then
-              echo "<details><summary>View all $count changes</summary>"
-              echo
-            fi
-            cat CHANGELOG.md
-            if (( count > 12 )); then
-              echo
-              echo '</details>'
-            fi
-            echo
-            echo '<!-- windai:end -->'
-          } > notes.md
-          if [[ -f manual.md ]]; then
+                -e '/^<!-- windai:begin -->/,/^<!-- windai:end -->/d' existing.md >> notes.md
             gh release upload --clobber -- "$TAG" "${packages[@]}" SHA256SUMS
             # A failed asset upload can leave a draft behind on a previous run.
             gh release edit --draft=false --notes-file notes.md -- "$TAG"
