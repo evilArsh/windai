@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="README.zh-CN.md">[中文]</a>
+  <a href="./docs/README.zh-CN.md">[中文]</a>
 </p>
 
 Windai makes each available model a tool, so a large language model (LLM) can choose which models to call for each task. The LLM can also use built-in tools to read Windai’s documentation, change settings, and write extensions. To customize Windai, just tell it what you want.

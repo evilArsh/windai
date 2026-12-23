@@ -1,5 +1,5 @@
 <h1 align="center">
-  <a href="docs/image/logo.svg"><img src="docs/image/logo.svg" width="112" height="112" alt=""></a><br>
+  <a href="docs/image/logo.svg"><img src="image/logo.svg" width="112" height="112" alt=""></a><br>
   windai
 </h1>
 
@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">[English]</a>
+  <a href="../README.md">[English]</a>
 </p>
 
 Windai 把可用的模型都封装成工具，让大语言模型（LLM）根据任务自行选择和调用。模型也能通过内置工具查阅 Windai 的使用文档、修改配置和编写扩展。想定制 Windai，直接告诉它你的需求即可。
