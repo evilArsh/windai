@@ -374,7 +374,7 @@ impl Contexts {
     }
 
     /// A tool response can only answer the immediately preceding batch on the same node and turn.
-    fn batches(&self) -> impl DoubleEndedIterator<Item = &[Context]> {
+    pub fn batches(&self) -> impl DoubleEndedIterator<Item = &[Context]> {
         self.entries.chunk_by(|prev, next| {
             next.message_data().is_some_and(|msg| msg.role.is_tool())
                 && prev.node == next.node

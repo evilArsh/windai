@@ -2,7 +2,7 @@ use super::handler::Command;
 use super::tree::{JobId, NodeId};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::fmt;
+
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -11,20 +11,6 @@ use tools::Extensions;
 
 pub mod model;
 pub mod toolcall;
-
-struct Lines<'a, T>(pub &'a [T]);
-
-impl<T: fmt::Display> fmt::Display for Lines<'_, T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        for (index, item) in self.0.iter().enumerate() {
-            if index > 0 {
-                formatter.write_str("\n")?;
-            }
-            write!(formatter, "{item}")?;
-        }
-        Ok(())
-    }
-}
 
 #[async_trait::async_trait]
 pub trait Job: Send + Sync + 'static {

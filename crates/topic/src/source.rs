@@ -83,6 +83,21 @@ struct Cache {
     rejected: BTreeSet<ModelId>,
 }
 
+fn unavailable(model: &ai::Model) -> Option<&'static str> {
+    if model.api_key.is_empty() {
+        Some("missing API key")
+    } else if utils::client::endpoint_url(
+        &model.base_url,
+        model.endpoint.as_deref().unwrap_or_default(),
+    )
+    .is_err()
+    {
+        Some("invalid API URL")
+    } else {
+        None
+    }
+}
+
 impl Cache {
     fn new(
         base_router: &Router,
@@ -95,7 +110,8 @@ impl Cache {
         let mut router = base_router.clone();
         let mut rejected = BTreeSet::new();
         for model in module_models::iter(view) {
-            if model.api_key.is_empty() || file.disabled_models.contains(&ModelId::from(model)) {
+            if unavailable(model).is_some() || file.disabled_models.contains(&ModelId::from(model))
+            {
                 continue;
             }
             let mut configured = model.clone();
@@ -175,15 +191,15 @@ impl Source {
         let models = module_models::iter(&view)
             .map(|model| {
                 let id = ModelId::from(model);
-                let unavailable_reason = if model.api_key.is_empty() {
-                    Some("missing API key")
-                } else if !ToolId::model(&id.source, &id.name).valid() {
-                    Some("invalid model address")
-                } else if cache.rejected.contains(&id) {
-                    Some("invalid model configuration or rule")
-                } else {
-                    None
-                };
+                let unavailable_reason = unavailable(model).or_else(|| {
+                    if !ToolId::model(&id.source, &id.name).valid() {
+                        Some("invalid model address")
+                    } else if cache.rejected.contains(&id) {
+                        Some("invalid model configuration or rule")
+                    } else {
+                        None
+                    }
+                });
                 ModelInfo {
                     enabled: !file.disabled_models.contains(&id),
                     available: unavailable_reason.is_none(),

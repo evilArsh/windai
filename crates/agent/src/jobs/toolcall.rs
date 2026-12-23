@@ -190,7 +190,7 @@ impl Job for ToolCallJob {
                 plan: None,
             },
             Err(error) => {
-                log::error!("[job] tool call failed on node {node} job {job}: {error}");
+                log::error!("[job] tool call failed on node {node} job {job}");
                 Event::Failed {
                     node,
                     job: Some(job),

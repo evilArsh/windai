@@ -3,7 +3,7 @@ use crate::block::BlockAbsorb;
 use crate::context::{Contexts, Kind};
 use crate::error::{CoreError, Result};
 use crate::handler::Command;
-use crate::jobs::Lines;
+
 use crate::router::{RegisteredModel, Router};
 use crate::rule::{apply_rules_to_body, context_of};
 use crate::tree::event::Event;
@@ -11,9 +11,9 @@ use ai::{Body, Chunk, Message, Role, Tools, adapter_of, once, once_stream};
 use futures::StreamExt;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
-use std::{mem, slice};
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval};
 
@@ -55,11 +55,14 @@ impl ModelJob {
         let adapter = adapter_of(model.adapter);
         let messages = self.contexts.messages();
         log::debug!(
-            "[ModelJob] model={model}\n{}\n\n{}\n\n",
-            adapter.kind(),
-            Lines(messages.last().map(slice::from_ref).unwrap_or_default())
+            "[model] node={} job={} model={}/{} messages={} tools={}",
+            ctx.node,
+            ctx.job,
+            model.source,
+            model.name,
+            messages.len(),
+            tools.len()
         );
-        log::debug!("[ModelJob] tools=\n{}", Lines(tools));
         let mut body = adapter
             .body(&model, &messages, (!tools.is_empty()).then_some(tools))
             .await?;
@@ -132,7 +135,7 @@ impl Job for ModelJob {
                 }
             }
             Err(error) => {
-                log::error!("[job] model run failed on node {node} job {job}: {error}");
+                log::error!("[job] model run failed on node {node} job {job}");
                 Event::Failed {
                     node,
                     job: Some(job),

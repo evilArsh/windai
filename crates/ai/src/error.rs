@@ -22,7 +22,7 @@ pub enum ProviderError {
     #[error("transfer failed: {0}")]
     Transport(String),
     #[error("the request url is invalid: {0}")]
-    Url(#[from] url::ParseError),
+    Url(#[from] utils::client::EndpointError),
     #[error(transparent)]
     Adapter(#[from] AdapterError),
 }
